@@ -401,6 +401,39 @@ class BucketAndExportTests(unittest.TestCase):
         self.assertEqual(res_no["files_written"], 3)
         self.assertEqual(list((no_att / "email-inbox").rglob("*annex.pdf")), [])
 
+        # Preserve trailing-underscore local directories alongside files without collision.
+        self.bucket.record(
+            connector="human-dropbox",
+            origin_kind="local-path",
+            system="human-dropbox",
+            instance=None,
+            upstream_id="reports",
+            upstream_version=None,
+            locator="reports",
+            artifact_bytes=b"flat-reports-file\n",
+            artifact_filename="reports",
+            handling=detect_handling(b"flat-reports-file\n", mime="text/plain"),
+        )
+        self.bucket.record(
+            connector="human-dropbox",
+            origin_kind="local-path",
+            system="human-dropbox",
+            instance=None,
+            upstream_id="reports_/note.md",
+            upstream_version=None,
+            locator="reports_/note.md",
+            artifact_bytes=b"# Inside reports_\n",
+            artifact_filename="note.md",
+            handling=detect_handling(b"# Inside reports_\n", mime="text/markdown"),
+        )
+        underscore_out = self.root / "cohort-underscore"
+        export_cohort_inbox(self.bucket, underscore_out, connector="human-dropbox")
+        self.assertEqual((underscore_out / "human-dropbox" / "reports").read_bytes(), b"flat-reports-file\n")
+        self.assertEqual(
+            (underscore_out / "human-dropbox" / "reports_" / "note.md").read_bytes(),
+            b"# Inside reports_\n",
+        )
+
     def test_bucket_rejects_symlinked_root_and_internal_symlink_redirection(self) -> None:
         real_target = self.root / "outside-target"
         real_target.mkdir()

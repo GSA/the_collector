@@ -33,6 +33,13 @@ def _safe_segment(raw: str) -> str:
     return cleaned[:120] or "item"
 
 
+def _safe_local_component(raw: str) -> str:
+    """Preserve already-safe local path components (including leading/trailing '_' or '-')."""
+    if raw not in ("", ".", "..") and re.fullmatch(r"[A-Za-z0-9._-]{1,200}", raw) and not raw.startswith("."):
+        return raw
+    return sanitize_filename(raw)
+
+
 def _write_private_file(path: Path, data: bytes) -> None:
     safe_path = assert_safe_storage_path(path)
     safe_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -183,30 +190,51 @@ def export_cohort_inbox(
     os.chmod(dest, 0o700)
 
     files_written = 0
-    claimed_paths: set[Path] = set()
+    claimed_files: set[Path] = set()
+    claimed_dirs: set[Path] = {dest}
+
+    def _register_file(file_path: Path) -> None:
+        claimed_files.add(file_path)
+        anc = file_path.parent
+        while anc != dest and dest in anc.parents:
+            claimed_dirs.add(anc)
+            anc = anc.parent
+
     for receipt in bucket.iter_receipts(connector=connector, system=system, latest_only=True):
         id_tag = compute_upstream_key(receipt["origin"])[:12]
         if receipt["origin"]["kind"] == "local-path":
-            # Preserve clean relative paths under system root for local-path dropboxes,
-            # disambiguating with the upstream identity digest only on path collision.
+            # Preserve safe relative paths under system root for local-path dropboxes,
+            # disambiguating with the upstream identity digest on file or directory collision.
             rel_parts = [p for p in Path(receipt["origin"]["upstream_id"]).parts if p not in ("", ".", "..")]
-            safe_dirs = [_safe_segment(p) for p in rel_parts[:-1]]
-            item_dir = dest / _safe_segment(receipt["origin"]["system"]) / Path(*safe_dirs)
-            primary_name = sanitize_filename(rel_parts[-1] if rel_parts else receipt["artifact"]["filename"])
+            item_dir = dest / _safe_segment(receipt["origin"]["system"])
+            claimed_dirs.add(item_dir)
+            for raw_dir in rel_parts[:-1]:
+                seg = _safe_local_component(raw_dir)
+                next_dir = item_dir / seg
+                if next_dir in claimed_files:
+                    next_dir = item_dir / _safe_local_component(f"{seg}--dir-{id_tag}")
+                item_dir = next_dir
+                claimed_dirs.add(item_dir)
+
+            raw_leaf = rel_parts[-1] if rel_parts else receipt["artifact"]["filename"]
+            primary_name = _safe_local_component(raw_leaf)
             primary_path = item_dir / primary_name
-            if primary_path in claimed_paths:
+            if primary_path in claimed_files or primary_path in claimed_dirs:
                 p_obj = Path(primary_name)
-                primary_name = sanitize_filename(f"{p_obj.stem}--{id_tag}{p_obj.suffix}")
+                primary_name = _safe_local_component(f"{p_obj.stem}--{id_tag}{p_obj.suffix}")
                 primary_path = item_dir / primary_name
-            claimed_paths.add(primary_path)
+            _register_file(primary_path)
             _write_private_file(primary_path, bucket.read_blob(receipt["artifact"]))
             files_written += 1
             if include_attachments and receipt["attachments"]:
                 att_dir = item_dir / f"{primary_name}--{id_tag}.attachments"
+                if att_dir in claimed_files:
+                    att_dir = item_dir / f"{primary_name}--attdir-{id_tag}"
+                claimed_dirs.add(att_dir)
                 for idx, att in enumerate(receipt["attachments"], start=1):
                     att_name = sanitize_filename(f"att-{idx:02d}-{att['filename']}")
                     att_path = att_dir / att_name
-                    claimed_paths.add(att_path)
+                    _register_file(att_path)
                     _write_private_file(att_path, bucket.read_blob(att))
                     files_written += 1
             continue
@@ -216,16 +244,18 @@ def export_cohort_inbox(
             / _safe_segment(receipt["origin"]["system"])
             / f"{_safe_segment(receipt['origin']['upstream_id'])}--{id_tag}"
         )
+        claimed_dirs.add(item_dir.parent)
+        claimed_dirs.add(item_dir)
         primary = _select_primary_for_librarian(receipt) or receipt["artifact"]
         primary_path = item_dir / primary["filename"]
-        claimed_paths.add(primary_path)
+        _register_file(primary_path)
         _write_private_file(primary_path, bucket.read_blob(primary))
         files_written += 1
         if include_attachments:
             for idx, att in enumerate(receipt["attachments"], start=1):
                 att_name = sanitize_filename(f"att-{idx:02d}-{att['filename']}")
                 att_path = item_dir / att_name
-                claimed_paths.add(att_path)
+                _register_file(att_path)
                 _write_private_file(att_path, bucket.read_blob(att))
                 files_written += 1
 
