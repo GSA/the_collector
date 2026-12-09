@@ -9,6 +9,9 @@ APP_VERSION = "0.1.0"
 BUCKET_SCHEMA = "collector.bucket/v1"
 BUCKET_MANIFEST = "collector-bucket.json"
 RECEIPT_SCHEMA = "collector.receipt/v1"
+CURSOR_SCHEMA = "collector.cursors/v1"
+CURSOR_STATE_FILENAME = "cursors.json"
+DEFAULT_OVERLAP_SECONDS = 300
 
 # Environment variable names (centralized here; modules never hard-code env names).
 ENV_CONFIG_DIR = "COLLECTOR_CONFIG_DIR"
