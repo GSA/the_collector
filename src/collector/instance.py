@@ -324,6 +324,37 @@ def _parse_token_list(raw_group: str) -> list[str]:
     return tokens
 
 
+def _mask_quoted_literals(query: str) -> str:
+    """Replace the interior of single- or double-quoted literals with spaces, preserving indices."""
+    chars = list(query)
+    quote_char: str | None = None
+    escaped = False
+    for idx, ch in enumerate(chars):
+        if quote_char is None:
+            if ch in ("'", '"'):
+                quote_char = ch
+        else:
+            if escaped:
+                chars[idx] = " "
+                escaped = False
+            elif ch == "\\":
+                chars[idx] = " "
+                escaped = True
+            elif ch == quote_char:
+                quote_char = None
+            else:
+                chars[idx] = " "
+    return "".join(chars)
+
+
+def _split_order_by(query: str) -> tuple[str, str]:
+    masked = _mask_quoted_literals(query)
+    match = _ORDER_BY_SPLIT_RE.search(masked)
+    if match is None:
+        return query.strip(), ""
+    return query[: match.start()].strip(), query[match.end() :].strip()
+
+
 def scope_jira_jql(
     jql: str | None,
     allow_projects: Sequence[str],
@@ -337,6 +368,7 @@ def scope_jira_jql(
 
     raw = (jql or "").strip()
     if raw:
+        masked = _mask_quoted_literals(raw)
         for match in _JIRA_EQ_PROJECT_RE.finditer(raw):
             proj = (match.group(1) or match.group(2) or match.group(3) or "").strip().upper()
             if proj and proj not in allowed_set:
@@ -365,7 +397,7 @@ def scope_jira_jql(
                         raise error_cls(
                             f"JQL references disallowed Jira project {proj!r}; allowed: {', '.join(allowed)}"
                         )
-        for match in _JIRA_ISSUE_TOKEN_RE.finditer(raw):
+        for match in _JIRA_ISSUE_TOKEN_RE.finditer(masked):
             proj = match.group(1).upper()
             if proj not in allowed_set:
                 raise error_cls(
@@ -376,9 +408,7 @@ def scope_jira_jql(
     if not raw:
         return f"{proj_clause} ORDER BY updated DESC"
 
-    parts = _ORDER_BY_SPLIT_RE.split(raw, maxsplit=1)
-    where_part = parts[0].strip()
-    order_part = parts[1].strip() if len(parts) > 1 else ""
+    where_part, order_part = _split_order_by(raw)
 
     if not where_part or where_part.upper() == proj_clause.upper():
         scoped_where = proj_clause
@@ -438,9 +468,7 @@ def scope_confluence_cql(
     if not raw:
         return f"{space_clause} AND type = page ORDER BY id ASC"
 
-    parts = _ORDER_BY_SPLIT_RE.split(raw, maxsplit=1)
-    where_part = parts[0].strip()
-    order_part = parts[1].strip() if len(parts) > 1 else ""
+    where_part, order_part = _split_order_by(raw)
 
     if not where_part or where_part.upper() == space_clause.upper():
         scoped_where = space_clause
@@ -456,13 +484,13 @@ def merge_handling_floor(
     *,
     explicit_cui: bool = False,
     explicit_markings: Iterable[str] = (),
-    source_scope: str = "restricted",
+    source_scope: str | None = None,
 ) -> tuple[bool, list[str], str]:
-    if source_scope not in SOURCE_SCOPES:
+    if source_scope is not None and source_scope not in SOURCE_SCOPES:
         raise ConfigError(f"Unsupported source_scope: {source_scope!r}")
     if profile is None:
         deduped = list(dict.fromkeys(m.strip() for m in explicit_markings if m.strip()))
-        return bool(explicit_cui), deduped, source_scope
+        return bool(explicit_cui), deduped, (source_scope or "restricted")
 
     floor = profile.handling
     cui = bool(floor.cui or explicit_cui)
@@ -471,11 +499,14 @@ def merge_handling_floor(
         cleaned = item.strip()
         if cleaned and cleaned not in merged_markings:
             merged_markings.append(cleaned)
-    effective_scope = (
-        floor.source_scope
-        if SOURCE_SCOPE_RANK[floor.source_scope] >= SOURCE_SCOPE_RANK[source_scope]
-        else source_scope
-    )
+    if source_scope is None:
+        effective_scope = floor.source_scope
+    else:
+        effective_scope = (
+            floor.source_scope
+            if SOURCE_SCOPE_RANK[floor.source_scope] >= SOURCE_SCOPE_RANK[source_scope]
+            else source_scope
+        )
     return cui, merged_markings, effective_scope
 
 

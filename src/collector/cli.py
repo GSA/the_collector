@@ -139,11 +139,11 @@ def _resolve_export_out(
     action: str,
     profile: ProfileConfig | None,
     receipt_id: str | None = None,
-) -> tuple[Path, str | None, str | None]:
+) -> tuple[Path, str | None, str | None, bool]:
     if profile is None:
         if not explicit_out:
             raise ConfigError("Specify --out DIR or --profile NAME")
-        return assert_safe_storage_path(explicit_out, error_cls=ConfigError), None, None
+        return assert_safe_storage_path(explicit_out, error_cls=ConfigError), None, None, True
 
     matched_consumer = next((c for c in profile.consumers if c.kind == action), None)
     if explicit_out:
@@ -162,18 +162,30 @@ def _resolve_export_out(
 
     actor = matched_consumer.actor if matched_consumer is not None else f"collector:{profile.name}"
     reason = matched_consumer.reason if matched_consumer is not None else f"Profile export for {profile.name}"
-    return out_path, actor, reason
+    include_att = matched_consumer.include_attachments if matched_consumer is not None else True
+    return out_path, actor, reason, include_att
 
 
 def _add_profile_args(parser: argparse.ArgumentParser, *, root_only: bool = False) -> None:
-    parser.add_argument("--root", dest="sub_root", help="Instance root directory")
+    parser.add_argument(
+        "--root",
+        dest="sub_root",
+        default=argparse.SUPPRESS,
+        help="Instance root directory",
+    )
     parser.add_argument(
         "--profiles-config",
         dest="sub_profiles_config",
+        default=argparse.SUPPRESS,
         help="Path to profiles.local.json (mode 0600)",
     )
     if not root_only:
-        parser.add_argument("--profile", dest="sub_profile", help="Named collection profile")
+        parser.add_argument(
+            "--profile",
+            dest="sub_profile",
+            default=argparse.SUPPRESS,
+            help="Named collection profile",
+        )
 
 
 def _add_bucket_arg(parser: argparse.ArgumentParser, *, required: bool = False) -> None:
@@ -318,9 +330,9 @@ def build_parser() -> argparse.ArgumentParser:
     d_scan.add_argument("--system", default="human-dropbox", help="Origin system label (default: human-dropbox)")
     d_scan.add_argument(
         "--source-scope",
-        default="restricted",
+        default=None,
         choices=("restricted", "internal", "public"),
-        help="Default handling source_scope (default: restricted)",
+        help="Default handling source_scope (default: profile scope or restricted)",
     )
     _add_collection_args(d_scan, with_no_attachments=False)
 
@@ -354,7 +366,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     for remote_parser in (e_setup, e_whoami, e_search, e_get, e_thread, e_collect):
         remote_parser.add_argument(
-            "--rclone-remote", dest="sub_rclone_remote", help="Override rclone OAuth remote name"
+            "--rclone-remote",
+            dest="sub_rclone_remote",
+            default=argparse.SUPPRESS,
+            help="Override rclone OAuth remote name",
         )
 
     e_eml_list = e_sub.add_parser("eml-list", help="List local .eml files in a directory")
@@ -504,7 +519,7 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
             summary["email"].extend(
                 _stored_receipt_rows(stored_eml, include_completeness=False, include_attachments=True)
             )
-        if profile.email_queries and ("email" in args.connectors or args.mail_config or args.rclone_remote):
+        if profile.email_queries:
             gmail_client = _build_gmail_client(args.mail_config, args.rclone_remote)
             for query in profile.email_queries:
                 stored_gmail = gmail_client.collect_messages(
@@ -518,39 +533,39 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
                 )
                 summary["email"].extend(_stored_receipt_rows(stored_gmail))
 
+    atl_client: AtlassianClient | None = None
     if "jira" in requested and profile.jira_jql_scopes:
-        if "jira" in args.connectors or args.config:
-            atl_client = _build_atlassian_client(args.config)
-            for jql in profile.jira_jql_scopes:
-                stored_jira = atl_client.collect_jira_issues(
-                    bucket,
-                    jql=jql,
-                    limit=args.limit,
-                    include_attachments=include_attachments,
-                    explicit_cui=cui,
-                    explicit_markings=markings,
-                    source_scope=source_scope,
-                    allow_projects=profile.jira_allow_projects,
-                )
-                summary["jira"].extend(_stored_receipt_rows(stored_jira, id_field="key"))
+        atl_client = _build_atlassian_client(args.config)
+        for jql in profile.jira_jql_scopes:
+            stored_jira = atl_client.collect_jira_issues(
+                bucket,
+                jql=jql,
+                limit=args.limit,
+                include_attachments=include_attachments,
+                explicit_cui=cui,
+                explicit_markings=markings,
+                source_scope=source_scope,
+                allow_projects=profile.jira_allow_projects,
+            )
+            summary["jira"].extend(_stored_receipt_rows(stored_jira, id_field="key"))
 
     if "confluence" in requested and profile.confluence_cql_scopes:
-        if "confluence" in args.connectors or args.config:
+        if atl_client is None:
             atl_client = _build_atlassian_client(args.config)
-            for cql in profile.confluence_cql_scopes:
-                stored_conf = atl_client.collect_confluence(
-                    bucket,
-                    cql=cql,
-                    limit=args.limit,
-                    include_attachments=include_attachments,
-                    explicit_cui=cui,
-                    explicit_markings=markings,
-                    source_scope=source_scope,
-                    allow_spaces=profile.confluence_allow_spaces,
-                )
-                summary["confluence"].extend(
-                    _stored_receipt_rows(stored_conf, id_field="page_id", include_version=True)
-                )
+        for cql in profile.confluence_cql_scopes:
+            stored_conf = atl_client.collect_confluence(
+                bucket,
+                cql=cql,
+                limit=args.limit,
+                include_attachments=include_attachments,
+                explicit_cui=cui,
+                explicit_markings=markings,
+                source_scope=source_scope,
+                allow_spaces=profile.confluence_allow_spaces,
+            )
+            summary["confluence"].extend(
+                _stored_receipt_rows(stored_conf, id_field="page_id", include_version=True)
+            )
 
     if args.export:
         for consumer in profile.consumers:
@@ -865,12 +880,13 @@ def run(argv: list[str] | None = None) -> int:
 
         if args.domain == "export":
             bucket = _resolve_bucket(args.bucket, profile=active_profile)
-            out_dir, default_actor, default_reason = _resolve_export_out(
+            out_dir, default_actor, default_reason, consumer_include_att = _resolve_export_out(
                 args.out,
                 action=args.action,
                 profile=active_profile,
                 receipt_id=getattr(args, "receipt_id", None),
             )
+            include_att = consumer_include_att and (not args.no_attachments)
             if args.action == "librarian-drop":
                 _print_json(
                     export_librarian_drop(
@@ -880,7 +896,7 @@ def run(argv: list[str] | None = None) -> int:
                         reason=args.reason or default_reason or "Retained source export from The Collector",
                         connector=args.connector,
                         system=args.system,
-                        include_attachments=not args.no_attachments,
+                        include_attachments=include_att,
                     )
                 )
             elif args.action == "cohort-inbox":
@@ -890,7 +906,7 @@ def run(argv: list[str] | None = None) -> int:
                         out_dir,
                         connector=args.connector,
                         system=args.system,
-                        include_attachments=not args.no_attachments,
+                        include_attachments=include_att,
                     )
                 )
             elif args.action == "jira-ticket":

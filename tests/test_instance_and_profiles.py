@@ -186,7 +186,32 @@ class InstanceAndProfilesTests(unittest.TestCase):
         with self.assertRaisesRegex(ConfigError, "disallowed Confluence space"):
             scope_confluence_cql('space = "SD"', alpha.confluence_allow_spaces)
 
-        # Handling floor merges markings and preserves stricter source_scope.
+        # Quoted "ORDER BY" inside search text must not be split as a trailing sort clause.
+        quoted_cql = scope_confluence_cql(
+            'title ~ "How to use ORDER BY in SQL" ORDER BY id ASC',
+            alpha.confluence_allow_spaces,
+        )
+        self.assertEqual(
+            quoted_cql,
+            'space IN ("ALPHA", "ARCH") AND (title ~ "How to use ORDER BY in SQL") ORDER BY id ASC',
+        )
+        quoted_jql = scope_jira_jql(
+            'summary ~ "ORDER BY clause" ORDER BY updated DESC',
+            alpha.jira_allow_projects,
+        )
+        self.assertEqual(
+            quoted_jql,
+            'project IN (ALPHA, PLAT) AND (summary ~ "ORDER BY clause") ORDER BY updated DESC',
+        )
+
+        # Handling floor inherits profile's source_scope ("internal") when no CLI override is supplied,
+        # and upgrades to stricter scope when an explicit CLI source_scope override is passed.
+        sd = resolve_profile("service-desk", instance_root=clone)
+        sd_cui, sd_markings, sd_scope = merge_handling_floor(sd)
+        self.assertFalse(sd_cui)
+        self.assertEqual(sd_markings, [])
+        self.assertEqual(sd_scope, "internal")
+
         cui, markings, scope = merge_handling_floor(
             alpha,
             explicit_cui=False,
@@ -372,6 +397,64 @@ class InstanceAndProfilesTests(unittest.TestCase):
         )
         self.assertIn("not in allowed Jira projects", xml_err)
 
+        # Domain-level --profile and --root flags (before action subcommand) must not be clobbered by subparsers.
+        _, domain_xml_err = run_cli(
+            [
+                "jira",
+                "--root",
+                str(clone),
+                "--profile",
+                "alpha-program",
+                "collect-xml",
+                str(disallowed_xml),
+                "--bucket",
+                str(clone / ".local" / "bucket" / "alpha-program"),
+            ],
+            expect_rc=1,
+        )
+        self.assertIn("not in allowed Jira projects", domain_xml_err)
+
+        # Default `sync` (with no --connector flag) attempts configured remote Jira/Confluence scopes
+        # and fails closed when Atlassian credentials are unconfigured rather than silently skipping them.
+        _, unconfigured_sync_err = run_cli(
+            ["--root", str(clone), "sync", "--profile", "service-desk"],
+            expect_rc=1,
+        )
+        self.assertIn("Missing Atlassian base URL", unconfigured_sync_err)
+
+        # Configure service-desk with a local .eml file (containing an attachment), empty remote scopes,
+        # and include_attachments=False on its consumer; verify default `sync` (without --connector)
+        # preserves internal source_scope and consumer attachment settings on both `sync --export` and `export`.
+        eml_file = self.root / "ticket.eml"
+        eml_file.write_text(
+            "From: user@example.org\nTo: sd@example.org\nSubject: Help\n"
+            "MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=b\n\n"
+            "--b\nContent-Type: text/plain\n\nBody text\n"
+            "--b\nContent-Type: text/plain; name=\"log.txt\"\n"
+            "Content-Disposition: attachment; filename=\"log.txt\"\n\nattachment line\n--b--\n",
+            encoding="utf-8",
+        )
+        cfg_data["profiles"]["service-desk"]["jira"]["jql_scopes"] = []
+        cfg_data["profiles"]["service-desk"]["confluence"]["cql_scopes"] = []
+        cfg_data["profiles"]["service-desk"]["email"]["eml_paths"] = [str(eml_file)]
+        cfg_data["profiles"]["service-desk"]["consumers"]["service-desk-librarian"]["include_attachments"] = False
+        local_cfg_path.write_text(json.dumps(cfg_data, indent=2) + "\n", encoding="utf-8")
+        os.chmod(local_cfg_path, 0o600)
+
+        sd_sync_out, _ = run_cli(["--root", str(clone), "sync", "--profile", "service-desk", "--export"])
+        sd_sync = json.loads(sd_sync_out)
+        self.assertEqual(len(sd_sync["email"]), 1)
+        self.assertEqual(sd_sync["exports"][0]["exported_submissions"], 1)
+
+        sd_rcpt_id = sd_sync["email"][0]["receipt_id"]
+        sd_show_out, _ = run_cli(["--root", str(clone), "--profile", "service-desk", "bucket", "show", sd_rcpt_id])
+        self.assertEqual(json.loads(sd_show_out)["handling"]["source_scope"], "internal")
+
+        sd_exp_out, _ = run_cli(
+            ["--root", str(clone), "--profile", "service-desk", "export", "librarian-drop"]
+        )
+        self.assertEqual(json.loads(sd_exp_out)["exported_submissions"], 1)
+
         # Running `collector sync --profile alpha-program --export` collects dropbox and stages exports
         # exclusively in alpha-program's bucket and outbox.
         sync_out, _ = run_cli(
@@ -382,15 +465,19 @@ class InstanceAndProfilesTests(unittest.TestCase):
         self.assertEqual(len(sync_summary["dropbox"][0]["created_receipts"]), 1)
         self.assertEqual(len(sync_summary["exports"]), 2)
 
-        # Verify alpha-program bucket has 1 CUI-marked receipt (from profile handling floor),
-        # while service-desk bucket remains empty.
+        # Verify alpha-program bucket has only its CUI-marked dropbox receipt,
+        # while service-desk bucket has only its non-CUI eml receipt (zero cross-profile leakage).
         alpha_list_out, _ = run_cli(["--root", str(clone), "--profile", "alpha-program", "bucket", "list"])
         alpha_receipts = json.loads(alpha_list_out)
         self.assertEqual(len(alpha_receipts), 1)
+        self.assertEqual(alpha_receipts[0]["upstream_id"], "spec.md")
         self.assertTrue(alpha_receipts[0]["cui"])
 
         sd_list_out, _ = run_cli(["--root", str(clone), "--profile", "service-desk", "bucket", "list"])
-        self.assertEqual(json.loads(sd_list_out), [])
+        sd_receipts = json.loads(sd_list_out)
+        self.assertEqual(len(sd_receipts), 1)
+        self.assertEqual(sd_receipts[0]["upstream_id"], "ticket.eml")
+        self.assertFalse(sd_receipts[0]["cui"])
 
         # git status in both product repo and instance clone stays completely clean.
         for repo_dir in (REPO_ROOT, clone):
