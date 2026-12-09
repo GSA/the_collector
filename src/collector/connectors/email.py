@@ -24,7 +24,13 @@ from collector.bucket import (
 )
 from collector.config import primary_config_dir, write_private_env_file
 from collector.connectors import HttpOpener, http_get_json
-from collector.constants import ENV_MAIL_RCLONE_REMOTE, ENV_MAIL_WEBAPP_URL, MAIL_ENV_FILENAMES
+from collector.constants import (
+    DEFAULT_OVERLAP_SECONDS,
+    ENV_MAIL_RCLONE_REMOTE,
+    ENV_MAIL_WEBAPP_URL,
+    MAIL_ENV_FILENAMES,
+)
+from collector.cursors import CursorStore, build_scope_key, preflight_upstream_version
 from collector.handling import detect_handling, guess_mime, html_to_text, sanitize_filename
 
 WEBAPP_URL_RE = re.compile(r"^https://script\.google\.com/.+/exec$")
@@ -213,7 +219,18 @@ class GmailWebAppClient:
         include_attachments: bool = True,
         explicit_cui: bool = False,
         explicit_markings: Iterable[str] = (),
+        incremental: bool = False,
+        full_rescan: bool = False,
+        overlap_seconds: int = DEFAULT_OVERLAP_SECONDS,
+        profile: str = "default",
+        cursor_store: CursorStore | None = None,
     ) -> list[StoredReceipt]:
+        use_incremental = bool(incremental and not full_rescan)
+        use_preflight = not full_rescan
+        store = cursor_store or CursorStore(bucket)
+        scope_key = build_scope_key("gmail", query=query, message_ids=message_ids)
+        prior_cursor = store.get_cursor("gmail", scope_key, profile=profile) if use_incremental else None
+
         target_ids = list(dict.fromkeys(mid.strip() for mid in message_ids if mid.strip()))
         if query and max_results > 0:
             for item in self.search_messages(
@@ -224,17 +241,67 @@ class GmailWebAppClient:
             ):
                 target_ids.append(str(item["id"]))
 
-        instance = mailbox_instance
+        instance = mailbox_instance or (prior_cursor.metadata.get("instance") if prior_cursor else None)
         if instance is None and target_ids:
             try:
-                profile = self.whoami()
-                instance = str(profile.get("emailAddress") or "") or None
+                profile_info = self.whoami()
+                instance = str(profile_info.get("emailAddress") or "") or None
             except EmailConnectorError:
                 instance = None
 
         stored: list[StoredReceipt] = []
+        observed_versions: list[str | None] = []
+        skipped_count = 0
+        latest_history_id: str | None = None
         for mid in target_ids:
+            if use_preflight:
+                hit = preflight_upstream_version(
+                    bucket,
+                    connector="gmail",
+                    system="gmail",
+                    instance=instance,
+                    upstream_id=mid,
+                    allow_unversioned_immutable=True,
+                    require_attachments_collected=include_attachments,
+                    explicit_cui=explicit_cui,
+                    explicit_markings=explicit_markings,
+                )
+                if hit is not None:
+                    stored.append(hit)
+                    observed_versions.append(hit.receipt["origin"].get("upstream_version"))
+                    skipped_count += 1
+                    continue
+
             msg = self.get_message(mid)
+            internal_date = str(msg.get("internalDate") or "").strip() or None
+            observed_versions.append(internal_date)
+            msg_history_id = str(msg.get("historyId") or "").strip() or None
+            if msg_history_id:
+                latest_history_id = msg_history_id
+
+            if use_preflight and internal_date is not None:
+                exp_atts = (
+                    [str(a.get("att") or f"att-{idx}") for idx, a in enumerate(msg.get("attachments") or [], start=1)]
+                    if include_attachments
+                    else []
+                )
+                hit = preflight_upstream_version(
+                    bucket,
+                    connector="gmail",
+                    system="gmail",
+                    instance=instance,
+                    upstream_id=mid,
+                    upstream_version=internal_date,
+                    expected_attachment_ids=exp_atts,
+                    require_attachments_collected=include_attachments,
+                    explicit_cui=explicit_cui,
+                    explicit_markings=explicit_markings,
+                )
+                if hit is not None:
+                    stored.append(hit)
+                    skipped_count += 1
+                    continue
+
             raw_json = canonical_json_bytes(msg)
             md_bytes = message_to_markdown(msg).encode("utf-8")
 
@@ -269,10 +336,11 @@ class GmailWebAppClient:
                 "thread_id": str(msg.get("thread") or ""),
                 "subject": str(msg.get("subject") or ""),
             }
+            if not include_attachments:
+                metadata["attachments_skipped"] = True
             if errors:
                 metadata["errors"] = errors
 
-            internal_date = str(msg.get("internalDate") or "").strip() or None
             stored.append(
                 bucket.record(
                     connector="gmail",
@@ -299,6 +367,19 @@ class GmailWebAppClient:
                     scan_completeness=completeness,
                 )
             )
+
+        store.commit_batch(
+            "gmail",
+            scope_key,
+            profile=profile,
+            observed_versions=observed_versions,
+            stored_receipts=stored,
+            skipped_count=skipped_count,
+            overlap_seconds=overlap_seconds,
+            history_id=latest_history_id,
+            seen_ids=target_ids,
+            metadata={"instance": instance} if instance else None,
+        )
         return stored
 
 

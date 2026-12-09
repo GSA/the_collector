@@ -205,6 +205,58 @@ class EmailConnectorTests(unittest.TestCase):
         # Explicit m1 + 3 distinct query results (m2, m3, m4) across pages 1 and 2.
         self.assertEqual([s.receipt["origin"]["upstream_id"] for s in stored], ["m1", "m2", "m3", "m4"])
 
+    def test_gmail_incremental_sync_skips_already_retained_messages_and_attachments(self) -> None:
+        get_calls: list[str] = []
+        att_calls: list[str] = []
+        att_b64 = base64.urlsafe_b64encode(b"report-bytes").decode("ascii").rstrip("=")
+        search_ids = ["m1"]
+
+        def fake_opener(req: urllib.request.Request, timeout: int) -> bytes:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(req.full_url).query)
+            action = qs["action"][0]
+            if action == "whoami":
+                return json.dumps({"emailAddress": "operator@example.org"}).encode()
+            if action == "search":
+                return json.dumps({"messages": [{"id": mid} for mid in search_ids]}).encode()
+            if action == "get":
+                mid = qs["id"][0]
+                get_calls.append(mid)
+                return json.dumps(
+                    {
+                        "id": mid,
+                        "thread": f"t-{mid}",
+                        "historyId": f"h-{mid}",
+                        "internalDate": "1733745600000" if mid == "m1" else "1733749200000",
+                        "subject": f"Subject {mid}",
+                        "body": f"Body {mid}",
+                        "attachments": [{"name": "report.txt", "mime": "text/plain", "att": "a1"}],
+                    }
+                ).encode()
+            if action == "attachment":
+                att_calls.append(f"{qs['id'][0]}:{qs['att'][0]}")
+                return json.dumps({"data": att_b64}).encode()
+            raise AssertionError(f"Unexpected action: {qs}")
+
+        client = GmailWebAppClient(
+            webapp_url="https://script.google.com/macros/s/synth/exec",
+            token_provider=lambda: "test-bearer",
+            opener=fake_opener,
+        )
+
+        r1 = client.collect_messages(self.bucket, query="label:inbox", incremental=True)
+        self.assertEqual([x.created for x in r1], [True])
+        self.assertEqual(get_calls, ["m1"])
+        self.assertEqual(att_calls, ["m1:a1"])
+
+        # Second incremental run with m1 (unchanged) + m2 (new): m1 is skipped before get/attachment!
+        search_ids.append("m2")
+        get_calls.clear()
+        att_calls.clear()
+        r2 = client.collect_messages(self.bucket, query="label:inbox", incremental=True)
+        self.assertEqual([(x.receipt["origin"]["upstream_id"], x.created) for x in r2], [("m1", False), ("m2", True)])
+        self.assertEqual(get_calls, ["m2"])
+        self.assertEqual(att_calls, ["m2:a1"])
+
 
 if __name__ == "__main__":
     unittest.main()

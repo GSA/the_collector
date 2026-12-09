@@ -20,7 +20,14 @@ from collector.bucket import (
     read_regular_file_bytes,
 )
 from collector.connectors import HttpOpener, http_get_bytes, http_get_json
-from collector.constants import JIRA_KEY_RE
+from collector.constants import DEFAULT_OVERLAP_SECONDS, JIRA_KEY_RE
+from collector.cursors import (
+    CursorStore,
+    build_incremental_cql,
+    build_incremental_jql,
+    build_scope_key,
+    preflight_upstream_version,
+)
 from collector.handling import detect_handling, guess_mime, html_to_text, sanitize_filename
 
 JIRA_SEARCH_FIELDS = "summary,status,priority,assignee,reporter,issuetype,updated,created,labels,components,parent"
@@ -377,17 +384,110 @@ class AtlassianClient:
         include_attachments: bool = True,
         explicit_cui: bool = False,
         explicit_markings: Iterable[str] = (),
+        incremental: bool = False,
+        full_rescan: bool = False,
+        overlap_seconds: int = DEFAULT_OVERLAP_SECONDS,
+        profile: str = "default",
+        cursor_store: CursorStore | None = None,
     ) -> list[StoredReceipt]:
+        use_incremental = bool(incremental and not full_rescan)
+        use_preflight = not full_rescan
+        store = cursor_store or CursorStore(bucket)
+        scope_key = build_scope_key("jira", jql=jql, keys=keys)
+        prior_cursor = store.get_cursor("jira", scope_key, profile=profile) if use_incremental else None
+
         target_keys = list(dict.fromkeys(keys))
+        search_versions: dict[str, str | None] = {}
+        search_fields_by_key: dict[str, dict[str, Any]] = {}
         if jql:
-            for item in self.search_jira(jql, limit=limit):
-                if item["key"] not in target_keys:
-                    target_keys.append(item["key"])
+            effective_jql = (
+                build_incremental_jql(
+                    jql,
+                    prior_cursor.watermark_updated_at if prior_cursor else None,
+                    overlap_seconds=overlap_seconds,
+                )
+                if use_incremental
+                else jql
+            )
+            for item in self.search_jira(effective_jql, limit=limit):
+                k = item["key"]
+                item_fields = item.get("fields") or {}
+                search_fields_by_key[k] = item_fields
+                search_versions[k] = str(item_fields.get("updated") or "").strip() or None
+                if k not in target_keys:
+                    target_keys.append(k)
 
         stored: list[StoredReceipt] = []
+        observed_versions: list[str | None] = []
+        skipped_count = 0
         for key in target_keys:
+            if use_preflight and search_versions.get(key):
+                sf = search_fields_by_key.get(key) or {}
+                exp_atts = (
+                    [
+                        str(a.get("id") or sanitize_filename(str(a.get("filename") or "attachment")))
+                        for a in sf["attachment"]
+                    ]
+                    if (include_attachments and "attachment" in sf and isinstance(sf["attachment"], list))
+                    else None
+                )
+                exp_comms = (
+                    [str(c.get("id") or "") for c in (sf.get("comment") or {}).get("comments") or []]
+                    if ("comment" in sf and isinstance(sf.get("comment"), dict))
+                    else None
+                )
+                hit = preflight_upstream_version(
+                    bucket,
+                    connector="jira",
+                    system="jira",
+                    instance=self.base_url,
+                    upstream_id=key,
+                    upstream_version=search_versions[key],
+                    expected_attachment_ids=exp_atts,
+                    expected_comment_ids=exp_comms,
+                    require_attachments_collected=include_attachments,
+                    explicit_cui=explicit_cui,
+                    explicit_markings=explicit_markings,
+                )
+                if hit is not None:
+                    stored.append(hit)
+                    observed_versions.append(search_versions[key])
+                    skipped_count += 1
+                    continue
+
             issue = self.get_jira_issue(key)
             fields = issue.get("fields") or {}
+            updated = str(fields.get("updated") or "").strip() or None
+            observed_versions.append(updated)
+
+            if use_preflight and updated is not None:
+                exp_atts = (
+                    [
+                        str(a.get("id") or sanitize_filename(str(a.get("filename") or "attachment")))
+                        for a in (fields.get("attachment") or [])
+                    ]
+                    if include_attachments
+                    else []
+                )
+                exp_comms = [str(c.get("id") or "") for c in ((fields.get("comment") or {}).get("comments") or [])]
+                hit = preflight_upstream_version(
+                    bucket,
+                    connector="jira",
+                    system="jira",
+                    instance=self.base_url,
+                    upstream_id=key,
+                    upstream_version=updated,
+                    expected_attachment_ids=exp_atts,
+                    expected_comment_ids=exp_comms,
+                    require_attachments_collected=include_attachments,
+                    explicit_cui=explicit_cui,
+                    explicit_markings=explicit_markings,
+                )
+                if hit is not None:
+                    stored.append(hit)
+                    skipped_count += 1
+                    continue
+
             raw_json = canonical_json_bytes(issue)
             md_bytes = jira_issue_to_markdown(issue, self.base_url).encode("utf-8")
             renditions = build_jira_ticket_renditions(
@@ -431,10 +531,11 @@ class AtlassianClient:
                 "issue_key": key,
                 "status": str((fields.get("status") or {}).get("name") or ""),
             }
+            if not include_attachments:
+                metadata["attachments_skipped"] = True
             if errors:
                 metadata["errors"] = errors
 
-            updated = str(fields.get("updated") or "").strip() or None
             stored.append(
                 bucket.record(
                     connector="jira",
@@ -454,6 +555,16 @@ class AtlassianClient:
                     scan_completeness=completeness,
                 )
             )
+
+        store.commit_batch(
+            "jira",
+            scope_key,
+            profile=profile,
+            observed_versions=observed_versions,
+            stored_receipts=stored,
+            skipped_count=skipped_count,
+            overlap_seconds=overlap_seconds,
+        )
         return stored
 
     # --- Confluence read-only methods ---
@@ -532,25 +643,92 @@ class AtlassianClient:
         attachment_page_limit: int = 100,
         explicit_cui: bool = False,
         explicit_markings: Iterable[str] = (),
+        incremental: bool = False,
+        full_rescan: bool = False,
+        overlap_seconds: int = DEFAULT_OVERLAP_SECONDS,
+        profile: str = "default",
+        cursor_store: CursorStore | None = None,
     ) -> list[StoredReceipt]:
+        use_incremental = bool(incremental and not full_rescan)
+        use_preflight = not full_rescan
+        store = cursor_store or CursorStore(bucket)
+        scope_key = build_scope_key("confluence", space_key=space_key, cql=cql, page_ids=page_ids)
+        prior_cursor = store.get_cursor("confluence", scope_key, profile=profile) if use_incremental else None
+
         target_ids = list(dict.fromkeys(str(pid).strip() for pid in page_ids if str(pid).strip()))
+        search_versions: dict[str, str | None] = {}
+        search_timestamps: dict[str, str | None] = {}
         query_cql = cql
         if space_key and not query_cql:
             if not re.fullmatch(r"[A-Za-z0-9_~-]+", space_key):
                 raise AtlassianError(f"Invalid Confluence space key: {space_key!r}")
             query_cql = f'space = "{space_key}" AND type = page ORDER BY id ASC'
         if query_cql:
-            for item in self.search_confluence_pages(query_cql, limit=limit):
+            effective_cql = (
+                build_incremental_cql(
+                    query_cql,
+                    prior_cursor.watermark_updated_at if prior_cursor else None,
+                    overlap_seconds=overlap_seconds,
+                )
+                if use_incremental
+                else query_cql
+            )
+            for item in self.search_confluence_pages(effective_cql, limit=limit):
                 pid = str(item["id"])
+                ver_obj = item.get("version") or {}
+                ver_num = ver_obj.get("number")
+                search_versions[pid] = str(ver_num) if ver_num is not None else None
+                search_timestamps[pid] = str(ver_obj.get("when") or ver_obj.get("createdAt") or "").strip() or None
                 if pid not in target_ids:
                     target_ids.append(pid)
 
         stored: list[StoredReceipt] = []
+        observed_versions: list[str | None] = []
+        skipped_count = 0
         for pid in target_ids:
+            if use_preflight and search_versions.get(pid) is not None:
+                hit = preflight_upstream_version(
+                    bucket,
+                    connector="confluence",
+                    system="confluence",
+                    instance=self.confluence_base,
+                    upstream_id=pid,
+                    upstream_version=search_versions[pid],
+                    require_attachments_collected=include_attachments,
+                    explicit_cui=explicit_cui,
+                    explicit_markings=explicit_markings,
+                )
+                if hit is not None:
+                    stored.append(hit)
+                    observed_versions.append(search_timestamps.get(pid))
+                    skipped_count += 1
+                    continue
+
             page = self.get_confluence_page(pid)
             canonical_id = str(page["id"])
-            version_num = (page.get("version") or {}).get("number")
+            ver_obj = page.get("version") or {}
+            version_num = ver_obj.get("number")
             upstream_version = str(version_num) if version_num is not None else None
+            version_when = str(ver_obj.get("when") or ver_obj.get("createdAt") or "").strip() or None
+            observed_versions.append(version_when)
+
+            if use_preflight and upstream_version is not None:
+                hit = preflight_upstream_version(
+                    bucket,
+                    connector="confluence",
+                    system="confluence",
+                    instance=self.confluence_base,
+                    upstream_id=canonical_id,
+                    upstream_version=upstream_version,
+                    require_attachments_collected=include_attachments,
+                    explicit_cui=explicit_cui,
+                    explicit_markings=explicit_markings,
+                )
+                if hit is not None:
+                    stored.append(hit)
+                    skipped_count += 1
+                    continue
+
             webui = ((page.get("_links") or {}).get("webui") or f"/pages/{canonical_id}").lstrip("/")
             locator = f"{self.confluence_base}/{webui}"
 
@@ -623,6 +801,8 @@ class AtlassianClient:
                 "title": str(page.get("title") or ""),
                 "space_key": str((page.get("space") or {}).get("key") or ""),
             }
+            if not include_attachments:
+                metadata["attachments_skipped"] = True
             if errors:
                 metadata["errors"] = errors
 
@@ -645,6 +825,16 @@ class AtlassianClient:
                     scan_completeness=completeness,
                 )
             )
+
+        store.commit_batch(
+            "confluence",
+            scope_key,
+            profile=profile,
+            observed_versions=observed_versions,
+            stored_receipts=stored,
+            skipped_count=skipped_count,
+            overlap_seconds=overlap_seconds,
+        )
         return stored
 
 

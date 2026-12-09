@@ -271,6 +271,248 @@ class AtlassianConnectorTests(unittest.TestCase):
         with self.assertRaisesRegex(AtlassianError, "HTTP 403 GET /api: denied"):
             http_get_bytes("https://example.org/api", headers={}, opener=failing_opener, error_cls=AtlassianError)
 
+    def test_jira_incremental_sync_overlap_unchanged_skip_and_interrupted_recovery(self) -> None:
+        attachment_downloads: list[str] = []
+        issue_fetches: list[str] = []
+        jql_queries: list[str] = []
+        state: dict[str, object] = {
+            "proj2_updated": "2026-12-09T12:00:00.000+0000",
+            "proj2_summary": "Second issue v1",
+            "include_clock_skew_item": False,
+            "include_proj3": False,
+            "fail_proj3": False,
+        }
+
+        def fake_opener(req: urllib.request.Request, timeout: int) -> bytes:
+            parsed = urllib.parse.urlparse(req.full_url)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if parsed.path == "/rest/api/3/search/jql":
+                jql_queries.append(qs["jql"][0])
+                issues = []
+                if state["include_clock_skew_item"]:
+                    issues.append(
+                        {
+                            "key": "PROJ-0",
+                            "fields": {
+                                "summary": "Clock-skewed issue inside 5m overlap",
+                                "status": {"name": "Open"},
+                                "updated": "2026-12-09T11:58:00.000+0000",
+                            },
+                        }
+                    )
+                issues.extend(
+                    [
+                        {
+                            "key": "PROJ-1",
+                            "fields": {
+                                "summary": "First issue",
+                                "status": {"name": "Open"},
+                                "updated": "2026-12-09T11:00:00.000+0000",
+                            },
+                        },
+                        {
+                            "key": "PROJ-2",
+                            "fields": {
+                                "summary": str(state["proj2_summary"]),
+                                "status": {"name": "Open"},
+                                "updated": str(state["proj2_updated"]),
+                            },
+                        },
+                    ]
+                )
+                if state["include_proj3"]:
+                    issues.append(
+                        {
+                            "key": "PROJ-3",
+                            "fields": {
+                                "summary": "Third issue",
+                                "status": {"name": "Open"},
+                                "updated": "2026-12-09T12:40:00.000+0000",
+                            },
+                        }
+                    )
+                return json.dumps({"issues": issues, "isLast": True}).encode()
+
+            if parsed.path.startswith("/rest/api/2/issue/"):
+                key = parsed.path.rsplit("/", 1)[-1]
+                issue_fetches.append(key)
+                if key == "PROJ-3" and state["fail_proj3"]:
+                    raise AtlassianError("simulated mid-batch upstream disconnect on PROJ-3")
+                updated_map = {
+                    "PROJ-0": "2026-12-09T11:58:00.000+0000",
+                    "PROJ-1": "2026-12-09T11:00:00.000+0000",
+                    "PROJ-2": str(state["proj2_updated"]),
+                    "PROJ-3": "2026-12-09T12:40:00.000+0000",
+                }
+                summary_map = {
+                    "PROJ-0": "Clock-skewed issue inside 5m overlap",
+                    "PROJ-1": "First issue",
+                    "PROJ-2": str(state["proj2_summary"]),
+                    "PROJ-3": "Third issue",
+                }
+                atts = (
+                    [
+                        {
+                            "id": "55",
+                            "filename": "trace.log",
+                            "mimeType": "text/plain",
+                            "content": "https://example.atlassian.net/secure/attachment/55/trace.log",
+                        }
+                    ]
+                    if key == "PROJ-1"
+                    else []
+                )
+                return json.dumps(
+                    {
+                        "id": f"id-{key}",
+                        "key": key,
+                        "fields": {
+                            "summary": summary_map[key],
+                            "status": {"name": "Open"},
+                            "issuetype": {"name": "Task"},
+                            "priority": {"name": "Medium"},
+                            "created": "2026-12-09T10:00:00.000+0000",
+                            "updated": updated_map[key],
+                            "description": f"Description for {key}",
+                            "comment": {"comments": []},
+                            "attachment": atts,
+                        },
+                    }
+                ).encode()
+
+            if parsed.path == "/secure/attachment/55/trace.log":
+                attachment_downloads.append(parsed.path)
+                return b"stacktrace line 1\n"
+            raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+        client = AtlassianClient(
+            base_url="https://example.atlassian.net",
+            email="bot@example.org",
+            token="synth-token",
+            opener=fake_opener,
+        )
+
+        # Run 1: initial incremental sync
+        run1 = client.collect_jira_issues(self.bucket, jql="project = PROJ", incremental=True)
+        self.assertEqual([r.created for r in run1], [True, True])
+        self.assertEqual(len(attachment_downloads), 1)
+
+        # Run 2: unchanged scope -> zero attachment downloads and zero duplicate receipts
+        attachment_downloads.clear()
+        issue_fetches.clear()
+        run2 = client.collect_jira_issues(self.bucket, jql="project = PROJ", incremental=True)
+        self.assertIn('updated >= "2026-12-09 11:55"', jql_queries[-1])
+        self.assertIn("ORDER BY updated ASC", jql_queries[-1])
+        self.assertEqual([r.created for r in run2], [False, False])
+        self.assertEqual(attachment_downloads, [])
+        self.assertEqual(issue_fetches, [])
+
+        # Run 3: clock-skew item (11:58Z), updated PROJ-2 (12:30Z), and failing PROJ-3 (12:40Z) mid-batch
+        state["include_clock_skew_item"] = True
+        state["proj2_updated"] = "2026-12-09T12:30:00.000+0000"
+        state["proj2_summary"] = "Second issue v2"
+        state["include_proj3"] = True
+        state["fail_proj3"] = True
+        with self.assertRaises(AtlassianError):
+            client.collect_jira_issues(self.bucket, jql="project = PROJ", incremental=True)
+
+        # Because Run 3 aborted mid-batch on PROJ-3, watermark remained at 12:00:00Z (effective 11:55)
+        state["fail_proj3"] = False
+        attachment_downloads.clear()
+        issue_fetches.clear()
+        run4 = client.collect_jira_issues(self.bucket, jql="project = PROJ", incremental=True)
+        self.assertIn('updated >= "2026-12-09 11:55"', jql_queries[-1])
+        # PROJ-0, PROJ-1, PROJ-2 were already recorded before the crash -> skipped; only PROJ-3 is newly created!
+        self.assertEqual(
+            [(r.receipt["origin"]["upstream_id"], r.created) for r in run4],
+            [("PROJ-0", False), ("PROJ-1", False), ("PROJ-2", False), ("PROJ-3", True)],
+        )
+        self.assertEqual(attachment_downloads, [])
+        self.assertEqual(issue_fetches, ["PROJ-3"])
+
+        # Subsequent run now uses the advanced watermark 12:40:00Z (effective 12:35)
+        client.collect_jira_issues(self.bucket, jql="project = PROJ", incremental=True)
+        self.assertIn('updated >= "2026-12-09 12:35"', jql_queries[-1])
+
+    def test_confluence_incremental_sync_skips_unchanged_page_and_fetches_updated(self) -> None:
+        cql_queries: list[str] = []
+        page_fetches: list[str] = []
+        attachment_downloads: list[str] = []
+        state = {"version": 1, "when": "2026-12-09T14:00:00Z"}
+
+        def fake_opener(req: urllib.request.Request, timeout: int) -> bytes:
+            parsed = urllib.parse.urlparse(req.full_url)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if parsed.path == "/wiki/rest/api/content/search":
+                cql_queries.append(qs["cql"][0])
+                return json.dumps(
+                    {
+                        "results": [
+                            {
+                                "id": "9001",
+                                "title": "Architecture Spec",
+                                "space": {"key": "ENG"},
+                                "version": {"number": state["version"], "when": state["when"]},
+                            }
+                        ]
+                    }
+                ).encode()
+            if parsed.path == "/wiki/rest/api/content/9001":
+                page_fetches.append("9001")
+                return json.dumps(
+                    {
+                        "id": "9001",
+                        "title": "Architecture Spec",
+                        "space": {"key": "ENG"},
+                        "version": {"number": state["version"], "when": state["when"]},
+                        "body": {"storage": {"value": f"<p>Spec v{state['version']}</p>"}},
+                        "_links": {"webui": "/spaces/ENG/pages/9001"},
+                    }
+                ).encode()
+            if parsed.path == "/wiki/rest/api/content/9001/child/attachment":
+                return json.dumps(
+                    {
+                        "results": [
+                            {"id": "att-1", "title": "diagram.png", "_links": {"download": "/download/att-1"}}
+                        ]
+                    }
+                ).encode()
+            if parsed.path == "/wiki/download/att-1":
+                attachment_downloads.append("att-1")
+                return b"png-bytes"
+            raise AssertionError(f"Unexpected Confluence path: {parsed.path}")
+
+        client = AtlassianClient(
+            base_url="https://example.atlassian.net",
+            email="bot@example.org",
+            token="synth-token",
+            opener=fake_opener,
+        )
+
+        # Run 1: initial incremental sync
+        r1 = client.collect_confluence(self.bucket, space_key="ENG", incremental=True)
+        self.assertEqual([x.created for x in r1], [True])
+        self.assertEqual(page_fetches, ["9001"])
+        self.assertEqual(attachment_downloads, ["att-1"])
+
+        # Run 2: unchanged version -> skips page body fetch and attachment download
+        page_fetches.clear()
+        attachment_downloads.clear()
+        r2 = client.collect_confluence(self.bucket, space_key="ENG", incremental=True)
+        self.assertIn('lastModified >= "2026-12-09 13:55"', cql_queries[-1])
+        self.assertEqual([x.created for x in r2], [False])
+        self.assertEqual(page_fetches, [])
+        self.assertEqual(attachment_downloads, [])
+
+        # Run 3: bumped version -> fetches v2 and advances watermark
+        state["version"] = 2
+        state["when"] = "2026-12-09T15:00:00Z"
+        r3 = client.collect_confluence(self.bucket, space_key="ENG", incremental=True)
+        self.assertEqual([x.created for x in r3], [True])
+        self.assertEqual(r3[0].receipt["origin"]["upstream_version"], "2")
+        self.assertEqual(page_fetches, ["9001"])
+        self.assertEqual(attachment_downloads, ["att-1"])
+
 
 if __name__ == "__main__":
     unittest.main()
