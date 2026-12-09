@@ -167,6 +167,10 @@ class InstanceAndProfilesTests(unittest.TestCase):
             scope_jira_jql("project = SD ORDER BY updated DESC", alpha.jira_allow_projects)
         with self.assertRaisesRegex(ConfigError, "disallowed Jira project"):
             scope_jira_jql("issuekey = SD-10", alpha.jira_allow_projects)
+        with self.assertRaisesRegex(ConfigError, "disallowed Jira project"):
+            scope_jira_jql("issuekey = sd-10", alpha.jira_allow_projects)
+        with self.assertRaisesRegex(ConfigError, "disallowed Jira project"):
+            scope_jira_jql("key in (alpha-1, sd-10)", alpha.jira_allow_projects)
 
         self.assertEqual(assert_confluence_space_allowed("ALPHA", alpha.confluence_allow_spaces), "ALPHA")
         with self.assertRaisesRegex(ConfigError, "not in allowed Confluence spaces"):
@@ -343,6 +347,30 @@ class InstanceAndProfilesTests(unittest.TestCase):
             expect_rc=1,
         )
         self.assertIn("outbox_dir", err_out)
+
+        # Subcommand-level --profile and --root flags also enforce Jira XML project allowlists.
+        disallowed_xml = self.root / "SD-77.xml"
+        disallowed_xml.write_bytes(
+            b'<?xml version="1.0"?><rss><channel><link>https://example.atlassian.net</link>'
+            b"<item><key>SD-77</key><link>https://example.atlassian.net/browse/SD-77</link>"
+            b"<summary>Disallowed</summary><type>Task</type><status>Open</status>"
+            b"<priority>Low</priority><created>Wed, 09 Dec 2026 10:00:00 +0000</created>"
+            b"<updated>Wed, 09 Dec 2026 11:00:00 +0000</updated>"
+            b"<description>Body</description></item></channel></rss>"
+        )
+        _, xml_err = run_cli(
+            [
+                "jira",
+                "collect-xml",
+                str(disallowed_xml),
+                "--root",
+                str(clone),
+                "--profile",
+                "alpha-program",
+            ],
+            expect_rc=1,
+        )
+        self.assertIn("not in allowed Jira projects", xml_err)
 
         # Running `collector sync --profile alpha-program --export` collects dropbox and stages exports
         # exclusively in alpha-program's bucket and outbox.

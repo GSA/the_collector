@@ -40,11 +40,25 @@ from collector.constants import (
 )
 
 _ORDER_BY_SPLIT_RE = re.compile(r"\bORDER\s+BY\b", re.IGNORECASE)
-_JIRA_EQ_PROJECT_RE = re.compile(r"\bproject\s*=\s*(?:\"([^\"]+)\"|'([^']+)'|([A-Za-z0-9_]+))", re.IGNORECASE)
-_JIRA_IN_PROJECT_RE = re.compile(r"\bproject\s+in\s*\(([^)]+)\)", re.IGNORECASE)
+_JIRA_EQ_PROJECT_RE = re.compile(
+    r"\bproject\s*(?:=|!=)\s*(?:\"([^\"]+)\"|'([^']+)'|([A-Za-z0-9_]+))",
+    re.IGNORECASE,
+)
+_JIRA_IN_PROJECT_RE = re.compile(r"\bproject\s+(?:not\s+)?in\s*\(([^)]+)\)", re.IGNORECASE)
+_JIRA_EQ_ISSUE_RE = re.compile(
+    r"\b(?:key|issuekey|issue|parent)\s*(?:=|!=)\s*(?:\"([^\"]+)\"|'([^']+)'|([A-Za-z0-9_]+-[0-9]+))",
+    re.IGNORECASE,
+)
+_JIRA_IN_ISSUE_RE = re.compile(
+    r"\b(?:key|issuekey|issue|parent)\s+(?:not\s+)?in\s*\(([^)]+)\)",
+    re.IGNORECASE,
+)
 _JIRA_ISSUE_TOKEN_RE = re.compile(r"\b([A-Z][A-Z0-9_]+)-[0-9]+\b")
-_CONF_EQ_SPACE_RE = re.compile(r"\bspace\s*=\s*(?:\"([^\"]+)\"|'([^']+)'|([A-Za-z0-9_~-]+))", re.IGNORECASE)
-_CONF_IN_SPACE_RE = re.compile(r"\bspace\s+in\s*\(([^)]+)\)", re.IGNORECASE)
+_CONF_EQ_SPACE_RE = re.compile(
+    r"\bspace\s*(?:=|!=)\s*(?:\"([^\"]+)\"|'([^']+)'|([A-Za-z0-9_~-]+))",
+    re.IGNORECASE,
+)
+_CONF_IN_SPACE_RE = re.compile(r"\bspace\s+(?:not\s+)?in\s*\(([^)]+)\)", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -335,6 +349,22 @@ def scope_jira_jql(
                     raise error_cls(
                         f"JQL references disallowed Jira project {proj!r}; allowed: {', '.join(allowed)}"
                     )
+        for match in _JIRA_EQ_ISSUE_RE.finditer(raw):
+            token = (match.group(1) or match.group(2) or match.group(3) or "").strip()
+            if "-" in token:
+                proj = token.split("-", 1)[0].upper()
+                if proj not in allowed_set:
+                    raise error_cls(
+                        f"JQL references disallowed Jira project {proj!r}; allowed: {', '.join(allowed)}"
+                    )
+        for match in _JIRA_IN_ISSUE_RE.finditer(raw):
+            for token in _parse_token_list(match.group(1)):
+                if "-" in token:
+                    proj = token.split("-", 1)[0].upper()
+                    if proj not in allowed_set:
+                        raise error_cls(
+                            f"JQL references disallowed Jira project {proj!r}; allowed: {', '.join(allowed)}"
+                        )
         for match in _JIRA_ISSUE_TOKEN_RE.finditer(raw):
             proj = match.group(1).upper()
             if proj not in allowed_set:
