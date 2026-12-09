@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
-import json
 import os
-import stat
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from collector.bucket import CollectorBucket, RenditionInput, StoredReceipt
+from collector.bucket import (
+    CollectorBucket,
+    RenditionInput,
+    StoredReceipt,
+    assert_safe_storage_path,
+    read_regular_file_bytes,
+)
 from collector.connectors.atlassian import (
     AtlassianError,
-    normalized_ticket_to_markdown,
+    build_jira_ticket_renditions,
     parse_jira_xml_export,
 )
 from collector.constants import IGNORED_EXACT_NAMES, IGNORED_SUFFIXES
@@ -32,25 +36,6 @@ def is_ignored_dropbox_entry(name: str) -> bool:
     return any(name.endswith(sfx) or lower.endswith(sfx.lower()) for sfx in IGNORED_SUFFIXES)
 
 
-def _read_regular_file_once(path: Path) -> bytes:
-    before = path.stat(follow_symlinks=False)
-    if stat.S_ISLNK(before.st_mode) or not stat.S_ISREG(before.st_mode):
-        raise DropboxError(f"Refusing non-regular or symlinked file: {path}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags)
-    with os.fdopen(fd, "rb") as handle:
-        data = handle.read()
-        after = os.fstat(handle.fileno())
-    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
-        after.st_dev,
-        after.st_ino,
-        len(data),
-        after.st_mtime_ns,
-    ):
-        raise DropboxError(f"File mutated concurrently during dropbox scan: {path}")
-    return data
-
-
 def _maybe_jira_xml_renditions(filename: str, data: bytes) -> tuple[list[RenditionInput], dict[str, Any]]:
     if not filename.lower().endswith(".xml"):
         return [], {}
@@ -59,18 +44,8 @@ def _maybe_jira_xml_renditions(filename: str, data: bytes) -> tuple[list[Renditi
     except AtlassianError:
         return [], {}
     key = parsed["key"]
-    md_bytes = normalized_ticket_to_markdown(parsed).encode("utf-8")
-    norm_bytes = (json.dumps(parsed, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
     return (
-        [
-            RenditionInput(role="markdown", data=md_bytes, filename=f"{key}.md", mime="text/markdown"),
-            RenditionInput(
-                role="normalized-ticket",
-                data=norm_bytes,
-                filename=f"{key}.ticket.json",
-                mime="application/json",
-            ),
-        ],
+        build_jira_ticket_renditions(key, normalized_ticket=parsed),
         {"detected_format": "jira-rss-xml", "issue_key": key},
     )
 
@@ -85,9 +60,7 @@ def scan_dropbox(
     source_scope: str = "restricted",
 ) -> dict[str, Any]:
     """Scan a local dropbox directory without following symlinks and record receipts."""
-    root = Path(dropbox_dir).expanduser().absolute()
-    if any(part.is_symlink() for part in (root, *root.parents)):
-        raise DropboxError(f"Refusing symlinked dropbox root or ancestor: {dropbox_dir}")
+    root = assert_safe_storage_path(dropbox_dir, error_cls=DropboxError)
     if not root.is_dir():
         raise DropboxError(f"Dropbox directory does not exist: {root}")
 
@@ -114,8 +87,7 @@ def scan_dropbox(
                 ignored_paths.append(rel_posix)
                 continue
 
-            file_path = Path(entry.path)
-            raw_bytes = _read_regular_file_once(file_path)
+            raw_bytes = read_regular_file_bytes(Path(entry.path), error_cls=DropboxError)
             safe_name = sanitize_filename(entry.name)
             mime = guess_mime(safe_name)
             handling = detect_handling(

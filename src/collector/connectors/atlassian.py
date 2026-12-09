@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 import base64
-import json
-import os
 import re
-import stat
-import urllib.error
 import urllib.parse
-import urllib.request
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from collector.bucket import AttachmentInput, CollectorBucket, RenditionInput, StoredReceipt
+from collector.bucket import (
+    AttachmentInput,
+    CollectorBucket,
+    RenditionInput,
+    StoredReceipt,
+    assert_safe_storage_path,
+    canonical_json_bytes,
+    read_regular_file_bytes,
+)
+from collector.connectors import HttpOpener, http_get_bytes, http_get_json
 from collector.constants import JIRA_KEY_RE
 from collector.handling import detect_handling, guess_mime, html_to_text, sanitize_filename
 
@@ -54,32 +58,6 @@ def _adf_to_text(node: Any) -> str:
     if node_type == "listItem":
         return "- " + children.strip() + "\n"
     return children
-
-
-def _canonical_json(payload: Any) -> bytes:
-    return (json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
-
-
-def _safe_read_regular_bytes(path: Path) -> bytes:
-    resolved = path.expanduser().absolute()
-    if ".." in path.parts or any(p.is_symlink() for p in (resolved, *resolved.parents)):
-        raise AtlassianError(f"Unsafe or symlinked path refused: {path}")
-    before = resolved.stat(follow_symlinks=False)
-    if not stat.S_ISREG(before.st_mode):
-        raise AtlassianError(f"Not a regular file: {path}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(resolved, flags)
-    with os.fdopen(fd, "rb") as handle:
-        data = handle.read()
-        after = os.fstat(handle.fileno())
-    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
-        after.st_dev,
-        after.st_ino,
-        len(data),
-        after.st_mtime_ns,
-    ):
-        raise AtlassianError(f"File mutated concurrently during read: {path}")
-    return data
 
 
 def _xml_text(element: ET.Element, xpath: str) -> str:
@@ -187,26 +165,43 @@ def normalized_ticket_to_markdown(ticket: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+def build_jira_ticket_renditions(
+    key: str,
+    *,
+    normalized_ticket: dict[str, Any],
+    markdown_bytes: bytes | None = None,
+) -> list[RenditionInput]:
+    md = (
+        markdown_bytes
+        if markdown_bytes is not None
+        else normalized_ticket_to_markdown(normalized_ticket).encode("utf-8")
+    )
+    return [
+        RenditionInput(role="markdown", data=md, filename=f"{key}.md", mime="text/markdown"),
+        RenditionInput(
+            role="normalized-ticket",
+            data=canonical_json_bytes(normalized_ticket),
+            filename=f"{key}.ticket.json",
+            mime="application/json",
+        ),
+    ]
+
+
 def jira_issue_to_normalized(issue: dict[str, Any], base_url: str) -> dict[str, Any]:
     fields = issue.get("fields") or {}
     key = str(issue["key"])
-    desc_raw = fields.get("description")
-    desc_text = _adf_to_text(desc_raw).strip() if isinstance(desc_raw, (dict, list)) else str(desc_raw or "").strip()
+    desc_text = _adf_to_text(fields.get("description")).strip()
     parent_obj = fields.get("parent")
     parent_key = parent_obj.get("key") if isinstance(parent_obj, dict) else None
     project_obj = fields.get("project") if isinstance(fields.get("project"), dict) else {}
     comments_list: list[dict[str, str]] = []
     for item in (fields.get("comment") or {}).get("comments") or []:
-        body_raw = item.get("body")
-        body_text = (
-            _adf_to_text(body_raw).strip() if isinstance(body_raw, (dict, list)) else str(body_raw or "").strip()
-        )
         comments_list.append(
             {
                 "id": str(item.get("id") or ""),
                 "author": _user_display_name(item.get("author")),
                 "created": str(item.get("created") or ""),
-                "body_text": body_text,
+                "body_text": _adf_to_text(item.get("body")).strip(),
             }
         )
     return {
@@ -310,47 +305,32 @@ class AtlassianClient:
         email: str,
         token: str,
         confluence_base: str | None = None,
-        opener: Callable[[urllib.request.Request, int], bytes] | None = None,
+        opener: HttpOpener | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.confluence_base = (confluence_base or f"{self.base_url}/wiki").rstrip("/")
         self._auth_header = "Basic " + base64.b64encode(f"{email}:{token}".encode()).decode("ascii")
-        self._opener = opener or self._default_opener
-
-    @staticmethod
-    def _default_opener(req: urllib.request.Request, timeout: int) -> bytes:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
-            return resp.read()
+        self._opener = opener
 
     def _get_bytes(self, url: str, *, accept: str = "application/json", timeout: int = 60) -> bytes:
-        parsed = urllib.parse.urlparse(url)
-        if parsed.scheme not in {"https", "http"}:
-            raise AtlassianError(f"Unsupported URL scheme: {parsed.scheme!r}")
-        req = urllib.request.Request(
+        return http_get_bytes(
             url,
-            method="GET",
-            headers={
-                "Authorization": self._auth_header,
-                "Accept": accept,
-            },
+            headers={"Authorization": self._auth_header, "Accept": accept},
+            opener=self._opener,
+            timeout=timeout,
+            error_cls=AtlassianError,
         )
-        try:
-            return self._opener(req, timeout)
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:400]
-            raise AtlassianError(f"HTTP {exc.code} GET {parsed.path}: {detail}") from exc
-        except urllib.error.URLError as exc:
-            raise AtlassianError(f"Network error GET {parsed.path}: {exc.reason}") from exc
 
     def _get_json(self, base: str, path: str, params: dict[str, Any] | None = None) -> Any:
-        url = f"{base.rstrip('/')}/{path.lstrip('/')}"
-        if params:
-            url += "?" + urllib.parse.urlencode(params)
-        raw = self._get_bytes(url, accept="application/json", timeout=60)
-        try:
-            return json.loads(raw.decode("utf-8"))
-        except json.JSONDecodeError as exc:
-            raise AtlassianError(f"Non-JSON response from {path}") from exc
+        return http_get_json(
+            f"{base.rstrip('/')}/{path.lstrip('/')}",
+            params=params,
+            headers={"Authorization": self._auth_header, "Accept": "application/json"},
+            opener=self._opener,
+            timeout=60,
+            error_cls=AtlassianError,
+            non_json_message=f"Non-JSON response from {path}",
+        )
 
     # --- Jira read-only methods ---
 
@@ -358,6 +338,8 @@ class AtlassianClient:
         return self._get_json(self.base_url, "/rest/api/3/myself")
 
     def search_jira(self, jql: str, *, limit: int = 50) -> list[dict[str, Any]]:
+        if limit <= 0:
+            return []
         issues: list[dict[str, Any]] = []
         next_token: str | None = None
         while len(issues) < limit:
@@ -406,9 +388,13 @@ class AtlassianClient:
         for key in target_keys:
             issue = self.get_jira_issue(key)
             fields = issue.get("fields") or {}
-            raw_json = _canonical_json(issue)
+            raw_json = canonical_json_bytes(issue)
             md_bytes = jira_issue_to_markdown(issue, self.base_url).encode("utf-8")
-            norm_bytes = _canonical_json(jira_issue_to_normalized(issue, self.base_url))
+            renditions = build_jira_ticket_renditions(
+                key,
+                normalized_ticket=jira_issue_to_normalized(issue, self.base_url),
+                markdown_bytes=md_bytes,
+            )
 
             attachments: list[AttachmentInput] = []
             errors: list[str] = []
@@ -461,15 +447,7 @@ class AtlassianClient:
                     artifact_bytes=raw_json,
                     artifact_filename=f"{key}.json",
                     artifact_mime="application/json",
-                    renditions=[
-                        RenditionInput(role="markdown", data=md_bytes, filename=f"{key}.md", mime="text/markdown"),
-                        RenditionInput(
-                            role="normalized-ticket",
-                            data=norm_bytes,
-                            filename=f"{key}.ticket.json",
-                            mime="application/json",
-                        ),
-                    ],
+                    renditions=renditions,
                     attachments=attachments,
                     handling=handling,
                     metadata=metadata,
@@ -480,46 +458,51 @@ class AtlassianClient:
 
     # --- Confluence read-only methods ---
 
-    def list_confluence_spaces(self, *, limit: int = 50, page_limit: int = 100) -> list[dict[str, Any]]:
-        if limit <= 0:
+    def _paginate_confluence(
+        self,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        limit: int | None = None,
+        page_limit: int = 100,
+        errors: list[str] | None = None,
+        error_prefix: str = "listing failed",
+    ) -> list[dict[str, Any]]:
+        if limit is not None and limit <= 0:
             return []
         req_cap = max(1, min(page_limit, 100))
-        results: list[dict[str, Any]] = []
+        items: list[dict[str, Any]] = []
         start = 0
-        while len(results) < limit:
-            req_size = min(req_cap, limit - len(results))
-            data = self._get_json(self.confluence_base, "/rest/api/space", {"limit": req_size, "start": start})
+        while limit is None or len(items) < limit:
+            req_size = req_cap if limit is None else min(req_cap, limit - len(items))
+            query = {**(params or {}), "limit": req_size, "start": start}
+            try:
+                data = self._get_json(self.confluence_base, path, query)
+            except AtlassianError as exc:
+                if errors is None:
+                    raise
+                errors.append(f"{error_prefix} at start={start}: {exc}")
+                break
             batch = list(data.get("results") or [])
             if not batch:
                 break
-            results.extend(batch)
+            items.extend(batch)
             has_next = bool((data.get("_links") or {}).get("next"))
             if not has_next and len(batch) < req_size:
                 break
             start += len(batch)
-        return results[:limit]
+        return items[:limit] if limit is not None else items
+
+    def list_confluence_spaces(self, *, limit: int = 50, page_limit: int = 100) -> list[dict[str, Any]]:
+        return self._paginate_confluence("/rest/api/space", limit=limit, page_limit=page_limit)
 
     def search_confluence_pages(self, cql: str, *, limit: int = 50) -> list[dict[str, Any]]:
-        results: list[dict[str, Any]] = []
-        start = 0
-        while len(results) < limit:
-            page_size = min(50, limit - len(results))
-            data = self._get_json(
-                self.confluence_base,
-                "/rest/api/content/search",
-                {
-                    "cql": cql,
-                    "limit": page_size,
-                    "start": start,
-                    "expand": "version,space",
-                },
-            )
-            batch = data.get("results") or []
-            results.extend(batch)
-            if len(batch) < page_size:
-                break
-            start += len(batch)
-        return results[:limit]
+        return self._paginate_confluence(
+            "/rest/api/content/search",
+            params={"cql": cql, "expand": "version,space"},
+            limit=limit,
+            page_limit=50,
+        )
 
     def get_confluence_page(self, page_id: str) -> dict[str, Any]:
         cleaned = str(page_id).strip()
@@ -531,38 +514,11 @@ class AtlassianClient:
             {"expand": "body.storage,version,space,ancestors"},
         )
 
-    def _fetch_confluence_attachments_paginated(
-        self, page_id: str, *, page_limit: int = 100
-    ) -> tuple[list[dict[str, Any]], list[str]]:
-        req_size = max(1, min(page_limit, 100))
-        items: list[dict[str, Any]] = []
-        errors: list[str] = []
-        start = 0
-        while True:
-            try:
-                data = self._get_json(
-                    self.confluence_base,
-                    f"/rest/api/content/{page_id}/child/attachment",
-                    {"limit": req_size, "start": start},
-                )
-            except AtlassianError as exc:
-                errors.append(f"attachment listing failed at start={start}: {exc}")
-                break
-            batch = list(data.get("results") or [])
-            if not batch:
-                break
-            items.extend(batch)
-            has_next = bool((data.get("_links") or {}).get("next"))
-            if not has_next and len(batch) < req_size:
-                break
-            start += len(batch)
-        return items, errors
-
     def list_confluence_page_attachments(self, page_id: str, *, page_limit: int = 100) -> list[dict[str, Any]]:
-        items, errors = self._fetch_confluence_attachments_paginated(page_id, page_limit=page_limit)
-        if errors:
-            raise AtlassianError(errors[0])
-        return items
+        return self._paginate_confluence(
+            f"/rest/api/content/{page_id}/child/attachment",
+            page_limit=page_limit,
+        )
 
     def collect_confluence(
         self,
@@ -577,7 +533,7 @@ class AtlassianClient:
         explicit_cui: bool = False,
         explicit_markings: Iterable[str] = (),
     ) -> list[StoredReceipt]:
-        target_ids = [str(pid).strip() for pid in page_ids if str(pid).strip()]
+        target_ids = list(dict.fromkeys(str(pid).strip() for pid in page_ids if str(pid).strip()))
         query_cql = cql
         if space_key and not query_cql:
             if not re.fullmatch(r"[A-Za-z0-9_~-]+", space_key):
@@ -598,7 +554,7 @@ class AtlassianClient:
             webui = ((page.get("_links") or {}).get("webui") or f"/pages/{canonical_id}").lstrip("/")
             locator = f"{self.confluence_base}/{webui}"
 
-            raw_json = _canonical_json(page)
+            raw_json = canonical_json_bytes(page)
             storage_xhtml = (((page.get("body") or {}).get("storage") or {}).get("value") or "").encode("utf-8")
             md_bytes = confluence_page_to_markdown(page, self.confluence_base).encode("utf-8")
 
@@ -623,10 +579,12 @@ class AtlassianClient:
             attachments: list[AttachmentInput] = []
             errors: list[str] = []
             if include_attachments:
-                att_items, list_errors = self._fetch_confluence_attachments_paginated(
-                    canonical_id, page_limit=attachment_page_limit
+                att_items = self._paginate_confluence(
+                    f"/rest/api/content/{canonical_id}/child/attachment",
+                    page_limit=attachment_page_limit,
+                    errors=errors,
+                    error_prefix="attachment listing failed",
                 )
-                errors.extend(list_errors)
                 for att in att_items:
                     att_id = str(att.get("id") or "att")
                     att_title = sanitize_filename(str(att.get("title") or f"{att_id}.bin"))
@@ -698,19 +656,18 @@ def collect_jira_xml(
     explicit_markings: Iterable[str] = (),
 ) -> list[StoredReceipt]:
     """Ingest a local Jira RSS/XML file or directory of .xml files into the bucket."""
-    target = Path(source_path).expanduser().absolute()
-    if target.is_dir() and not target.is_symlink():
+    target = assert_safe_storage_path(source_path, error_cls=AtlassianError)
+    if target.is_dir():
         xml_files = sorted(p for p in target.glob("*.xml") if p.is_file() and not p.is_symlink())
     else:
         xml_files = [target]
 
     stored: list[StoredReceipt] = []
     for xml_file in xml_files:
-        raw_bytes = _safe_read_regular_bytes(xml_file)
+        raw_bytes = read_regular_file_bytes(xml_file, error_cls=AtlassianError)
         parsed = parse_jira_xml_export(raw_bytes)
         key = parsed["key"]
-        md_bytes = normalized_ticket_to_markdown(parsed).encode("utf-8")
-        norm_bytes = _canonical_json(parsed)
+        renditions = build_jira_ticket_renditions(key, normalized_ticket=parsed)
         handling = detect_handling(
             raw_bytes,
             mime="application/xml",
@@ -734,15 +691,7 @@ def collect_jira_xml(
                 artifact_bytes=raw_bytes,
                 artifact_filename=f"{key}.xml",
                 artifact_mime="application/xml",
-                renditions=[
-                    RenditionInput(role="markdown", data=md_bytes, filename=f"{key}.md", mime="text/markdown"),
-                    RenditionInput(
-                        role="normalized-ticket",
-                        data=norm_bytes,
-                        filename=f"{key}.ticket.json",
-                        mime="application/json",
-                    ),
-                ],
+                renditions=renditions,
                 attachments=[],
                 handling=handling,
                 metadata={"source_format": "jira-rss-xml", "issue_key": key},

@@ -7,19 +7,23 @@ import datetime as dt
 import email
 import email.policy
 import json
-import os
 import re
-import stat
 import subprocess
-import urllib.error
-import urllib.parse
-import urllib.request
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
-from collector.bucket import AttachmentInput, CollectorBucket, RenditionInput, StoredReceipt
+from collector.bucket import (
+    AttachmentInput,
+    CollectorBucket,
+    RenditionInput,
+    StoredReceipt,
+    assert_safe_storage_path,
+    canonical_json_bytes,
+    read_regular_file_bytes,
+)
 from collector.config import primary_config_dir, write_private_env_file
+from collector.connectors import HttpOpener, http_get_json
 from collector.constants import ENV_MAIL_RCLONE_REMOTE, ENV_MAIL_WEBAPP_URL, MAIL_ENV_FILENAMES
 from collector.handling import detect_handling, guess_mime, html_to_text, sanitize_filename
 
@@ -28,10 +32,6 @@ WEBAPP_URL_RE = re.compile(r"^https://script\.google\.com/.+/exec$")
 
 class EmailConnectorError(RuntimeError):
     """Raised when Gmail web-app authentication, transport, or .eml parsing fails."""
-
-
-def _canonical_json(payload: Any) -> bytes:
-    return (json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
 
 
 def _decode_urlsafe_b64(encoded: str) -> bytes:
@@ -119,7 +119,7 @@ class GmailWebAppClient:
         *,
         webapp_url: str,
         token_provider: Callable[[], str],
-        opener: Callable[[urllib.request.Request, int], bytes] | None = None,
+        opener: HttpOpener | None = None,
     ) -> None:
         if not webapp_url or not WEBAPP_URL_RE.fullmatch(webapp_url.strip()):
             raise EmailConnectorError(
@@ -127,37 +127,19 @@ class GmailWebAppClient:
             )
         self.webapp_url = webapp_url.strip()
         self._token_provider = token_provider
-        self._opener = opener or self._default_opener
-
-    @staticmethod
-    def _default_opener(req: urllib.request.Request, timeout: int) -> bytes:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
-            return resp.read()
+        self._opener = opener
 
     def call(self, **params: Any) -> Any:
-        clean_params = {k: v for k, v in params.items() if v is not None}
-        url = f"{self.webapp_url}?{urllib.parse.urlencode(clean_params)}"
-        req = urllib.request.Request(
-            url,
-            method="GET",
+        payload = http_get_json(
+            self.webapp_url,
+            params=params,
             headers={"Authorization": f"Bearer {self._token_provider()}"},
+            opener=self._opener,
+            timeout=120,
+            error_cls=EmailConnectorError,
+            http_error_hint="verify Gmail web-app deployment access is 'Only myself' and OAuth token is active",
+            non_json_message="Gmail web app returned non-JSON (likely an unauthenticated sign-in redirect)",
         )
-        try:
-            raw = self._opener(req, 120)
-        except urllib.error.HTTPError as exc:
-            raise EmailConnectorError(
-                f"HTTP {exc.code} from Gmail web app "
-                "(verify deployment access is 'Only myself' and OAuth token is active)"
-            ) from exc
-        except urllib.error.URLError as exc:
-            raise EmailConnectorError(f"Network error calling Gmail web app: {exc.reason}") from exc
-
-        try:
-            payload = json.loads(raw.decode("utf-8"))
-        except json.JSONDecodeError as exc:
-            raise EmailConnectorError(
-                "Gmail web app returned non-JSON (likely an unauthenticated sign-in redirect)"
-            ) from exc
         if isinstance(payload, dict) and payload.get("error"):
             raise EmailConnectorError(f"Gmail web-app error: {payload['error']}")
         return payload
@@ -253,7 +235,7 @@ class GmailWebAppClient:
         stored: list[StoredReceipt] = []
         for mid in target_ids:
             msg = self.get_message(mid)
-            raw_json = _canonical_json(msg)
+            raw_json = canonical_json_bytes(msg)
             md_bytes = message_to_markdown(msg).encode("utf-8")
 
             attachments: list[AttachmentInput] = []
@@ -320,28 +302,6 @@ class GmailWebAppClient:
         return stored
 
 
-def _read_regular_eml_bytes(path: Path) -> bytes:
-    resolved = path.expanduser().absolute()
-    if ".." in path.parts or any(p.is_symlink() for p in (resolved, *resolved.parents)):
-        raise EmailConnectorError(f"Unsafe or symlinked .eml path refused: {path}")
-    before = resolved.stat(follow_symlinks=False)
-    if not stat.S_ISREG(before.st_mode):
-        raise EmailConnectorError(f"Not a regular file: {path}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(resolved, flags)
-    with os.fdopen(fd, "rb") as handle:
-        data = handle.read()
-        after = os.fstat(handle.fileno())
-    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
-        after.st_dev,
-        after.st_ino,
-        len(data),
-        after.st_mtime_ns,
-    ):
-        raise EmailConnectorError(f"Concurrent mutation detected reading {path}")
-    return data
-
-
 def parse_eml_bytes(raw_bytes: bytes, *, default_id: str = "message") -> tuple[dict[str, Any], list[AttachmentInput]]:
     """Parse RFC 5322 .eml bytes into normalized message metadata and extracted binary attachments."""
     msg = email.message_from_bytes(raw_bytes, policy=email.policy.default)
@@ -388,14 +348,14 @@ def parse_eml_bytes(raw_bytes: bytes, *, default_id: str = "message") -> tuple[d
 
 
 def list_local_eml(inbox_dir: Path | str, *, limit: int = 50) -> list[dict[str, Any]]:
-    root = Path(inbox_dir).expanduser().absolute()
-    if not root.is_dir() or root.is_symlink():
+    root = assert_safe_storage_path(inbox_dir, error_cls=EmailConnectorError)
+    if not root.is_dir():
         raise EmailConnectorError(f"Invalid .eml directory: {inbox_dir}")
     records: list[dict[str, Any]] = []
     for path in sorted(root.glob("*.eml")):
         if path.is_symlink() or not path.is_file():
             continue
-        parsed, _ = parse_eml_bytes(_read_regular_eml_bytes(path), default_id=path.stem)
+        parsed, _ = parse_eml_bytes(read_regular_file_bytes(path, error_cls=EmailConnectorError), default_id=path.stem)
         records.append(parsed)
         if len(records) >= limit:
             break
@@ -412,9 +372,7 @@ def collect_local_eml(
     explicit_markings: Iterable[str] = (),
 ) -> list[StoredReceipt]:
     """Ingest a single .eml file or directory of .eml files with extracted attachments."""
-    target = Path(source_path).expanduser().absolute()
-    if any(p.is_symlink() for p in (target, *target.parents)):
-        raise EmailConnectorError(f"Refusing symlinked .eml source path: {source_path}")
+    target = assert_safe_storage_path(source_path, error_cls=EmailConnectorError)
 
     if target.is_dir():
         root_dir = target
@@ -426,7 +384,7 @@ def collect_local_eml(
     stored: list[StoredReceipt] = []
     for eml_file in eml_files:
         rel_posix = eml_file.relative_to(root_dir).as_posix()
-        raw_bytes = _read_regular_eml_bytes(eml_file)
+        raw_bytes = read_regular_file_bytes(eml_file, error_cls=EmailConnectorError)
         parsed, extracted_attachments = parse_eml_bytes(raw_bytes, default_id=eml_file.stem)
         md_bytes = message_to_markdown(parsed).encode("utf-8")
         handling = detect_handling(

@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import io
 import json
 import tempfile
 import unittest
+import urllib.error
 import urllib.parse
 import urllib.request
+from email.message import Message
 from pathlib import Path
 
 from collector.bucket import CollectorBucket
+from collector.connectors import default_http_opener, http_get_bytes
 from collector.connectors.atlassian import (
     AtlassianClient,
     AtlassianError,
@@ -255,6 +259,17 @@ class AtlassianConnectorTests(unittest.TestCase):
         self.assertEqual(partial_receipt["scan_completeness"], "partial")
         self.assertEqual([a["attachment_id"] for a in partial_receipt["attachments"]], ["a1", "a2"])
         self.assertTrue(any("start=2" in e for e in partial_receipt["metadata"]["errors"]))
+
+    def test_shared_http_helper_enforces_get_and_closes_http_errors(self) -> None:
+        post_req = urllib.request.Request("https://example.org/api", method="POST")
+        with self.assertRaises(ValueError):
+            default_http_opener(post_req, 5)
+
+        def failing_opener(req: urllib.request.Request, timeout: int) -> bytes:
+            raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", Message(), io.BytesIO(b"denied"))
+
+        with self.assertRaisesRegex(AtlassianError, "HTTP 403 GET /api: denied"):
+            http_get_bytes("https://example.org/api", headers={}, opener=failing_opener, error_cls=AtlassianError)
 
 
 if __name__ == "__main__":

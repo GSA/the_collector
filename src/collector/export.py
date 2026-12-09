@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
 from pathlib import Path
@@ -12,8 +11,10 @@ from collector.bucket import (
     BucketError,
     CollectorBucket,
     assert_safe_storage_path,
+    canonical_json_bytes,
     compute_upstream_key,
     ensure_private_directory,
+    write_private_bytes,
 )
 from collector.constants import (
     LIBRARIAN_DESCRIPTOR_SUFFIX,
@@ -40,14 +41,13 @@ def _safe_local_component(raw: str) -> str:
     return sanitize_filename(raw)
 
 
-def _write_private_file(path: Path, data: bytes) -> None:
-    safe_path = assert_safe_storage_path(path)
-    safe_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(safe_path.parent, 0o700)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(safe_path, flags, 0o600)
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(data)
+def _prepare_export_dir(out_dir: Path | str, *, enforce_private: bool) -> Path:
+    dest = assert_safe_storage_path(out_dir)
+    if enforce_private:
+        ensure_private_directory(dest)
+    dest.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(dest, 0o700)
+    return dest
 
 
 def _select_primary_for_librarian(receipt: dict[str, Any]) -> dict[str, Any] | None:
@@ -117,12 +117,8 @@ def export_librarian_drop(
     enforce_private: bool = True,
 ) -> dict[str, Any]:
     """Materialize a Librarian .librarian-drop directory with v1 .submission.json descriptors."""
-    dest = assert_safe_storage_path(out_dir)
-    if enforce_private:
-        ensure_private_directory(dest)
-    dest.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(dest, 0o700)
-    _write_private_file(dest / LIBRARIAN_DROP_MARKER, b"")
+    dest = _prepare_export_dir(out_dir, enforce_private=enforce_private)
+    write_private_bytes(dest / LIBRARIAN_DROP_MARKER, b"")
 
     exported = 0
     skipped = 0
@@ -165,9 +161,8 @@ def export_librarian_drop(
                 origin=item_origin,
                 expected_sha256=blob_ref["sha256"],
             )
-            _write_private_file(dest / staged_name, bucket.read_blob(blob_ref))
-            desc_bytes = (json.dumps(descriptor, indent=2, sort_keys=True) + "\n").encode("utf-8")
-            _write_private_file(dest / f"{staged_name}{LIBRARIAN_DESCRIPTOR_SUFFIX}", desc_bytes)
+            write_private_bytes(dest / staged_name, bucket.read_blob(blob_ref))
+            write_private_bytes(dest / f"{staged_name}{LIBRARIAN_DESCRIPTOR_SUFFIX}", canonical_json_bytes(descriptor))
             exported += 1
 
     return {"drop_dir": str(dest), "exported_submissions": exported, "skipped_items": skipped}
@@ -183,22 +178,26 @@ def export_cohort_inbox(
     enforce_private: bool = True,
 ) -> dict[str, Any]:
     """Materialize a deterministic, collision-resistant cohort --inbox tree."""
-    dest = assert_safe_storage_path(out_dir)
-    if enforce_private:
-        ensure_private_directory(dest)
-    dest.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(dest, 0o700)
+    dest = _prepare_export_dir(out_dir, enforce_private=enforce_private)
 
     files_written = 0
     claimed_files: set[Path] = set()
     claimed_dirs: set[Path] = {dest}
 
-    def _register_file(file_path: Path) -> None:
+    def _stage_file(file_path: Path, blob_ref: dict[str, Any]) -> None:
+        nonlocal files_written
         claimed_files.add(file_path)
         anc = file_path.parent
         while anc != dest and dest in anc.parents:
             claimed_dirs.add(anc)
             anc = anc.parent
+        write_private_bytes(file_path, bucket.read_blob(blob_ref))
+        files_written += 1
+
+    def _stage_attachments(target_dir: Path, attachments: list[dict[str, Any]]) -> None:
+        for idx, att in enumerate(attachments, start=1):
+            att_name = sanitize_filename(f"att-{idx:02d}-{att['filename']}")
+            _stage_file(target_dir / att_name, att)
 
     for receipt in bucket.iter_receipts(connector=connector, system=system, latest_only=True):
         id_tag = compute_upstream_key(receipt["origin"])[:12]
@@ -223,20 +222,13 @@ def export_cohort_inbox(
                 p_obj = Path(primary_name)
                 primary_name = _safe_local_component(f"{p_obj.stem}--{id_tag}{p_obj.suffix}")
                 primary_path = item_dir / primary_name
-            _register_file(primary_path)
-            _write_private_file(primary_path, bucket.read_blob(receipt["artifact"]))
-            files_written += 1
+            _stage_file(primary_path, receipt["artifact"])
             if include_attachments and receipt["attachments"]:
                 att_dir = item_dir / f"{primary_name}--{id_tag}.attachments"
                 if att_dir in claimed_files:
                     att_dir = item_dir / f"{primary_name}--attdir-{id_tag}"
                 claimed_dirs.add(att_dir)
-                for idx, att in enumerate(receipt["attachments"], start=1):
-                    att_name = sanitize_filename(f"att-{idx:02d}-{att['filename']}")
-                    att_path = att_dir / att_name
-                    _register_file(att_path)
-                    _write_private_file(att_path, bucket.read_blob(att))
-                    files_written += 1
+                _stage_attachments(att_dir, receipt["attachments"])
             continue
 
         item_dir = (
@@ -247,17 +239,9 @@ def export_cohort_inbox(
         claimed_dirs.add(item_dir.parent)
         claimed_dirs.add(item_dir)
         primary = _select_primary_for_librarian(receipt) or receipt["artifact"]
-        primary_path = item_dir / primary["filename"]
-        _register_file(primary_path)
-        _write_private_file(primary_path, bucket.read_blob(primary))
-        files_written += 1
+        _stage_file(item_dir / primary["filename"], primary)
         if include_attachments:
-            for idx, att in enumerate(receipt["attachments"], start=1):
-                att_name = sanitize_filename(f"att-{idx:02d}-{att['filename']}")
-                att_path = item_dir / att_name
-                _register_file(att_path)
-                _write_private_file(att_path, bucket.read_blob(att))
-                files_written += 1
+            _stage_attachments(item_dir, receipt["attachments"])
 
     return {"inbox_dir": str(dest), "files_written": files_written}
 
@@ -274,14 +258,10 @@ def export_jira_ticket(
     rendition = next((r for r in receipt["renditions"] if r["role"] == "normalized-ticket"), None)
     if rendition is None:
         raise BucketError(f"Receipt {receipt_id} has no normalized-ticket rendition")
-    dest = assert_safe_storage_path(out_dir)
-    if enforce_private:
-        ensure_private_directory(dest)
-    dest.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(dest, 0o700)
+    dest = _prepare_export_dir(out_dir, enforce_private=enforce_private)
 
     ticket_path = dest / "ticket.json"
     receipt_out = dest / "collector-receipt.json"
-    _write_private_file(ticket_path, bucket.read_blob(rendition))
-    _write_private_file(receipt_out, (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    write_private_bytes(ticket_path, bucket.read_blob(rendition))
+    write_private_bytes(receipt_out, canonical_json_bytes(receipt))
     return {"ticket_json": str(ticket_path), "receipt_json": str(receipt_out)}
