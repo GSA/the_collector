@@ -1,0 +1,11 @@
+.kata.local.toml
+.local/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+out/
+bucket/
+*:Zone.Identifier

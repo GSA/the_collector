@@ -1,0 +1,96 @@
+"""Centralized constants, schema identifiers, environment keys, and format tables."""
+
+import re
+
+APP_NAME = "the_collector"
+APP_SLUG = "collector"
+APP_VERSION = "0.1.0"
+
+BUCKET_SCHEMA = "collector.bucket/v1"
+BUCKET_MANIFEST = "collector-bucket.json"
+RECEIPT_SCHEMA = "collector.receipt/v1"
+
+# Environment variable names (centralized here; modules never hard-code env names).
+ENV_CONFIG_DIR = "COLLECTOR_CONFIG_DIR"
+ENV_LEGACY_CONFIG_DIRS = "COLLECTOR_LEGACY_CONFIG_DIRS"
+ENV_DEFAULT_BUCKET = "COLLECTOR_BUCKET_DIR"
+
+ENV_MAIL_WEBAPP_URL = ("COLLECTOR_MAIL_WEBAPP_URL", "MAIL_WEBAPP_URL")
+ENV_MAIL_BEARER_TOKEN = ("COLLECTOR_MAIL_BEARER_TOKEN",)
+ENV_MAIL_RCLONE_REMOTE = ("COLLECTOR_MAIL_RCLONE_REMOTE", "MAIL_RCLONE_REMOTE")
+
+ENV_ATLASSIAN_BASE = ("COLLECTOR_ATLASSIAN_BASE", "JIRA_BASE")
+ENV_CONFLUENCE_BASE = ("COLLECTOR_CONFLUENCE_BASE", "CONFLUENCE_BASE")
+ENV_ATLASSIAN_EMAIL = ("COLLECTOR_ATLASSIAN_EMAIL", "JIRA_EMAIL")
+ENV_ATLASSIAN_TOKEN = ("COLLECTOR_ATLASSIAN_TOKEN", "JIRA_TOKEN")
+
+MAIL_ENV_FILENAMES = ("mail.env",)
+ATLASSIAN_ENV_FILENAMES = ("atlassian.env", "jira.env")
+
+CONNECTORS = frozenset({"human-dropbox", "gmail", "eml", "jira", "confluence"})
+ORIGIN_KINDS = frozenset({"declared-remote", "local-path", "operator-supplied"})
+RENDITION_ROLES = frozenset({"markdown", "storage-xhtml", "normalized-ticket", "plain-text"})
+SOURCE_SCOPES = frozenset({"restricted", "internal", "public"})
+SCAN_COMPLETENESS = frozenset({"complete", "partial"})
+
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+RECEIPT_ID_RE = re.compile(r"^rcpt-[0-9a-f]{24}$")
+UTC_ISO_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
+SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
+JIRA_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]+-[0-9]+$")
+
+# Local dropbox ignore patterns (OS/browser sidecars, incomplete transfers, Librarian markers).
+IGNORED_EXACT_NAMES = frozenset(
+    {
+        ".DS_Store",
+        "Thumbs.db",
+        "desktop.ini",
+        ".librarian-drop",
+        "submission.json",
+        BUCKET_MANIFEST,
+    }
+)
+IGNORED_SUFFIXES = (
+    ":Zone.Identifier",
+    ".submission.json",
+    ".part",
+    ".tmp",
+    ".crdownload",
+    ".swp",
+)
+
+# Librarian v1 drop format mapping (mirrors the_librarian tools.intake.upload FORMATS).
+LIBRARIAN_DROP_MARKER = ".librarian-drop"
+LIBRARIAN_DESCRIPTOR_SUFFIX = ".submission.json"
+LIBRARIAN_EXTENSION_FORMATS: dict[str, str] = {
+    ".pdf": "pdf",
+    ".png": "image",
+    ".jpg": "image",
+    ".jpeg": "image",
+    ".odt": "odt",
+    ".doc": "doc",
+    ".docx": "docx",
+    ".xls": "xls",
+    ".xlsx": "xlsx",
+    ".ppt": "ppt",
+    ".pptx": "pptx",
+    ".rtf": "rtf",
+    ".vsd": "vsd",
+    ".vsdx": "vsdx",
+    ".eml": "mhtml",
+    ".mht": "mhtml",
+    ".mhtml": "mhtml",
+    ".txt": "text",
+    ".md": "text",
+    ".markdown": "text",
+    ".json": "text",
+    ".csv": "text",
+    ".tsv": "text",
+    ".xml": "text",
+    ".html": "text",
+    ".htm": "text",
+    ".xhtml": "text",
+    ".yaml": "text",
+    ".yml": "text",
+    ".log": "text",
+}

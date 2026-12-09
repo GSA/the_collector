@@ -1,0 +1,483 @@
+"""Content-addressed blob storage and collector.receipt/v1 provenance ledger."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from collector.constants import (
+    BUCKET_MANIFEST,
+    BUCKET_SCHEMA,
+    CONNECTORS,
+    ORIGIN_KINDS,
+    RECEIPT_ID_RE,
+    RECEIPT_SCHEMA,
+    RENDITION_ROLES,
+    SAFE_NAME_RE,
+    SCAN_COMPLETENESS,
+    SHA256_RE,
+    SOURCE_SCOPES,
+    UTC_ISO_RE,
+)
+from collector.handling import guess_mime, sanitize_filename, sha256_hex
+
+
+class BucketError(RuntimeError):
+    """Raised when a bucket path, blob digest, or receipt contract is violated."""
+
+
+@dataclass(frozen=True)
+class RenditionInput:
+    role: str
+    data: bytes
+    filename: str
+    mime: str | None = None
+
+
+@dataclass(frozen=True)
+class AttachmentInput:
+    attachment_id: str
+    filename: str
+    data: bytes
+    mime: str | None = None
+
+
+@dataclass(frozen=True)
+class StoredReceipt:
+    receipt: dict[str, Any]
+    receipt_path: Path
+    created: bool
+
+
+def utc_now_iso() -> str:
+    return dt.datetime.now(dt.UTC).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def ensure_private_directory(directory: Path) -> None:
+    """Refuse destinations inside a Git checkout that are not ignored by Git."""
+    resolved = directory.expanduser().resolve()
+    probe = resolved
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(probe), "check-ignore", "-q", "--no-index", str(resolved)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except FileNotFoundError:
+        return
+    # git check-ignore exits 0 when ignored, 1 when inside a Git repo and NOT ignored, 128 outside Git.
+    if proc.returncode == 1:
+        raise BucketError(
+            f"Bucket directory {resolved} is inside a Git working tree and not gitignored; "
+            "refusing to store retained source data in tracked paths."
+        )
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path.parent, 0o700)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
+def _canonical_json_bytes(payload: Any) -> bytes:
+    return (json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def compute_receipt_id(
+    *,
+    origin: dict[str, Any],
+    artifact_sha256: str,
+    renditions: list[dict[str, Any]],
+    attachments: list[dict[str, Any]],
+    scan_completeness: str,
+) -> str:
+    material = {
+        "schema": RECEIPT_SCHEMA,
+        "scan_completeness": scan_completeness,
+        "origin": {
+            "connector": origin["connector"],
+            "kind": origin["kind"],
+            "system": origin["system"],
+            "instance": origin["instance"],
+            "upstream_id": origin["upstream_id"],
+            "upstream_version": origin["upstream_version"],
+        },
+        "artifact_sha256": artifact_sha256,
+        "renditions": [(r["role"], r["sha256"]) for r in renditions],
+        "attachments": [(a["attachment_id"], a["filename"], a["sha256"]) for a in attachments],
+    }
+    digest = sha256_hex(json.dumps(material, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    return f"rcpt-{digest[:24]}"
+
+
+def compute_upstream_key(origin: dict[str, Any]) -> str:
+    raw = "\0".join(
+        [
+            origin["connector"],
+            origin["system"],
+            origin["instance"] or "",
+            origin["upstream_id"],
+        ]
+    ).encode("utf-8")
+    return sha256_hex(raw)[:24]
+
+
+def _validate_blob_ref(ref: Any, *, allow_role: bool = False, allow_attachment_id: bool = False) -> None:
+    if not isinstance(ref, dict):
+        raise BucketError("Blob reference must be an object")
+    expected_keys = {"sha256", "byte_length", "mime", "filename", "blob_path"}
+    if allow_role:
+        expected_keys.add("role")
+    if allow_attachment_id:
+        expected_keys.add("attachment_id")
+    if set(ref.keys()) != expected_keys:
+        raise BucketError(f"Invalid blob reference keys: {sorted(ref.keys())} != {sorted(expected_keys)}")
+    digest = ref["sha256"]
+    if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
+        raise BucketError(f"Invalid sha256 digest: {digest!r}")
+    if type(ref["byte_length"]) is not int or ref["byte_length"] < 0:
+        raise BucketError(f"Invalid byte_length: {ref['byte_length']!r}")
+    if not isinstance(ref["mime"], str) or not (1 <= len(ref["mime"]) <= 200):
+        raise BucketError(f"Invalid mime: {ref['mime']!r}")
+    filename = ref["filename"]
+    if not isinstance(filename, str) or not SAFE_NAME_RE.fullmatch(filename):
+        raise BucketError(f"Unsafe or invalid filename: {filename!r}")
+    expected_blob_path = f"blobs/sha256/{digest[:2]}/{digest}"
+    if ref["blob_path"] != expected_blob_path:
+        raise BucketError(f"blob_path {ref['blob_path']!r} does not match {expected_blob_path!r}")
+    if allow_role and ref["role"] not in RENDITION_ROLES:
+        raise BucketError(f"Unsupported rendition role: {ref['role']!r}")
+    if allow_attachment_id:
+        att_id = ref["attachment_id"]
+        if not isinstance(att_id, str) or not (1 <= len(att_id) <= 200):
+            raise BucketError(f"Invalid attachment_id: {att_id!r}")
+
+
+def validate_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
+    """Validate a collector.receipt/v1 dictionary against every contract invariant."""
+    required = {
+        "schema",
+        "receipt_id",
+        "observed_at",
+        "scan_completeness",
+        "origin",
+        "artifact",
+        "renditions",
+        "attachments",
+        "handling",
+        "metadata",
+    }
+    if not isinstance(receipt, dict) or set(receipt.keys()) != required:
+        raise BucketError(
+            f"Receipt keys mismatch: {sorted(receipt.keys()) if isinstance(receipt, dict) else type(receipt)}"
+        )
+    if receipt["schema"] != RECEIPT_SCHEMA:
+        raise BucketError(f"Unsupported receipt schema: {receipt['schema']!r}")
+    if not isinstance(receipt["receipt_id"], str) or not RECEIPT_ID_RE.fullmatch(receipt["receipt_id"]):
+        raise BucketError(f"Invalid receipt_id: {receipt['receipt_id']!r}")
+    if not isinstance(receipt["observed_at"], str) or not UTC_ISO_RE.fullmatch(receipt["observed_at"]):
+        raise BucketError(f"Invalid observed_at timestamp: {receipt['observed_at']!r}")
+    if receipt["scan_completeness"] not in SCAN_COMPLETENESS:
+        raise BucketError(f"Invalid scan_completeness: {receipt['scan_completeness']!r}")
+
+    origin = receipt["origin"]
+    origin_keys = {"connector", "kind", "system", "instance", "upstream_id", "upstream_version", "locator"}
+    if not isinstance(origin, dict) or set(origin.keys()) != origin_keys:
+        raise BucketError("Invalid origin object keys")
+    if origin["connector"] not in CONNECTORS:
+        raise BucketError(f"Unsupported connector: {origin['connector']!r}")
+    if origin["kind"] not in ORIGIN_KINDS:
+        raise BucketError(f"Unsupported origin.kind: {origin['kind']!r}")
+    for key, max_len in (("system", 200), ("upstream_id", 1000), ("locator", 2000)):
+        val = origin[key]
+        if not isinstance(val, str) or not (1 <= len(val) <= max_len):
+            raise BucketError(f"Invalid origin.{key}: {val!r}")
+    if origin["instance"] is not None:
+        if not isinstance(origin["instance"], str) or not (1 <= len(origin["instance"]) <= 500):
+            raise BucketError(f"Invalid origin.instance: {origin['instance']!r}")
+    if origin["upstream_version"] is not None:
+        if not isinstance(origin["upstream_version"], str) or not (1 <= len(origin["upstream_version"]) <= 200):
+            raise BucketError(f"Invalid origin.upstream_version: {origin['upstream_version']!r}")
+    if origin["kind"] == "local-path" and origin["upstream_version"] is not None:
+        raise BucketError("local-path origins must not fabricate upstream_version (expected null)")
+    if origin["kind"] == "operator-supplied" and origin["upstream_version"] is not None:
+        raise BucketError("operator-supplied origins must not fabricate upstream_version (expected null)")
+
+    _validate_blob_ref(receipt["artifact"])
+    if not isinstance(receipt["renditions"], list):
+        raise BucketError("renditions must be a list")
+    for item in receipt["renditions"]:
+        _validate_blob_ref(item, allow_role=True)
+    if not isinstance(receipt["attachments"], list):
+        raise BucketError("attachments must be a list")
+    for item in receipt["attachments"]:
+        _validate_blob_ref(item, allow_attachment_id=True)
+
+    handling = receipt["handling"]
+    if not isinstance(handling, dict) or set(handling.keys()) != {"cui", "markings", "detected_banner", "source_scope"}:
+        raise BucketError("Invalid handling keys")
+    if type(handling["cui"]) is not bool:
+        raise BucketError("handling.cui must be a boolean")
+    if not isinstance(handling["markings"], list) or not all(
+        isinstance(m, str) and 1 <= len(m) <= 200 for m in handling["markings"]
+    ):
+        raise BucketError("handling.markings must be a list of non-empty strings")
+    if handling["detected_banner"] is not None and (
+        not isinstance(handling["detected_banner"], str) or len(handling["detected_banner"]) > 500
+    ):
+        raise BucketError("Invalid handling.detected_banner")
+    if handling["source_scope"] not in SOURCE_SCOPES:
+        raise BucketError(f"Invalid handling.source_scope: {handling['source_scope']!r}")
+    if not isinstance(receipt["metadata"], dict):
+        raise BucketError("metadata must be an object")
+    return receipt
+
+
+class CollectorBucket:
+    """Content-addressed source retention bucket emitting collector.receipt/v1."""
+
+    def __init__(self, root: Path | str, *, enforce_private: bool = True) -> None:
+        self.root = Path(root).expanduser().resolve()
+        self.enforce_private = enforce_private
+
+    @property
+    def manifest_path(self) -> Path:
+        return self.root / BUCKET_MANIFEST
+
+    @property
+    def blobs_dir(self) -> Path:
+        return self.root / "blobs" / "sha256"
+
+    @property
+    def receipts_dir(self) -> Path:
+        return self.root / "receipts"
+
+    @property
+    def upstream_index_dir(self) -> Path:
+        return self.root / "index" / "by-upstream"
+
+    def initialize(self) -> Path:
+        if self.enforce_private:
+            ensure_private_directory(self.root)
+        for directory in (self.root, self.blobs_dir, self.receipts_dir, self.upstream_index_dir):
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(directory, 0o700)
+        if not self.manifest_path.exists():
+            manifest = {
+                "schema": BUCKET_SCHEMA,
+                "receipt_schema": RECEIPT_SCHEMA,
+                "created_at": utc_now_iso(),
+            }
+            _atomic_write_bytes(self.manifest_path, _canonical_json_bytes(manifest))
+        else:
+            loaded = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+            if loaded.get("schema") != BUCKET_SCHEMA:
+                raise BucketError(f"Unsupported bucket schema in {self.manifest_path}: {loaded.get('schema')!r}")
+        return self.root
+
+    def _store_blob(self, data: bytes, *, filename: str, mime: str | None = None) -> dict[str, Any]:
+        safe_name = sanitize_filename(filename)
+        digest = sha256_hex(data)
+        rel_path = f"blobs/sha256/{digest[:2]}/{digest}"
+        abs_path = self.root / rel_path
+        if abs_path.exists():
+            existing = abs_path.read_bytes()
+            if sha256_hex(existing) != digest:
+                raise BucketError(f"Integrity failure: existing blob {abs_path} does not match {digest}")
+        else:
+            _atomic_write_bytes(abs_path, data)
+        return {
+            "sha256": digest,
+            "byte_length": len(data),
+            "mime": mime or guess_mime(safe_name),
+            "filename": safe_name,
+            "blob_path": rel_path,
+        }
+
+    def read_blob(self, blob_ref: dict[str, Any]) -> bytes:
+        _validate_blob_ref(
+            blob_ref,
+            allow_role="role" in blob_ref,
+            allow_attachment_id="attachment_id" in blob_ref,
+        )
+        abs_path = self.root / blob_ref["blob_path"]
+        if abs_path.is_symlink() or not abs_path.is_file():
+            raise BucketError(f"Missing or unsafe blob path: {abs_path}")
+        data = abs_path.read_bytes()
+        actual = sha256_hex(data)
+        if actual != blob_ref["sha256"] or len(data) != blob_ref["byte_length"]:
+            raise BucketError(
+                f"Integrity mismatch reading {abs_path}: expected {blob_ref['sha256']} ({blob_ref['byte_length']} B), "
+                f"got {actual} ({len(data)} B)"
+            )
+        return data
+
+    def record(
+        self,
+        *,
+        connector: str,
+        origin_kind: str,
+        system: str,
+        instance: str | None,
+        upstream_id: str,
+        upstream_version: str | None,
+        locator: str,
+        artifact_bytes: bytes,
+        artifact_filename: str,
+        artifact_mime: str | None = None,
+        renditions: list[RenditionInput] | None = None,
+        attachments: list[AttachmentInput] | None = None,
+        handling: dict[str, Any],
+        metadata: dict[str, Any] | None = None,
+        scan_completeness: str = "complete",
+        observed_at: str | None = None,
+    ) -> StoredReceipt:
+        self.initialize()
+        artifact_ref = self._store_blob(artifact_bytes, filename=artifact_filename, mime=artifact_mime)
+
+        stored_renditions: list[dict[str, Any]] = []
+        for rend in sorted(renditions or (), key=lambda r: (r.role, r.filename)):
+            ref = self._store_blob(rend.data, filename=rend.filename, mime=rend.mime)
+            stored_renditions.append({"role": rend.role, **ref})
+
+        stored_attachments: list[dict[str, Any]] = []
+        for att in sorted(attachments or (), key=lambda a: (a.attachment_id, a.filename)):
+            ref = self._store_blob(att.data, filename=att.filename, mime=att.mime)
+            stored_attachments.append({"attachment_id": att.attachment_id, **ref})
+
+        origin = {
+            "connector": connector,
+            "kind": origin_kind,
+            "system": system,
+            "instance": instance,
+            "upstream_id": upstream_id,
+            "upstream_version": upstream_version,
+            "locator": locator,
+        }
+        receipt_id = compute_receipt_id(
+            origin=origin,
+            artifact_sha256=artifact_ref["sha256"],
+            renditions=stored_renditions,
+            attachments=stored_attachments,
+            scan_completeness=scan_completeness,
+        )
+        receipt_path = self.receipts_dir / f"{receipt_id}.json"
+        if receipt_path.exists():
+            existing = validate_receipt(json.loads(receipt_path.read_text(encoding="utf-8")))
+            return StoredReceipt(receipt=existing, receipt_path=receipt_path, created=False)
+
+        receipt = validate_receipt(
+            {
+                "schema": RECEIPT_SCHEMA,
+                "receipt_id": receipt_id,
+                "observed_at": observed_at or utc_now_iso(),
+                "scan_completeness": scan_completeness,
+                "origin": origin,
+                "artifact": artifact_ref,
+                "renditions": stored_renditions,
+                "attachments": stored_attachments,
+                "handling": handling,
+                "metadata": dict(metadata or {}),
+            }
+        )
+        _atomic_write_bytes(receipt_path, _canonical_json_bytes(receipt))
+        self._update_upstream_index(receipt)
+        return StoredReceipt(receipt=receipt, receipt_path=receipt_path, created=True)
+
+    def _update_upstream_index(self, receipt: dict[str, Any]) -> None:
+        key = compute_upstream_key(receipt["origin"])
+        index_path = self.upstream_index_dir / f"{key}.json"
+        if index_path.exists():
+            entry = json.loads(index_path.read_text(encoding="utf-8"))
+        else:
+            entry = {
+                "origin": {
+                    "connector": receipt["origin"]["connector"],
+                    "system": receipt["origin"]["system"],
+                    "instance": receipt["origin"]["instance"],
+                    "upstream_id": receipt["origin"]["upstream_id"],
+                },
+                "latest_receipt_id": None,
+                "history": [],
+            }
+        summary = {
+            "receipt_id": receipt["receipt_id"],
+            "observed_at": receipt["observed_at"],
+            "upstream_version": receipt["origin"]["upstream_version"],
+            "artifact_sha256": receipt["artifact"]["sha256"],
+            "scan_completeness": receipt["scan_completeness"],
+        }
+        if not any(h["receipt_id"] == receipt["receipt_id"] for h in entry["history"]):
+            entry["history"].append(summary)
+        entry["latest_receipt_id"] = receipt["receipt_id"]
+        _atomic_write_bytes(index_path, _canonical_json_bytes(entry))
+
+    def get_receipt(self, receipt_id: str) -> dict[str, Any]:
+        if not RECEIPT_ID_RE.fullmatch(receipt_id):
+            raise BucketError(f"Invalid receipt_id: {receipt_id!r}")
+        path = self.receipts_dir / f"{receipt_id}.json"
+        if not path.is_file():
+            raise BucketError(f"Receipt not found: {receipt_id}")
+        return validate_receipt(json.loads(path.read_text(encoding="utf-8")))
+
+    def iter_receipts(
+        self,
+        *,
+        connector: str | None = None,
+        system: str | None = None,
+        latest_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        if not self.receipts_dir.exists():
+            return []
+        if latest_only and self.upstream_index_dir.exists():
+            receipts: list[dict[str, Any]] = []
+            for idx_file in sorted(self.upstream_index_dir.glob("*.json")):
+                latest_id = json.loads(idx_file.read_text(encoding="utf-8")).get("latest_receipt_id")
+                if latest_id:
+                    receipts.append(self.get_receipt(latest_id))
+        else:
+            receipts = [
+                validate_receipt(json.loads(path.read_text(encoding="utf-8")))
+                for path in sorted(self.receipts_dir.glob("rcpt-*.json"))
+            ]
+        filtered = [
+            r
+            for r in receipts
+            if (connector is None or r["origin"]["connector"] == connector)
+            and (system is None or r["origin"]["system"] == system)
+        ]
+        return sorted(filtered, key=lambda r: (r["observed_at"], r["receipt_id"]))
+
+    def verify(self) -> dict[str, int]:
+        """Verify every stored receipt and referenced SHA-256 blob on disk."""
+        receipts = self.iter_receipts()
+        blobs_checked = 0
+        for receipt in receipts:
+            self.read_blob(receipt["artifact"])
+            blobs_checked += 1
+            for rend in receipt["renditions"]:
+                self.read_blob(rend)
+                blobs_checked += 1
+            for att in receipt["attachments"]:
+                self.read_blob(att)
+                blobs_checked += 1
+        return {"receipts_verified": len(receipts), "blob_refs_verified": blobs_checked}

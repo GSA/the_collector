@@ -1,0 +1,32 @@
+# Working agreements (`the_collector`)
+
+- Read `docs/design/architecture.md` and `schemas/collector-receipt-v1.schema.json`
+  before editing code. Keep documentation concise, affirmative, and aligned with
+  shipped behavior.
+- Centralize product names, environment variable prefixes, and configuration
+  paths in `src/collector/constants.py` and `src/collector/config.py` with
+  explicit fallback support; never hard-code product/project names, internal
+  hostnames, or config directories across modules.
+- Preserve strict separation of authority:
+  - `the_collector` handles read-only external source collection, local dropbox
+    scanning, immutable SHA-256 blob storage, `collector.receipt/v1` provenance
+    sidecars, and deterministic staging exports (`.librarian-drop`, cohort
+    inboxes, and normalized ticket JSON).
+  - `the_librarian` owns extraction, standing-policy qualification, claim
+    corrections, selection, and qualified MCP retrieval.
+  - Connectors are strictly read-only (`GET` / read-only OAuth scopes); never
+    add upstream write, upload, modify, or delete operations.
+- Never fabricate `upstream_version` or remote identity from filenames; local
+  path and `.eml` sources record `upstream_version: null`.
+- Enforce `0700` directory and `0600` file permissions on credential files and
+  retained buckets, refuse symlinks and path traversal, detect concurrent local
+  file mutation during ingest, and refuse non-gitignored destinations inside a
+  Git working tree.
+- Keep this public GSA repository completely free of customer data, internal
+  project names, real Jira keys/URLs, CUI, credentials, and machine-specific
+  paths. Use synthetic fixtures in tests and documentation.
+- Track tasks with `kata` (`.kata.toml` binds `the_collector`). Search before
+  creating, claim before editing, deliver on feature branches via pull requests
+  (never commit or push to `main`), run `roborev review --branch --wait
+  --min-severity medium` at most once per delivery, and leave Kata tasks open
+  with `work.pr_url` and `needs-review` until the pull request merges.
