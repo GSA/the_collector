@@ -1,0 +1,210 @@
+"""Tests for read-only Gmail web-app client, rclone token refresh, and .eml MIME collection."""
+
+from __future__ import annotations
+
+import base64
+import email.message
+import json
+import subprocess
+import tempfile
+import unittest
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+from collector.bucket import CollectorBucket
+from collector.connectors.email import (
+    EmailConnectorError,
+    GmailWebAppClient,
+    collect_local_eml,
+    resolve_rclone_bearer_token,
+)
+
+
+class EmailConnectorTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.bucket = CollectorBucket(self.root / "bucket")
+
+    def test_rclone_token_refreshes_when_expired(self) -> None:
+        calls: list[list[str]] = []
+        expired_dump = json.dumps(
+            {
+                "synth-remote": {
+                    "token": json.dumps(
+                        {
+                            "access_token": "stale-token",
+                            "expiry": "2020-01-01T00:00:00Z",
+                        }
+                    )
+                }
+            }
+        )
+        fresh_dump = json.dumps(
+            {
+                "synth-remote": {
+                    "token": json.dumps(
+                        {
+                            "access_token": "refreshed-token",
+                            "expiry": "2099-01-01T00:00:00Z",
+                        }
+                    )
+                }
+            }
+        )
+
+        def fake_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            if cmd[:2] == ["rclone", "config"]:
+                out = expired_dump if len(calls) == 1 else fresh_dump
+                return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        token = resolve_rclone_bearer_token("synth-remote", runner=fake_runner)
+        self.assertEqual(token, "refreshed-token")
+        self.assertEqual(calls[1][:3], ["rclone", "lsd", "synth-remote:"])
+
+    def test_gmail_webapp_collect_and_partial_attachment_reporting(self) -> None:
+        att_bytes = b"synthetic attachment payload"
+        att_b64 = base64.urlsafe_b64encode(att_bytes).decode("ascii").rstrip("=")
+        methods_seen: list[str] = []
+
+        def fake_opener(req: urllib.request.Request, timeout: int) -> bytes:
+            methods_seen.append(req.get_method())
+            self.assertEqual(req.headers.get("Authorization"), "Bearer test-bearer")
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(req.full_url).query)
+            action = qs["action"][0]
+            if action == "whoami":
+                return json.dumps({"emailAddress": "operator@example.org"}).encode()
+            if action == "search":
+                return json.dumps({"messages": [{"id": "m1"}, {"id": "m2"}], "estimate": 2}).encode()
+            if action == "get" and qs["id"][0] == "m1":
+                return json.dumps(
+                    {
+                        "id": "m1",
+                        "thread": "t1",
+                        "internalDate": "1733745600000",
+                        "subject": "Quarterly Review",
+                        "from": "alice@example.org",
+                        "to": "operator@example.org",
+                        "body": "Please review attached report.",
+                        "attachments": [{"name": "report.txt", "mime": "text/plain", "att": "a1"}],
+                    }
+                ).encode()
+            if action == "get" and qs["id"][0] == "m2":
+                return json.dumps(
+                    {
+                        "id": "m2",
+                        "thread": "t2",
+                        "internalDate": "1733745700000",
+                        "subject": "Broken Attachment",
+                        "body": "Body still retained.",
+                        "attachments": [{"name": "missing.pdf", "mime": "application/pdf", "att": "bad"}],
+                    }
+                ).encode()
+            if action == "attachment" and qs["att"][0] == "a1":
+                return json.dumps({"data": att_b64}).encode()
+            if action == "attachment" and qs["att"][0] == "bad":
+                return json.dumps({"error": "attachment unavailable"}).encode()
+            raise AssertionError(f"Unexpected action: {qs}")
+
+        client = GmailWebAppClient(
+            webapp_url="https://script.google.com/macros/s/synth/exec",
+            token_provider=lambda: "test-bearer",
+            opener=fake_opener,
+        )
+        stored = client.collect_messages(self.bucket, query="label:inbox")
+        self.assertTrue(all(m == "GET" for m in methods_seen))
+        self.assertEqual(len(stored), 2)
+        self.assertEqual(stored[0].receipt["scan_completeness"], "complete")
+        self.assertEqual(stored[0].receipt["origin"]["instance"], "operator@example.org")
+        self.assertEqual(stored[0].receipt["origin"]["upstream_version"], "1733745600000")
+        self.assertEqual(
+            self.bucket.read_blob(stored[0].receipt["attachments"][0]),
+            att_bytes,
+        )
+        # Failed attachment is surfaced honestly as partial rather than silently complete.
+        self.assertEqual(stored[1].receipt["scan_completeness"], "partial")
+        self.assertTrue(stored[1].receipt["metadata"]["errors"])
+
+    def test_local_eml_collects_html_body_and_binary_attachments(self) -> None:
+        msg = email.message.EmailMessage()
+        msg["From"] = "sender@example.org"
+        msg["To"] = "recipient@example.org"
+        msg["Subject"] = "CUI Notice and Diagram"
+        msg["Date"] = "Wed, 09 Dec 2026 15:00:00 +0000"
+        msg["Message-ID"] = "<synth-100@example.org>"
+        msg.set_content("<p>CUI//SP-PRVCY</p><p>HTML email body.</p>", subtype="html")
+        pdf_bytes = b"%PDF-1.4 synthetic attachment"
+        msg.add_attachment(pdf_bytes, maintype="application", subtype="pdf", filename="diagram.pdf")
+
+        inbox = self.root / "eml-inbox"
+        inbox.mkdir()
+        eml_file = inbox / "notice.eml"
+        eml_file.write_bytes(bytes(msg))
+
+        stored = collect_local_eml(self.bucket, inbox)
+        self.assertEqual(len(stored), 1)
+        rcpt = stored[0].receipt
+        self.assertEqual(rcpt["origin"]["connector"], "eml")
+        self.assertEqual(rcpt["origin"]["kind"], "local-path")
+        self.assertIsNone(rcpt["origin"]["upstream_version"])
+        self.assertTrue(rcpt["handling"]["cui"])
+        self.assertEqual(len(rcpt["attachments"]), 1)
+        self.assertEqual(self.bucket.read_blob(rcpt["attachments"][0]), pdf_bytes)
+
+        md_rend = rcpt["renditions"][0]
+        md_text = self.bucket.read_blob(md_rend).decode("utf-8")
+        self.assertIn("HTML email body.", md_text)
+
+    def test_rejects_non_appsscript_webapp_url(self) -> None:
+        with self.assertRaises(EmailConnectorError):
+            GmailWebAppClient(webapp_url="https://evil.example.com/exec", token_provider=lambda: "tok")
+
+    def test_gmail_search_follows_next_tokens_and_deduplicates_explicit_ids(self) -> None:
+        def fake_opener(req: urllib.request.Request, timeout: int) -> bytes:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(req.full_url).query)
+            action = qs["action"][0]
+            if action == "whoami":
+                return json.dumps({"emailAddress": "operator@example.org"}).encode()
+            if action == "search":
+                page = qs.get("page", [None])[0]
+                if page is None:
+                    return json.dumps({"messages": [{"id": "m1"}, {"id": "m2"}], "next": "p2"}).encode()
+                if page == "p2":
+                    return json.dumps({"messages": [{"id": "m2"}, {"id": "m3"}, {"id": "m4"}], "next": "p3"}).encode()
+                return json.dumps({"messages": [{"id": "m5"}]}).encode()
+            if action == "get":
+                mid = qs["id"][0]
+                return json.dumps(
+                    {
+                        "id": mid,
+                        "thread": f"t-{mid}",
+                        "internalDate": "1733745600000",
+                        "subject": f"Msg {mid}",
+                        "body": f"Body {mid}",
+                        "attachments": [],
+                    }
+                ).encode()
+            raise AssertionError(f"Unexpected action: {qs}")
+
+        client = GmailWebAppClient(
+            webapp_url="https://script.google.com/macros/s/synth/exec",
+            token_provider=lambda: "test-bearer",
+            opener=fake_opener,
+        )
+        stored = client.collect_messages(
+            self.bucket,
+            message_ids=["m1"],
+            query="label:inbox",
+            max_results=3,
+            search_page_size=2,
+        )
+        # Explicit m1 + 3 distinct query results (m2, m3, m4) across pages 1 and 2.
+        self.assertEqual([s.receipt["origin"]["upstream_id"] for s in stored], ["m1", "m2", "m3", "m4"])
+
+
+if __name__ == "__main__":
+    unittest.main()
