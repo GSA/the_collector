@@ -317,3 +317,39 @@ def list_changes(
             continue
         filtered.append(event)
     return filtered
+
+
+def resolve_upstream_receipts(
+    bucket: CollectorBucket,
+    *,
+    connector: str | None = None,
+    system: str | None = None,
+    material_only: bool = False,
+) -> list[dict[str, Any]]:
+    """Return the active receipt per upstream item, using latest_material_receipt_id when material_only=True."""
+    assert_safe_storage_path(bucket.root)
+    if not bucket.upstream_index_dir.exists():
+        return []
+    assert_safe_storage_path(bucket.upstream_index_dir)
+    receipts: list[dict[str, Any]] = []
+    for idx_file in sorted(bucket.upstream_index_dir.glob("*.json")):
+        assert_safe_storage_path(idx_file)
+        entry = json.loads(idx_file.read_text(encoding="utf-8"))
+        origin = entry.get("origin") or {}
+        if connector is not None and origin.get("connector") != connector:
+            continue
+        if system is not None and origin.get("system") != system:
+            continue
+        target_id: str | None = None
+        if material_only:
+            target_id = entry.get("latest_material_receipt_id")
+            if not target_id:
+                for hist in reversed(entry.get("history") or []):
+                    if is_material_classification(hist.get("classification")):
+                        target_id = hist.get("receipt_id")
+                        break
+        if not target_id:
+            target_id = entry.get("latest_receipt_id")
+        if target_id:
+            receipts.append(bucket.get_receipt(target_id))
+    return sorted(receipts, key=lambda r: (r["observed_at"], r["receipt_id"]))

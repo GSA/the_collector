@@ -505,6 +505,272 @@ class BucketAndExportTests(unittest.TestCase):
         with self.assertRaises(BucketError):
             ack_consumer(self.bucket, "engineer", -1)
 
+    def test_material_only_and_correction_of_chaining_across_v1_v2_v3(self) -> None:
+        drop_dir = self.root / "drop-v1-v2-v3"
+        cohort_dir = self.root / "cohort-v1-v2-v3"
+        tickets_dir = self.root / "tickets-v1-v2-v3"
+
+        # v1 (initial)
+        r1 = self.bucket.record(
+            connector="jira",
+            origin_kind="declared-remote",
+            system="jira",
+            instance="https://example.atlassian.net",
+            upstream_id="PROJ-99",
+            upstream_version="1",
+            locator="https://example.atlassian.net/browse/PROJ-99",
+            artifact_bytes=b'{"key":"PROJ-99","version":1}\n',
+            artifact_filename="PROJ-99.json",
+            artifact_mime="application/json",
+            renditions=[
+                RenditionInput(
+                    role="markdown",
+                    data=b"# PROJ-99\n\nInitial specification v1.\n",
+                    filename="PROJ-99.md",
+                    mime="text/markdown",
+                ),
+                RenditionInput(
+                    role="normalized-ticket",
+                    data=b'{"key":"PROJ-99","summary":"Initial v1"}\n',
+                    filename="PROJ-99.ticket.json",
+                    mime="application/json",
+                ),
+            ],
+            attachments=[
+                AttachmentInput(
+                    attachment_id="500",
+                    filename="architecture.pdf",
+                    data=b"%PDF-1.4 stable attachment bytes",
+                    mime="application/pdf",
+                )
+            ],
+            handling=detect_handling(b"# PROJ-99\n", mime="text/markdown"),
+            observed_at="2026-12-09T11:00:00Z",
+        )
+
+        drop_v1 = export_librarian_drop(
+            self.bucket,
+            drop_dir,
+            consumer="falcon-librarian",
+            material_only=True,
+        )
+        self.assertEqual(drop_v1["exported_submissions"], 2)
+        v1_descriptors = {
+            json.loads(p.read_text(encoding="utf-8"))["format"]: json.loads(p.read_text(encoding="utf-8"))
+            for p in drop_dir.glob("*.submission.json")
+        }
+        self.assertEqual(set(v1_descriptors.keys()), {"text", "pdf"})
+        v1_primary_sub_id = v1_descriptors["text"]["submission_id"]
+        v1_att_sub_id = v1_descriptors["pdf"]["submission_id"]
+        self.assertIsNone(v1_descriptors["text"]["correction_of"])
+        self.assertIsNone(v1_descriptors["pdf"]["correction_of"])
+
+        cohort_v1 = export_cohort_inbox(
+            self.bucket,
+            cohort_dir,
+            consumer="cohort-sync",
+            material_only=True,
+        )
+        self.assertEqual(cohort_v1["files_written"], 2)
+        id_tag = compute_upstream_key(r1.receipt["origin"])[:12]
+        staged_md = cohort_dir / "jira" / f"PROJ-99--{id_tag}" / "PROJ-99.md"
+        self.assertEqual(staged_md.read_text(encoding="utf-8"), "# PROJ-99\n\nInitial specification v1.\n")
+
+        ticket_v1 = export_jira_ticket(
+            self.bucket,
+            None,
+            tickets_dir,
+            consumer="engineer",
+            material_only=True,
+        )
+        self.assertEqual(ticket_v1["exported_tickets"], 1)
+        staged_ticket = tickets_dir / f"PROJ-99--{id_tag}" / "ticket.json"
+        self.assertEqual(json.loads(staged_ticket.read_text(encoding="utf-8"))["summary"], "Initial v1")
+
+        # v2 (trivial): upstream version bumped and raw JSON changed, but classified as trivial.
+        r2 = self.bucket.record(
+            connector="jira",
+            origin_kind="declared-remote",
+            system="jira",
+            instance="https://example.atlassian.net",
+            upstream_version="2",
+            upstream_id="PROJ-99",
+            locator="https://example.atlassian.net/browse/PROJ-99",
+            artifact_bytes=b'{"key":"PROJ-99","version":2,"rank":"0|i0009:"}\n',
+            artifact_filename="PROJ-99.json",
+            artifact_mime="application/json",
+            renditions=[
+                RenditionInput(
+                    role="markdown",
+                    data=b"# PROJ-99\n\nInitial specification v1.  \n",
+                    filename="PROJ-99.md",
+                    mime="text/markdown",
+                ),
+                RenditionInput(
+                    role="normalized-ticket",
+                    data=b'{"key":"PROJ-99","summary":"Initial v1","rank":"0|i0009:"}\n',
+                    filename="PROJ-99.ticket.json",
+                    mime="application/json",
+                ),
+            ],
+            attachments=[
+                AttachmentInput(
+                    attachment_id="500",
+                    filename="architecture.pdf",
+                    data=b"%PDF-1.4 stable attachment bytes",
+                    mime="application/pdf",
+                )
+            ],
+            handling=detect_handling(b"# PROJ-99\n", mime="text/markdown"),
+            metadata={"diff": {"classification": "trivial", "changed_fields": ["Rank"], "changed_sections": []}},
+            observed_at="2026-12-09T11:05:00Z",
+        )
+        self.assertTrue(r2.created)
+
+        # Exporting on v2 with --material-only keeps v1 staged and skips restaging trivial churn.
+        drop_v2 = export_librarian_drop(
+            self.bucket,
+            drop_dir,
+            consumer="falcon-librarian",
+            material_only=True,
+        )
+        self.assertEqual(drop_v2["skipped_unchanged"], 2)
+        v2_descriptors = {
+            json.loads(p.read_text(encoding="utf-8"))["format"]: json.loads(p.read_text(encoding="utf-8"))
+            for p in drop_dir.glob("*.submission.json")
+        }
+        self.assertEqual(v2_descriptors["text"]["submission_id"], v1_primary_sub_id)
+        self.assertIsNone(v2_descriptors["text"]["correction_of"])
+
+        export_cohort_inbox(
+            self.bucket,
+            cohort_dir,
+            consumer="cohort-sync",
+            material_only=True,
+        )
+        self.assertEqual(staged_md.read_text(encoding="utf-8"), "# PROJ-99\n\nInitial specification v1.\n")
+
+        ticket_v2 = export_jira_ticket(
+            self.bucket,
+            None,
+            tickets_dir,
+            consumer="engineer",
+            material_only=True,
+        )
+        self.assertEqual(ticket_v2["exported_tickets"], 0)
+        self.assertEqual(json.loads(staged_ticket.read_text(encoding="utf-8"))["summary"], "Initial v1")
+
+        # v3 (material): prose and ticket summary change materially while attachment stays identical.
+        r3 = self.bucket.record(
+            connector="jira",
+            origin_kind="declared-remote",
+            system="jira",
+            instance="https://example.atlassian.net",
+            upstream_id="PROJ-99",
+            upstream_version="3",
+            locator="https://example.atlassian.net/browse/PROJ-99",
+            artifact_bytes=b'{"key":"PROJ-99","version":3}\n',
+            artifact_filename="PROJ-99.json",
+            artifact_mime="application/json",
+            renditions=[
+                RenditionInput(
+                    role="markdown",
+                    data=b"# PROJ-99\n\nMaterially updated specification v3.\n",
+                    filename="PROJ-99.md",
+                    mime="text/markdown",
+                ),
+                RenditionInput(
+                    role="normalized-ticket",
+                    data=b'{"key":"PROJ-99","summary":"Material v3"}\n',
+                    filename="PROJ-99.ticket.json",
+                    mime="application/json",
+                ),
+            ],
+            attachments=[
+                AttachmentInput(
+                    attachment_id="500",
+                    filename="architecture.pdf",
+                    data=b"%PDF-1.4 stable attachment bytes",
+                    mime="application/pdf",
+                )
+            ],
+            handling=detect_handling(b"# PROJ-99\n", mime="text/markdown"),
+            metadata={"diff": {"classification": "material", "changed_fields": ["description", "summary"]}},
+            observed_at="2026-12-09T11:10:00Z",
+        )
+        self.assertTrue(r3.created)
+
+        drop_v3 = export_librarian_drop(
+            self.bucket,
+            drop_dir,
+            consumer="falcon-librarian",
+            material_only=True,
+        )
+        self.assertEqual(drop_v3["exported_submissions"], 1)
+        self.assertEqual(drop_v3["skipped_unchanged"], 1)
+        v3_descriptors = {
+            json.loads(p.read_text(encoding="utf-8"))["format"]: json.loads(p.read_text(encoding="utf-8"))
+            for p in drop_dir.glob("*.submission.json")
+        }
+        self.assertEqual(set(v3_descriptors.keys()), {"text", "pdf"})
+        self.assertNotEqual(v3_descriptors["text"]["submission_id"], v1_primary_sub_id)
+        self.assertEqual(v3_descriptors["text"]["correction_of"], v1_primary_sub_id)
+        self.assertEqual(v3_descriptors["text"]["origin"]["version"], "3")
+        # Unchanged attachment keeps its original submission_id and correction_of: None.
+        self.assertEqual(v3_descriptors["pdf"]["submission_id"], v1_att_sub_id)
+        self.assertIsNone(v3_descriptors["pdf"]["correction_of"])
+        # Stale v1 primary staged file and descriptor were pruned.
+        self.assertFalse((drop_dir / v1_descriptors["text"]["name"]).exists())
+        self.assertFalse((drop_dir / f"{v1_descriptors['text']['name']}.submission.json").exists())
+
+        export_cohort_inbox(
+            self.bucket,
+            cohort_dir,
+            consumer="cohort-sync",
+            material_only=True,
+        )
+        self.assertEqual(staged_md.read_text(encoding="utf-8"), "# PROJ-99\n\nMaterially updated specification v3.\n")
+
+        ticket_v3 = export_jira_ticket(
+            self.bucket,
+            None,
+            tickets_dir,
+            consumer="engineer",
+            material_only=True,
+        )
+        self.assertEqual(ticket_v3["exported_tickets"], 1)
+        self.assertEqual(json.loads(staged_ticket.read_text(encoding="utf-8"))["summary"], "Material v3")
+        prev_rcpt = json.loads((tickets_dir / f"PROJ-99--{id_tag}" / "previous-receipt.json").read_text(encoding="utf-8"))
+        self.assertEqual(prev_rcpt["receipt_id"], r1.receipt["receipt_id"])
+
+        # Exporting v1 -> v3 into a fresh drop directory using the existing consumer state
+        # re-stages the files with correction_of preserved.
+        fresh_drop = self.root / "drop-fresh"
+        drop_fresh_res = export_librarian_drop(
+            self.bucket,
+            fresh_drop,
+            consumer="falcon-librarian",
+            material_only=True,
+        )
+        self.assertEqual(drop_fresh_res["exported_submissions"], 2)
+        fresh_descs = {
+            json.loads(p.read_text(encoding="utf-8"))["format"]: json.loads(p.read_text(encoding="utf-8"))
+            for p in fresh_drop.glob("*.submission.json")
+        }
+        self.assertEqual(fresh_descs["text"]["submission_id"], v3_descriptors["text"]["submission_id"])
+        self.assertEqual(fresh_descs["text"]["correction_of"], v1_primary_sub_id)
+        self.assertEqual(fresh_descs["pdf"]["submission_id"], v1_att_sub_id)
+        self.assertIsNone(fresh_descs["pdf"]["correction_of"])
+
+        # Validate descriptors against Librarian contract (and live drop_submit if available).
+        for desc in fresh_descs.values():
+            self.assertEqual(desc["version"], 1)
+            self.assertRegex(desc["submission_id"], r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+            if desc["correction_of"] is not None:
+                self.assertRegex(desc["correction_of"], r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+                self.assertNotEqual(desc["correction_of"], desc["submission_id"])
+            self.assertTrue((fresh_drop / desc["name"]).is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

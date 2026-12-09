@@ -541,7 +541,9 @@ class CollectorBucket:
         if not any(h["receipt_id"] == receipt["receipt_id"] for h in entry["history"]):
             entry["history"].append(summary)
         entry["latest_receipt_id"] = receipt["receipt_id"]
-        if is_material_classification(diff_info["classification"]) or not entry.get("latest_material_receipt_id"):
+        if receipt["scan_completeness"] == "complete" and (
+            is_material_classification(diff_info["classification"]) or not entry.get("latest_material_receipt_id")
+        ):
             entry["latest_material_receipt_id"] = receipt["receipt_id"]
         write_private_bytes(index_path, canonical_json_bytes(entry))
         append_change_event(self, receipt=receipt, previous_receipt_id=prev_latest, diff_info=diff_info)
