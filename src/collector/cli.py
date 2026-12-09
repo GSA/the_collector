@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from collector.bucket import BucketError, CollectorBucket
+from collector.bucket import BucketError, CollectorBucket, StoredReceipt, read_regular_file_bytes
 from collector.config import ConfigError, load_atlassian_config, load_mail_config
 from collector.connectors.atlassian import (
     AtlassianClient,
@@ -38,11 +38,40 @@ def _print_json(payload: Any) -> None:
     print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
 
 
+def _print_stored_receipts(
+    stored: list[StoredReceipt],
+    *,
+    id_field: str = "upstream_id",
+    include_completeness: bool = True,
+    include_version: bool = False,
+    include_attachments: bool = False,
+) -> None:
+    rows: list[dict[str, Any]] = []
+    for item in stored:
+        row: dict[str, Any] = {
+            "receipt_id": item.receipt["receipt_id"],
+            id_field: item.receipt["origin"]["upstream_id"],
+            "created": item.created,
+        }
+        if include_version:
+            row["upstream_version"] = item.receipt["origin"]["upstream_version"]
+        if include_completeness:
+            row["scan_completeness"] = item.receipt["scan_completeness"]
+        if include_attachments:
+            row["attachments"] = len(item.receipt["attachments"])
+        rows.append(row)
+    _print_json(rows)
+
+
 def _resolve_bucket(explicit_bucket: str | None) -> CollectorBucket:
     raw = (explicit_bucket or os.environ.get(ENV_DEFAULT_BUCKET, "")).strip()
     if not raw:
         raise BucketError(f"Specify --bucket PATH or set {ENV_DEFAULT_BUCKET}")
     return CollectorBucket(Path(raw))
+
+
+def _add_bucket_arg(parser: argparse.ArgumentParser, *, required: bool = False) -> None:
+    parser.add_argument("--bucket", required=required, help="Bucket root directory")
 
 
 def _add_handling_args(parser: argparse.ArgumentParser) -> None:
@@ -53,6 +82,13 @@ def _add_handling_args(parser: argparse.ArgumentParser) -> None:
         default=[],
         help="Explicit handling marking (repeatable, e.g. CUI//SP-PRVCY)",
     )
+
+
+def _add_collection_args(parser: argparse.ArgumentParser, *, with_no_attachments: bool = True) -> None:
+    _add_bucket_arg(parser)
+    if with_no_attachments:
+        parser.add_argument("--no-attachments", action="store_true", help="Skip attachment downloads")
+    _add_handling_args(parser)
 
 
 def _build_gmail_client(config_file: str | None, rclone_remote_override: str | None) -> GmailWebAppClient:
@@ -101,20 +137,20 @@ def build_parser() -> argparse.ArgumentParser:
     b_sub = p_bucket.add_subparsers(dest="action", required=True)
 
     b_init = b_sub.add_parser("init", help="Initialize a private content-addressed bucket")
-    b_init.add_argument("--bucket", required=True, help="Bucket root directory")
+    _add_bucket_arg(b_init, required=True)
 
     b_list = b_sub.add_parser("list", help="List receipts in a bucket")
-    b_list.add_argument("--bucket", help="Bucket root directory")
+    _add_bucket_arg(b_list)
     b_list.add_argument("--connector", help="Filter by connector name")
     b_list.add_argument("--system", help="Filter by origin.system")
     b_list.add_argument("--latest-only", action="store_true", help="Return only the latest receipt per upstream item")
 
     b_show = b_sub.add_parser("show", help="Show one collector.receipt/v1 JSON record")
     b_show.add_argument("receipt_id", help="Receipt ID (rcpt-...)")
-    b_show.add_argument("--bucket", help="Bucket root directory")
+    _add_bucket_arg(b_show)
 
     b_verify = b_sub.add_parser("verify", help="Verify all receipts and SHA-256 blobs in a bucket")
-    b_verify.add_argument("--bucket", help="Bucket root directory")
+    _add_bucket_arg(b_verify)
 
     # --- dropbox ---
     p_drop = sub.add_parser("dropbox", help="Local file dropbox (human-dropbox) intake")
@@ -122,7 +158,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     d_scan = d_sub.add_parser("scan", help="Scan a local dropbox folder into the bucket")
     d_scan.add_argument("dropbox_dir", help="Local directory to scan")
-    d_scan.add_argument("--bucket", help="Bucket root directory")
     d_scan.add_argument("--system", default="human-dropbox", help="Origin system label (default: human-dropbox)")
     d_scan.add_argument(
         "--source-scope",
@@ -130,7 +165,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("restricted", "internal", "public"),
         help="Default handling source_scope (default: restricted)",
     )
-    _add_handling_args(d_scan)
+    _add_collection_args(d_scan, with_no_attachments=False)
 
     # --- email ---
     p_email = sub.add_parser("email", help="Read-only Gmail web app and .eml file connector")
@@ -140,32 +175,29 @@ def build_parser() -> argparse.ArgumentParser:
 
     e_setup = e_sub.add_parser("setup", help="Save Gmail Apps Script /exec URL and verify whoami")
     e_setup.add_argument("webapp_url", help="https://script.google.com/.../exec URL")
-    e_setup.add_argument("--rclone-remote", dest="sub_rclone_remote", help="Override rclone OAuth remote name")
 
     e_whoami = e_sub.add_parser("whoami", help="Verify read-only Gmail profile")
-    e_whoami.add_argument("--rclone-remote", dest="sub_rclone_remote", help="Override rclone OAuth remote name")
 
     e_search = e_sub.add_parser("search", help="Search Gmail messages")
     e_search.add_argument("query", help="Gmail search query")
     e_search.add_argument("--max", type=int, default=25, dest="max_results")
-    e_search.add_argument("--rclone-remote", dest="sub_rclone_remote", help="Override rclone OAuth remote name")
 
     e_get = e_sub.add_parser("get", help="Print a Gmail message as Markdown")
     e_get.add_argument("message_id", help="Gmail message ID")
-    e_get.add_argument("--rclone-remote", dest="sub_rclone_remote", help="Override rclone OAuth remote name")
 
     e_thread = e_sub.add_parser("thread", help="Print a Gmail thread as Markdown")
     e_thread.add_argument("thread_id", help="Gmail thread ID")
-    e_thread.add_argument("--rclone-remote", dest="sub_rclone_remote", help="Override rclone OAuth remote name")
 
     e_collect = e_sub.add_parser("collect", help="Collect Gmail messages and attachments into the bucket")
-    e_collect.add_argument("--bucket", help="Bucket root directory")
     e_collect.add_argument("--id", action="append", default=[], dest="message_ids", help="Message ID (repeatable)")
     e_collect.add_argument("--query", help="Gmail query to collect")
     e_collect.add_argument("--max", type=int, default=25, dest="max_results")
-    e_collect.add_argument("--no-attachments", action="store_true", help="Skip attachment downloads")
-    e_collect.add_argument("--rclone-remote", dest="sub_rclone_remote", help="Override rclone OAuth remote name")
-    _add_handling_args(e_collect)
+    _add_collection_args(e_collect)
+
+    for remote_parser in (e_setup, e_whoami, e_search, e_get, e_thread, e_collect):
+        remote_parser.add_argument(
+            "--rclone-remote", dest="sub_rclone_remote", help="Override rclone OAuth remote name"
+        )
 
     e_eml_list = e_sub.add_parser("eml-list", help="List local .eml files in a directory")
     e_eml_list.add_argument("inbox_dir", help="Directory containing .eml files")
@@ -176,10 +208,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     e_eml_collect = e_sub.add_parser("eml-collect", help="Collect local .eml file(s) and attachments into the bucket")
     e_eml_collect.add_argument("source_path", help=".eml file or directory")
-    e_eml_collect.add_argument("--bucket", help="Bucket root directory")
     e_eml_collect.add_argument("--system", default="email-inbox", help="Origin system label")
-    e_eml_collect.add_argument("--no-attachments", action="store_true", help="Skip MIME attachment extraction")
-    _add_handling_args(e_eml_collect)
+    _add_collection_args(e_eml_collect)
 
     # --- jira ---
     p_jira = sub.add_parser("jira", help="Read-only Jira REST and XML export connector")
@@ -197,17 +227,14 @@ def build_parser() -> argparse.ArgumentParser:
     j_get.add_argument("key", help="Issue key (e.g. PROJ-123)")
 
     j_collect = j_sub.add_parser("collect", help="Collect Jira issues and attachments into the bucket")
-    j_collect.add_argument("--bucket", help="Bucket root directory")
     j_collect.add_argument("--key", action="append", default=[], dest="keys", help="Issue key (repeatable)")
     j_collect.add_argument("--jql", help="JQL query to collect")
     j_collect.add_argument("--max", type=int, default=50, dest="limit")
-    j_collect.add_argument("--no-attachments", action="store_true", help="Skip attachment downloads")
-    _add_handling_args(j_collect)
+    _add_collection_args(j_collect)
 
     j_xml = j_sub.add_parser("collect-xml", help="Collect local Jira single-issue RSS/XML export(s)")
     j_xml.add_argument("source_path", help="XML file or directory")
-    j_xml.add_argument("--bucket", help="Bucket root directory")
-    _add_handling_args(j_xml)
+    _add_collection_args(j_xml, with_no_attachments=False)
 
     # --- confluence ---
     p_conf = sub.add_parser("confluence", help="Read-only Confluence REST space and page connector")
@@ -225,15 +252,13 @@ def build_parser() -> argparse.ArgumentParser:
     c_get.add_argument("page_id", help="Numeric Confluence page ID")
 
     c_collect = c_sub.add_parser("collect", help="Collect Confluence pages and attachments into the bucket")
-    c_collect.add_argument("--bucket", help="Bucket root directory")
     c_collect.add_argument(
         "--page-id", action="append", default=[], dest="page_ids", help="Numeric page ID (repeatable)"
     )
     c_collect.add_argument("--space", dest="space_key", help="Collect pages in a Confluence space key")
     c_collect.add_argument("--cql", help="Collect pages matching CQL")
     c_collect.add_argument("--max", type=int, default=50, dest="limit")
-    c_collect.add_argument("--no-attachments", action="store_true", help="Skip attachment downloads")
-    _add_handling_args(c_collect)
+    _add_collection_args(c_collect)
 
     # --- export ---
     p_exp = sub.add_parser("export", help="Stage local exports for The Librarian or The Engineer")
@@ -242,23 +267,19 @@ def build_parser() -> argparse.ArgumentParser:
     x_drop = x_sub.add_parser(
         "librarian-drop", help="Export a .librarian-drop folder with .submission.json descriptors"
     )
-    x_drop.add_argument("--bucket", help="Bucket root directory")
-    x_drop.add_argument("--out", required=True, help="Destination drop directory")
     x_drop.add_argument("--actor", default="collector", help="Actor recorded in Librarian descriptors")
     x_drop.add_argument("--reason", default="Retained source export from The Collector", help="Submission reason")
-    x_drop.add_argument("--connector", help="Optional connector filter")
-    x_drop.add_argument("--system", help="Optional system filter")
-    x_drop.add_argument("--no-attachments", action="store_true", help="Exclude attachments")
 
     x_cohort = x_sub.add_parser("cohort-inbox", help="Export a deterministic --inbox cohort tree for The Librarian")
-    x_cohort.add_argument("--bucket", help="Bucket root directory")
-    x_cohort.add_argument("--out", required=True, help="Destination cohort inbox directory")
-    x_cohort.add_argument("--connector", help="Optional connector filter")
-    x_cohort.add_argument("--system", help="Optional system filter")
-    x_cohort.add_argument("--no-attachments", action="store_true", help="Exclude attachments")
+    for x_parser in (x_drop, x_cohort):
+        _add_bucket_arg(x_parser)
+        x_parser.add_argument("--out", required=True, help="Destination export directory")
+        x_parser.add_argument("--connector", help="Optional connector filter")
+        x_parser.add_argument("--system", help="Optional system filter")
+        x_parser.add_argument("--no-attachments", action="store_true", help="Exclude attachments")
 
     x_ticket = x_sub.add_parser("jira-ticket", help="Export normalized Jira ticket JSON + receipt for The Engineer")
-    x_ticket.add_argument("--bucket", help="Bucket root directory")
+    _add_bucket_arg(x_ticket)
     x_ticket.add_argument("--receipt", required=True, dest="receipt_id", help="Receipt ID (rcpt-...)")
     x_ticket.add_argument("--out", required=True, help="Destination private directory")
 
@@ -331,8 +352,9 @@ def run(argv: list[str] | None = None) -> int:
                     print(f"{msg['id']}\t{msg['date'][:31]}\t{msg['from'][:40]}\t{msg['subject']}")
                 return 0
             if args.action == "eml-get":
-                eml_path = Path(args.eml_path).expanduser()
-                parsed, _ = parse_eml_bytes(eml_path.read_bytes(), default_id=eml_path.stem)
+                eml_path = Path(args.eml_path)
+                raw_eml = read_regular_file_bytes(eml_path, error_cls=EmailConnectorError)
+                parsed, _ = parse_eml_bytes(raw_eml, default_id=eml_path.stem)
                 print(message_to_markdown(parsed), end="")
                 return 0
             if args.action == "eml-collect":
@@ -345,17 +367,7 @@ def run(argv: list[str] | None = None) -> int:
                     explicit_cui=args.cui,
                     explicit_markings=args.marking,
                 )
-                _print_json(
-                    [
-                        {
-                            "receipt_id": s.receipt["receipt_id"],
-                            "upstream_id": s.receipt["origin"]["upstream_id"],
-                            "created": s.created,
-                            "attachments": len(s.receipt["attachments"]),
-                        }
-                        for s in stored
-                    ]
-                )
+                _print_stored_receipts(stored, include_completeness=False, include_attachments=True)
                 return 0
 
             client = _build_gmail_client(args.config, rclone_remote)
@@ -385,17 +397,7 @@ def run(argv: list[str] | None = None) -> int:
                     explicit_cui=args.cui,
                     explicit_markings=args.marking,
                 )
-                _print_json(
-                    [
-                        {
-                            "receipt_id": s.receipt["receipt_id"],
-                            "upstream_id": s.receipt["origin"]["upstream_id"],
-                            "created": s.created,
-                            "scan_completeness": s.receipt["scan_completeness"],
-                        }
-                        for s in stored
-                    ]
-                )
+                _print_stored_receipts(stored)
             return 0
 
         if args.domain == "jira":
@@ -407,16 +409,7 @@ def run(argv: list[str] | None = None) -> int:
                     explicit_cui=args.cui,
                     explicit_markings=args.marking,
                 )
-                _print_json(
-                    [
-                        {
-                            "receipt_id": s.receipt["receipt_id"],
-                            "key": s.receipt["origin"]["upstream_id"],
-                            "created": s.created,
-                        }
-                        for s in stored
-                    ]
-                )
+                _print_stored_receipts(stored, id_field="key", include_completeness=False)
                 return 0
 
             client = _build_atlassian_client(args.config)
@@ -449,17 +442,7 @@ def run(argv: list[str] | None = None) -> int:
                     explicit_cui=args.cui,
                     explicit_markings=args.marking,
                 )
-                _print_json(
-                    [
-                        {
-                            "receipt_id": s.receipt["receipt_id"],
-                            "key": s.receipt["origin"]["upstream_id"],
-                            "created": s.created,
-                            "scan_completeness": s.receipt["scan_completeness"],
-                        }
-                        for s in stored
-                    ]
-                )
+                _print_stored_receipts(stored, id_field="key")
             return 0
 
         if args.domain == "confluence":
@@ -489,18 +472,7 @@ def run(argv: list[str] | None = None) -> int:
                     explicit_cui=args.cui,
                     explicit_markings=args.marking,
                 )
-                _print_json(
-                    [
-                        {
-                            "receipt_id": s.receipt["receipt_id"],
-                            "page_id": s.receipt["origin"]["upstream_id"],
-                            "upstream_version": s.receipt["origin"]["upstream_version"],
-                            "created": s.created,
-                            "scan_completeness": s.receipt["scan_completeness"],
-                        }
-                        for s in stored
-                    ]
-                )
+                _print_stored_receipts(stored, id_field="page_id", include_version=True)
             return 0
 
         if args.domain == "export":

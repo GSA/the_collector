@@ -7,6 +7,7 @@ import stat
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
+from collector.bucket import BucketError, write_private_bytes
 from collector.constants import (
     APP_NAME,
     ATLASSIAN_ENV_FILENAMES,
@@ -78,23 +79,15 @@ def parse_env_file(path: Path, *, require_private_mode: bool = True) -> dict[str
 
 
 def write_private_env_file(path: Path, entries: Mapping[str, str]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(path.parent, 0o700)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(tmp, flags, 0o600)
+    lines: list[str] = []
+    for key, value in entries.items():
+        if "\n" in value or "\r" in value:
+            raise ConfigError(f"Invalid newline in configuration value for {key}")
+        lines.append(f"{key}={value}\n")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            for key, value in entries.items():
-                if "\n" in value or "\r" in value:
-                    raise ConfigError(f"Invalid newline in configuration value for {key}")
-                handle.write(f"{key}={value}\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
-    finally:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
+        write_private_bytes(path, "".join(lines).encode("utf-8"), check_ancestors=False)
+    except BucketError as exc:
+        raise ConfigError(str(exc)) from exc
 
 
 def _first_set(keys: Iterable[str], *sources: Mapping[str, str]) -> str | None:

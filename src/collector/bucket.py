@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -58,17 +59,17 @@ def utc_now_iso() -> str:
     return dt.datetime.now(dt.UTC).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def assert_safe_storage_path(raw_path: Path | str) -> Path:
+def assert_safe_storage_path(raw_path: Path | str, *, error_cls: type[Exception] = BucketError) -> Path:
     """Validate an unresolved storage path, rejecting '..' traversal and symlinked components."""
     expanded = Path(raw_path).expanduser()
     if ".." in expanded.parts:
-        raise BucketError(f"Storage path must not contain '..' traversal components: {raw_path}")
+        raise error_cls(f"Storage path must not contain '..' traversal components: {raw_path}")
     abs_path = Path(os.path.abspath(os.fspath(expanded)))
     cur = Path(abs_path.anchor)
     for part in abs_path.parts[1:]:
         cur = cur / part
         if cur.is_symlink():
-            raise BucketError(f"Refusing symlinked storage path component: {cur}")
+            raise error_cls(f"Refusing symlinked storage path component: {cur}")
     return abs_path
 
 
@@ -95,8 +96,17 @@ def ensure_private_directory(directory: Path) -> None:
         )
 
 
-def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    safe_target = assert_safe_storage_path(path)
+def write_private_bytes(path: Path | str, data: bytes, *, check_ancestors: bool = True) -> Path:
+    """Atomically write bytes with 0700 parent directory and 0600 file permissions."""
+    if check_ancestors:
+        safe_target = assert_safe_storage_path(path)
+    else:
+        expanded = Path(path).expanduser()
+        if ".." in expanded.parts:
+            raise BucketError(f"Storage path must not contain '..' traversal components: {path}")
+        safe_target = Path(os.path.abspath(os.fspath(expanded)))
+        if safe_target.is_symlink():
+            raise BucketError(f"Refusing symlinked target path: {safe_target}")
     safe_target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(safe_target.parent, 0o700)
     tmp = safe_target.with_name(f".{safe_target.name}.tmp.{os.getpid()}")
@@ -115,9 +125,37 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
     finally:
         if tmp.exists():
             tmp.unlink(missing_ok=True)
+    return safe_target
 
 
-def _canonical_json_bytes(payload: Any) -> bytes:
+def read_regular_file_bytes(path: Path | str, *, error_cls: type[Exception] = BucketError) -> bytes:
+    """Read a regular non-symlink file once, refusing '..'/symlinks and concurrent mutation."""
+    safe_path = assert_safe_storage_path(path, error_cls=error_cls)
+    try:
+        before = safe_path.stat(follow_symlinks=False)
+    except OSError as exc:
+        raise error_cls(f"Cannot stat file {path}: {exc}") from exc
+    if stat.S_ISLNK(before.st_mode) or not stat.S_ISREG(before.st_mode):
+        raise error_cls(f"Refusing non-regular or symlinked file: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(safe_path, flags)
+        with os.fdopen(fd, "rb") as handle:
+            data = handle.read()
+            after = os.fstat(handle.fileno())
+    except OSError as exc:
+        raise error_cls(f"Cannot read file {path}: {exc}") from exc
+    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
+        after.st_dev,
+        after.st_ino,
+        len(data),
+        after.st_mtime_ns,
+    ):
+        raise error_cls(f"File mutated concurrently during read: {path}")
+    return data
+
+
+def canonical_json_bytes(payload: Any) -> bytes:
     return (json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
 
 
@@ -253,10 +291,8 @@ def validate_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
     if origin["upstream_version"] is not None:
         if not isinstance(origin["upstream_version"], str) or not (1 <= len(origin["upstream_version"]) <= 200):
             raise BucketError(f"Invalid origin.upstream_version: {origin['upstream_version']!r}")
-    if origin["kind"] == "local-path" and origin["upstream_version"] is not None:
-        raise BucketError("local-path origins must not fabricate upstream_version (expected null)")
-    if origin["kind"] == "operator-supplied" and origin["upstream_version"] is not None:
-        raise BucketError("operator-supplied origins must not fabricate upstream_version (expected null)")
+    if origin["kind"] in {"local-path", "operator-supplied"} and origin["upstream_version"] is not None:
+        raise BucketError(f"{origin['kind']} origins must not fabricate upstream_version (expected null)")
 
     _validate_blob_ref(receipt["artifact"])
     if not isinstance(receipt["renditions"], list):
@@ -338,7 +374,7 @@ class CollectorBucket:
                 "receipt_schema": RECEIPT_SCHEMA,
                 "created_at": utc_now_iso(),
             }
-            _atomic_write_bytes(manifest_file, _canonical_json_bytes(manifest))
+            write_private_bytes(manifest_file, canonical_json_bytes(manifest))
         else:
             loaded = json.loads(manifest_file.read_text(encoding="utf-8"))
             if loaded.get("schema") != BUCKET_SCHEMA:
@@ -355,7 +391,7 @@ class CollectorBucket:
             if sha256_hex(existing) != digest:
                 raise BucketError(f"Integrity failure: existing blob {abs_path} does not match {digest}")
         else:
-            _atomic_write_bytes(abs_path, data)
+            write_private_bytes(abs_path, data)
         return {
             "sha256": digest,
             "byte_length": len(data),
@@ -453,7 +489,7 @@ class CollectorBucket:
                 "metadata": dict(metadata or {}),
             }
         )
-        _atomic_write_bytes(receipt_path, _canonical_json_bytes(receipt))
+        write_private_bytes(receipt_path, canonical_json_bytes(receipt))
         self._update_upstream_index(receipt)
         return StoredReceipt(receipt=receipt, receipt_path=receipt_path, created=True)
 
@@ -483,7 +519,7 @@ class CollectorBucket:
         if not any(h["receipt_id"] == receipt["receipt_id"] for h in entry["history"]):
             entry["history"].append(summary)
         entry["latest_receipt_id"] = receipt["receipt_id"]
-        _atomic_write_bytes(index_path, _canonical_json_bytes(entry))
+        write_private_bytes(index_path, canonical_json_bytes(entry))
 
     def get_receipt(self, receipt_id: str) -> dict[str, Any]:
         if not RECEIPT_ID_RE.fullmatch(receipt_id):
@@ -530,12 +566,7 @@ class CollectorBucket:
         receipts = self.iter_receipts()
         blobs_checked = 0
         for receipt in receipts:
-            self.read_blob(receipt["artifact"])
-            blobs_checked += 1
-            for rend in receipt["renditions"]:
-                self.read_blob(rend)
-                blobs_checked += 1
-            for att in receipt["attachments"]:
-                self.read_blob(att)
+            for ref in (receipt["artifact"], *receipt["renditions"], *receipt["attachments"]):
+                self.read_blob(ref)
                 blobs_checked += 1
         return {"receipts_verified": len(receipts), "blob_refs_verified": blobs_checked}

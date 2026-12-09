@@ -9,18 +9,20 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
 from collector.bucket import (
     AttachmentInput,
     BucketError,
     CollectorBucket,
     RenditionInput,
+    StoredReceipt,
     compute_upstream_key,
     validate_receipt,
 )
 from collector.config import ConfigError, load_atlassian_config, write_private_env_file
 from collector.export import export_cohort_inbox, export_jira_ticket, export_librarian_drop
-from collector.handling import detect_handling
+from collector.handling import detect_handling, guess_mime
 
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schemas" / "collector-receipt-v1.schema.json"
 
@@ -31,6 +33,29 @@ class BucketAndExportTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
         self.bucket = CollectorBucket(self.root / "bucket")
+
+    def _record_local(
+        self,
+        rel_path: str,
+        payload: bytes = b"hello\n",
+        **overrides: Any,
+    ) -> StoredReceipt:
+        filename = Path(rel_path).name
+        mime = guess_mime(filename)
+        params: dict[str, Any] = {
+            "connector": "human-dropbox",
+            "origin_kind": "local-path",
+            "system": "human-dropbox",
+            "instance": None,
+            "upstream_id": rel_path,
+            "upstream_version": None,
+            "locator": rel_path,
+            "artifact_bytes": payload,
+            "artifact_filename": filename,
+            "handling": detect_handling(payload, mime=mime),
+        }
+        params.update(overrides)
+        return self.bucket.record(**params)
 
     def test_schema_file_matches_receipt_structure(self) -> None:
         schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
@@ -126,32 +151,10 @@ class BucketAndExportTests(unittest.TestCase):
 
     def test_local_path_rejects_fabricated_upstream_version(self) -> None:
         with self.assertRaises(BucketError):
-            self.bucket.record(
-                connector="human-dropbox",
-                origin_kind="local-path",
-                system="human-dropbox",
-                instance=None,
-                upstream_id="notes.md",
-                upstream_version="v1-guessed",
-                locator="notes.md",
-                artifact_bytes=b"hello",
-                artifact_filename="notes.md",
-                handling=detect_handling(b"hello", mime="text/markdown"),
-            )
+            self._record_local("notes.md", b"hello", upstream_version="v1-guessed")
 
     def test_blob_corruption_detected_on_verify(self) -> None:
-        stored = self.bucket.record(
-            connector="human-dropbox",
-            origin_kind="local-path",
-            system="human-dropbox",
-            instance=None,
-            upstream_id="doc.txt",
-            upstream_version=None,
-            locator="doc.txt",
-            artifact_bytes=b"immutable payload",
-            artifact_filename="doc.txt",
-            handling=detect_handling(b"immutable payload", mime="text/plain"),
-        )
+        stored = self._record_local("doc.txt", b"immutable payload")
         blob_file = self.bucket.root / stored.receipt["artifact"]["blob_path"]
         blob_file.write_bytes(b"tampered payload")
         with self.assertRaises(BucketError):
@@ -243,30 +246,12 @@ class BucketAndExportTests(unittest.TestCase):
         validate_receipt(json.loads(Path(ticket_res["receipt_json"]).read_text(encoding="utf-8")))
 
     def test_stronger_handling_produces_new_immutable_receipt(self) -> None:
-        first = self.bucket.record(
-            connector="human-dropbox",
-            origin_kind="local-path",
-            system="human-dropbox",
-            instance=None,
-            upstream_id="memo.md",
-            upstream_version=None,
-            locator="memo.md",
-            artifact_bytes=b"unchanged bytes\n",
-            artifact_filename="memo.md",
-            handling=detect_handling(b"unchanged bytes\n", mime="text/markdown"),
-        )
+        first = self._record_local("memo.md", b"unchanged bytes\n")
         self.assertFalse(first.receipt["handling"]["cui"])
 
-        second = self.bucket.record(
-            connector="human-dropbox",
-            origin_kind="local-path",
-            system="human-dropbox",
-            instance=None,
-            upstream_id="memo.md",
-            upstream_version=None,
-            locator="memo.md",
-            artifact_bytes=b"unchanged bytes\n",
-            artifact_filename="memo.md",
+        second = self._record_local(
+            "memo.md",
+            b"unchanged bytes\n",
             handling=detect_handling(
                 b"unchanged bytes\n",
                 mime="text/markdown",
@@ -283,47 +268,11 @@ class BucketAndExportTests(unittest.TestCase):
         self.assertEqual(latest[0]["receipt_id"], second.receipt["receipt_id"])
 
     def test_reobserving_reverted_content_updates_latest_pointer_without_duplicating_history(self) -> None:
-        r_a1 = self.bucket.record(
-            connector="human-dropbox",
-            origin_kind="local-path",
-            system="human-dropbox",
-            instance=None,
-            upstream_id="runbook.md",
-            upstream_version=None,
-            locator="runbook.md",
-            artifact_bytes=b"# Version A\n",
-            artifact_filename="runbook.md",
-            handling=detect_handling(b"# Version A\n", mime="text/markdown"),
-            observed_at="2026-12-09T10:00:00Z",
-        )
-        r_b = self.bucket.record(
-            connector="human-dropbox",
-            origin_kind="local-path",
-            system="human-dropbox",
-            instance=None,
-            upstream_id="runbook.md",
-            upstream_version=None,
-            locator="runbook.md",
-            artifact_bytes=b"# Version B\n",
-            artifact_filename="runbook.md",
-            handling=detect_handling(b"# Version B\n", mime="text/markdown"),
-            observed_at="2026-12-09T10:05:00Z",
-        )
+        r_a1 = self._record_local("runbook.md", b"# Version A\n", observed_at="2026-12-09T10:00:00Z")
+        r_b = self._record_local("runbook.md", b"# Version B\n", observed_at="2026-12-09T10:05:00Z")
         self.assertNotEqual(r_a1.receipt["receipt_id"], r_b.receipt["receipt_id"])
 
-        r_a2 = self.bucket.record(
-            connector="human-dropbox",
-            origin_kind="local-path",
-            system="human-dropbox",
-            instance=None,
-            upstream_id="runbook.md",
-            upstream_version=None,
-            locator="runbook.md",
-            artifact_bytes=b"# Version A\n",
-            artifact_filename="runbook.md",
-            handling=detect_handling(b"# Version A\n", mime="text/markdown"),
-            observed_at="2026-12-09T10:10:00Z",
-        )
+        r_a2 = self._record_local("runbook.md", b"# Version A\n", observed_at="2026-12-09T10:10:00Z")
         self.assertFalse(r_a2.created)
         self.assertEqual(r_a2.receipt["observed_at"], "2026-12-09T10:00:00Z")
 
@@ -402,30 +351,8 @@ class BucketAndExportTests(unittest.TestCase):
         self.assertEqual(list((no_att / "email-inbox").rglob("*annex.pdf")), [])
 
         # Preserve trailing-underscore local directories alongside files without collision.
-        self.bucket.record(
-            connector="human-dropbox",
-            origin_kind="local-path",
-            system="human-dropbox",
-            instance=None,
-            upstream_id="reports",
-            upstream_version=None,
-            locator="reports",
-            artifact_bytes=b"flat-reports-file\n",
-            artifact_filename="reports",
-            handling=detect_handling(b"flat-reports-file\n", mime="text/plain"),
-        )
-        self.bucket.record(
-            connector="human-dropbox",
-            origin_kind="local-path",
-            system="human-dropbox",
-            instance=None,
-            upstream_id="reports_/note.md",
-            upstream_version=None,
-            locator="reports_/note.md",
-            artifact_bytes=b"# Inside reports_\n",
-            artifact_filename="note.md",
-            handling=detect_handling(b"# Inside reports_\n", mime="text/markdown"),
-        )
+        self._record_local("reports", b"flat-reports-file\n")
+        self._record_local("reports_/note.md", b"# Inside reports_\n")
         underscore_out = self.root / "cohort-underscore"
         export_cohort_inbox(self.bucket, underscore_out, connector="human-dropbox")
         self.assertEqual((underscore_out / "human-dropbox" / "reports").read_bytes(), b"flat-reports-file\n")
@@ -449,18 +376,7 @@ class BucketAndExportTests(unittest.TestCase):
         (self.bucket.receipts_dir).rmdir()
         self.bucket.receipts_dir.symlink_to(real_target)
         with self.assertRaises(BucketError):
-            self.bucket.record(
-                connector="human-dropbox",
-                origin_kind="local-path",
-                system="human-dropbox",
-                instance=None,
-                upstream_id="safe.txt",
-                upstream_version=None,
-                locator="safe.txt",
-                artifact_bytes=b"hello",
-                artifact_filename="safe.txt",
-                handling=detect_handling(b"hello", mime="text/plain"),
-            )
+            self._record_local("safe.txt", b"hello")
 
     def test_config_enforces_0600_permissions(self) -> None:
         env_file = self.root / "atlassian.env"
