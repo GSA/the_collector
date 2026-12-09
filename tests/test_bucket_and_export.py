@@ -771,6 +771,145 @@ class BucketAndExportTests(unittest.TestCase):
                 self.assertNotEqual(desc["correction_of"], desc["submission_id"])
             self.assertTrue((fresh_drop / desc["name"]).is_file())
 
+    def test_review_regressions_rollback_shared_consumer_and_ticket_predecessor(self) -> None:
+        # 1. Shared consumer between librarian-drop and cohort-inbox preserves submissions map.
+        drop_dir = self.root / "shared-drop"
+        cohort_dir = self.root / "shared-cohort"
+        r_a = self._record_local("policy.md", b"# Policy A\n", observed_at="2026-12-09T12:00:00Z")
+        export_librarian_drop(self.bucket, drop_dir, consumer="shared-consumer")
+        descs_a = [json.loads(p.read_text(encoding="utf-8")) for p in drop_dir.glob("*.submission.json")]
+        self.assertEqual(len(descs_a), 1)
+        sub_a1 = descs_a[0]["submission_id"]
+
+        # Running cohort-inbox with the same consumer must NOT wipe submissions tracking.
+        export_cohort_inbox(self.bucket, cohort_dir, consumer="shared-consumer")
+        state_after_cohort = load_consumer_state(self.bucket, "shared-consumer")
+        ukey = compute_upstream_key(r_a.receipt["origin"])
+        self.assertIn("submissions", state_after_cohort["items"][ukey])
+
+        # 2. Content transition A -> B -> A allocates a distinct submission_id for the rollback to A
+        #    and chains correction_of: A1 -> B -> A2 (no cycle back to A1's submission_id).
+        self._record_local("policy.md", b"# Policy B\n", observed_at="2026-12-09T12:05:00Z")
+        export_librarian_drop(self.bucket, drop_dir, consumer="shared-consumer")
+        descs_b = [json.loads(p.read_text(encoding="utf-8")) for p in drop_dir.glob("*.submission.json")]
+        self.assertEqual(len(descs_b), 1)
+        sub_b = descs_b[0]["submission_id"]
+        self.assertEqual(descs_b[0]["correction_of"], sub_a1)
+        self.assertNotEqual(sub_b, sub_a1)
+
+        # Revert back to A's exact bytes (reuses r_a receipt_id, emits a new change event).
+        self._record_local("policy.md", b"# Policy A\n", observed_at="2026-12-09T12:10:00Z")
+        export_librarian_drop(self.bucket, drop_dir, consumer="shared-consumer")
+        descs_a2 = [json.loads(p.read_text(encoding="utf-8")) for p in drop_dir.glob("*.submission.json")]
+        self.assertEqual(len(descs_a2), 1)
+        sub_a2 = descs_a2[0]["submission_id"]
+        self.assertEqual(descs_a2[0]["correction_of"], sub_b)
+        self.assertNotEqual(sub_a2, sub_a1)
+        self.assertNotEqual(sub_a2, sub_b)
+
+        # 3. Single-receipt jira-ticket export with material_only resolves predecessor of the material
+        #    receipt (r1 -> r2 material -> r3 trivial => exporting r3 with material_only stages r2 with prev r1),
+        #    and exporting r1 into the same directory removes stale previous-receipt.json.
+        jr1 = self.bucket.record(
+            connector="jira",
+            origin_kind="declared-remote",
+            system="jira",
+            instance="https://example.atlassian.net",
+            upstream_id="PROJ-55",
+            upstream_version="1",
+            locator="https://example.atlassian.net/browse/PROJ-55",
+            artifact_bytes=b'{"key":"PROJ-55","v":1}\n',
+            artifact_filename="PROJ-55.json",
+            artifact_mime="application/json",
+            renditions=[
+                RenditionInput(
+                    role="normalized-ticket",
+                    data=b'{"key":"PROJ-55","summary":"v1"}\n',
+                    filename="PROJ-55.ticket.json",
+                    mime="application/json",
+                )
+            ],
+            handling=detect_handling(b"v1", mime="text/plain"),
+            observed_at="2026-12-09T12:20:00Z",
+        )
+        jr2 = self.bucket.record(
+            connector="jira",
+            origin_kind="declared-remote",
+            system="jira",
+            instance="https://example.atlassian.net",
+            upstream_id="PROJ-55",
+            upstream_version="2",
+            locator="https://example.atlassian.net/browse/PROJ-55",
+            artifact_bytes=b'{"key":"PROJ-55","v":2}\n',
+            artifact_filename="PROJ-55.json",
+            artifact_mime="application/json",
+            renditions=[
+                RenditionInput(
+                    role="normalized-ticket",
+                    data=b'{"key":"PROJ-55","summary":"v2 material"}\n',
+                    filename="PROJ-55.ticket.json",
+                    mime="application/json",
+                )
+            ],
+            handling=detect_handling(b"v2", mime="text/plain"),
+            metadata={"diff": {"classification": "material", "changed_fields": ["summary"]}},
+            observed_at="2026-12-09T12:25:00Z",
+        )
+        jr3 = self.bucket.record(
+            connector="jira",
+            origin_kind="declared-remote",
+            system="jira",
+            instance="https://example.atlassian.net",
+            upstream_id="PROJ-55",
+            upstream_version="3",
+            locator="https://example.atlassian.net/browse/PROJ-55",
+            artifact_bytes=b'{"key":"PROJ-55","v":3}\n',
+            artifact_filename="PROJ-55.json",
+            artifact_mime="application/json",
+            renditions=[
+                RenditionInput(
+                    role="normalized-ticket",
+                    data=b'{"key":"PROJ-55","summary":"v2 material","rank":"1"}\n',
+                    filename="PROJ-55.ticket.json",
+                    mime="application/json",
+                )
+            ],
+            handling=detect_handling(b"v2", mime="text/plain"),
+            metadata={"diff": {"classification": "trivial", "changed_fields": ["Rank"]}},
+            observed_at="2026-12-09T12:30:00Z",
+        )
+
+        single_ticket_dir = self.root / "single-ticket"
+        bundle_r3_mat = export_jira_ticket(
+            self.bucket,
+            jr3.receipt["receipt_id"],
+            single_ticket_dir,
+            material_only=True,
+        )
+        self.assertEqual(bundle_r3_mat["receipt_id"], jr2.receipt["receipt_id"])
+        self.assertEqual(bundle_r3_mat["previous_receipt_id"], jr1.receipt["receipt_id"])
+        self.assertTrue((single_ticket_dir / "previous-receipt.json").is_file())
+        self.assertEqual(
+            json.loads((single_ticket_dir / "previous-receipt.json").read_text(encoding="utf-8"))["receipt_id"],
+            jr1.receipt["receipt_id"],
+        )
+
+        # Now export jr1 (which has no predecessor) into the same directory: previous-receipt.json is removed.
+        bundle_r1 = export_jira_ticket(self.bucket, jr1.receipt["receipt_id"], single_ticket_dir)
+        self.assertNotIn("previous_receipt_id", bundle_r1)
+        self.assertFalse((single_ticket_dir / "previous-receipt.json").exists())
+
+        # 4. Interrupted index/change-feed recovery: if index/by-upstream was written before changes.jsonl
+        #    received the event for jr3, re-recording jr3 appends the missing change event.
+        changes_lines = self.bucket.changes_path.read_text(encoding="utf-8").splitlines(keepends=True)
+        self.bucket.changes_path.write_text("".join(changes_lines[:-1]), encoding="utf-8")
+        before_count = len(list_changes(self.bucket))
+        self.bucket._update_upstream_index(jr3.receipt)
+        after_events = list_changes(self.bucket)
+        self.assertEqual(len(after_events), before_count + 1)
+        self.assertEqual(after_events[-1]["receipt_id"], jr3.receipt["receipt_id"])
+        self.assertEqual(after_events[-1]["previous_receipt_id"], jr2.receipt["receipt_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

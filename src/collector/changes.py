@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -163,39 +164,56 @@ def append_change_event(
     previous_receipt_id: str | None,
     diff_info: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Append a monotonic collector.change/v1 event to index/changes.jsonl."""
-    existing_events = read_all_changes(bucket)
-    next_seq = (existing_events[-1]["seq"] + 1) if existing_events else 1
-    norm_diff = normalize_diff_info(receipt, previous_receipt_id=previous_receipt_id, diff=diff_info)
-    origin = receipt["origin"]
-    event = validate_change_event(
-        {
-            "schema": CHANGE_SCHEMA,
-            "seq": next_seq,
-            "observed_at": receipt["observed_at"],
-            "upstream_key": compute_upstream_key(origin),
-            "origin": {
-                "connector": origin["connector"],
-                "kind": origin["kind"],
-                "system": origin["system"],
-                "instance": origin["instance"],
-                "upstream_id": origin["upstream_id"],
-                "locator": origin["locator"],
-            },
-            "previous_receipt_id": previous_receipt_id,
-            "receipt_id": receipt["receipt_id"],
-            "upstream_version": origin["upstream_version"],
-            "classification": norm_diff["classification"],
-            "changed_fields": norm_diff["changed_fields"],
-            "changed_sections": norm_diff["changed_sections"],
-        }
-    )
-    all_lines = [
-        json.dumps(item, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n"
-        for item in (*existing_events, event)
-    ]
-    write_private_bytes(bucket.changes_path, "".join(all_lines).encode("utf-8"))
-    return event
+    """Append a monotonic collector.change/v1 event to index/changes.jsonl under the bucket lock."""
+    with bucket.lock():
+        existing_events = read_all_changes(bucket)
+        next_seq = (existing_events[-1]["seq"] + 1) if existing_events else 1
+        norm_diff = normalize_diff_info(receipt, previous_receipt_id=previous_receipt_id, diff=diff_info)
+        origin = receipt["origin"]
+        event = validate_change_event(
+            {
+                "schema": CHANGE_SCHEMA,
+                "seq": next_seq,
+                "observed_at": receipt["observed_at"],
+                "upstream_key": compute_upstream_key(origin),
+                "origin": {
+                    "connector": origin["connector"],
+                    "kind": origin["kind"],
+                    "system": origin["system"],
+                    "instance": origin["instance"],
+                    "upstream_id": origin["upstream_id"],
+                    "locator": origin["locator"],
+                },
+                "previous_receipt_id": previous_receipt_id,
+                "receipt_id": receipt["receipt_id"],
+                "upstream_version": origin["upstream_version"],
+                "classification": norm_diff["classification"],
+                "changed_fields": norm_diff["changed_fields"],
+                "changed_sections": norm_diff["changed_sections"],
+            }
+        )
+        line_bytes = (json.dumps(event, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode(
+            "utf-8"
+        )
+        changes_path = assert_safe_storage_path(bucket.changes_path)
+        changes_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(changes_path.parent, 0o700)
+        if changes_path.is_symlink():
+            raise BucketError(f"Refusing symlinked changes feed path: {changes_path}")
+        if not changes_path.exists():
+            write_private_bytes(changes_path, line_bytes)
+        else:
+            flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(changes_path, flags, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "ab") as handle:
+                    handle.write(line_bytes)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            except OSError as exc:
+                raise BucketError(f"Failed appending to {changes_path}: {exc}") from exc
+        return event
 
 
 def validate_consumer_name(consumer: str) -> str:
