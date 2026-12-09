@@ -307,11 +307,24 @@ def validate_diff(diff: dict[str, Any]) -> dict[str, Any]:
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _VOLATILE_MD_LINE_RE = re.compile(r"^-\s+(?:Version|Updated):\s+.+$")
 _CREATED_UPDATED_LINE_RE = re.compile(r"^(-\s+Created:\s+[^|]+?)\s*\|\s*Updated:\s+.+$")
+_COLLECTOR_HEADER_MARKER_RE = re.compile(r"^-\s+(?:Page ID|URL):\s+.+$")
 
 
 def _slugify_heading(text: str, *, fallback: str = "section") -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", text.strip().lower()).strip("-")
     return slug[:120] or fallback
+
+
+def _has_collector_header_block(lines: list[str]) -> bool:
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        if not stripped.startswith("- "):
+            return False
+        if _COLLECTOR_HEADER_MARKER_RE.match(stripped):
+            return True
+    return False
 
 
 def _normalize_md_line(line: str, *, in_header_block: bool) -> str | None:
@@ -327,7 +340,7 @@ def _normalize_md_line(line: str, *, in_header_block: bool) -> str | None:
 
 def _normalize_body_lines(lines: list[str], *, strip_volatile_header: bool) -> str:
     out: list[str] = []
-    in_header = strip_volatile_header
+    in_header = strip_volatile_header and _has_collector_header_block(lines)
     prev_blank = True
     for raw in lines:
         if in_header and raw.strip() and not raw.lstrip().startswith("- "):
@@ -397,6 +410,32 @@ class _StorageXHTMLNormalizer(HTMLParser):
         }
     )
     HEADING_TAGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
+    PRE_TAGS = frozenset({"pre", "code", "ac:plain-text-body"})
+    INLINE_TAGS = frozenset(
+        {"a", "strong", "b", "em", "i", "u", "s", "span", "code", "sub", "sup", "ri:page", "ri:user"}
+    )
+    BLOCK_TAGS = frozenset(
+        {
+            "p",
+            "div",
+            "li",
+            "ul",
+            "ol",
+            "tr",
+            "td",
+            "th",
+            "blockquote",
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "h5",
+            "h6",
+            "ac:rich-text-body",
+            "ac:structured-macro",
+            "ac:parameter",
+        }
+    )
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -406,10 +445,19 @@ class _StorageXHTMLNormalizer(HTMLParser):
         self._current_section_tokens: list[str] = []
         self._in_heading: str | None = None
         self._heading_text_parts: list[str] = []
+        self._pre_depth: int = 0
+        self._last_was_inline: bool = False
 
     def _emit(self, tok: str) -> None:
         self._tokens.append(tok)
         self._current_section_tokens.append(tok)
+
+    def _rstrip_last_text(self) -> None:
+        if self._tokens and not self._tokens[-1].startswith("<"):
+            trimmed = self._tokens[-1].rstrip(" ")
+            self._tokens[-1] = trimmed
+            if self._current_section_tokens and not self._current_section_tokens[-1].startswith("<"):
+                self._current_section_tokens[-1] = trimmed
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         lower = tag.lower()
@@ -419,6 +467,8 @@ class _StorageXHTMLNormalizer(HTMLParser):
             self._current_section_tokens = []
             self._in_heading = lower
             self._heading_text_parts = []
+        if lower in self.PRE_TAGS:
+            self._pre_depth += 1
         clean_attrs: list[str] = []
         for k, v in sorted(attrs, key=lambda item: item[0].lower()):
             k_low = k.lower()
@@ -428,6 +478,7 @@ class _StorageXHTMLNormalizer(HTMLParser):
             clean_attrs.append(f'{k_low}="{val}"')
         attr_str = (" " + " ".join(clean_attrs)) if clean_attrs else ""
         self._emit(f"<{lower}{attr_str}>")
+        self._last_was_inline = lower in self.INLINE_TAGS
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         lower = tag.lower()
@@ -440,23 +491,42 @@ class _StorageXHTMLNormalizer(HTMLParser):
             clean_attrs.append(f'{k_low}="{val}"')
         attr_str = (" " + " ".join(clean_attrs)) if clean_attrs else ""
         self._emit(f"<{lower}{attr_str}/>")
+        self._last_was_inline = lower in self.INLINE_TAGS
 
     def handle_endtag(self, tag: str) -> None:
         lower = tag.lower()
+        if self._pre_depth == 0 and lower in self.BLOCK_TAGS:
+            self._rstrip_last_text()
+        if lower in self.PRE_TAGS and self._pre_depth > 0:
+            self._pre_depth -= 1
         self._emit(f"</{lower}>")
         if self._in_heading == lower:
             heading_title = " ".join("".join(self._heading_text_parts).split())
             self._current_heading_slug = _slugify_heading(heading_title)
             self._in_heading = None
             self._heading_text_parts = []
+        self._last_was_inline = lower in self.INLINE_TAGS
 
     def handle_data(self, data: str) -> None:
+        if self._pre_depth > 0:
+            if data:
+                self._emit(data.replace("\r\n", "\n").replace("\r", "\n"))
+            return
         collapsed = " ".join(data.split())
         if not collapsed:
+            if data and self._last_was_inline:
+                self._emit(" ")
             return
         if self._in_heading is not None:
             self._heading_text_parts.append(collapsed)
-        self._emit(collapsed)
+        prefix = " " if (data[0].isspace() and self._last_was_inline) else ""
+        suffix = " " if data[-1].isspace() else ""
+        self._emit(f"{prefix}{collapsed}{suffix}")
+        self._last_was_inline = True
+
+    def unknown_decl(self, data: str) -> None:
+        norm = data.replace("\r\n", "\n").replace("\r", "\n")
+        self._emit(f"<![{norm}]>")
 
     def finish(self) -> tuple[str, list[tuple[str, str]]]:
         if self._current_section_tokens:
@@ -532,6 +602,16 @@ def _diff_section_lists(
         if slug not in curr_map and slug not in seen:
             seen.add(slug)
             changed.append(slug)
+    # Detect section reordering across common slugs
+    prev_common = [s for s, _ in prev_sections if s in curr_map]
+    curr_common = [s for s, _ in curr_sections if s in prev_map]
+    if prev_common != curr_common:
+        for p_slug, c_slug in zip(prev_common, curr_common, strict=False):
+            if p_slug != c_slug:
+                for s in (p_slug, c_slug):
+                    if s not in seen:
+                        seen.add(s)
+                        changed.append(s)
     return sorted(changed)
 
 
@@ -740,6 +820,18 @@ def _extract_jira_snapshot(
                         items_out.append((f_id, f_name))
                 changelog_histories.append((hid, items_out))
 
+    # Extract source-native attachment descriptors (used when --no-attachments skipped blob downloads)
+    source_attachments: dict[str, tuple[str, str, str]] = {}
+    raw_atts = fields.get("attachment")
+    if isinstance(raw_atts, list):
+        for idx, att in enumerate(raw_atts, start=1):
+            if isinstance(att, dict):
+                aid = str(att.get("id") or att.get("filename") or f"att-{idx}")
+                aname = str(att.get("filename") or aid)
+                asize = str(att.get("size") if att.get("size") is not None else "")
+                acontent = str(att.get("content") or "")
+                source_attachments[aid] = (aname, asize, acontent)
+
     # Extract prose sections from description + acceptance criteria
     prose_parts: list[str] = ["## Description", "", standard_fields["description"] or "_(none)_"]
     if standard_fields["acceptance_criteria"]:
@@ -751,9 +843,20 @@ def _extract_jira_snapshot(
         "extra": extra_fields,
         "field_id_map": field_id_map,
         "comments": comments,
+        "source_attachments": source_attachments,
         "changelog": changelog_histories,
         "prose_sections": prose_sections,
     }
+
+
+def _diff_source_att_maps(
+    prev_att: Mapping[str, Any],
+    curr_att: Mapping[str, Any],
+) -> dict[str, list[str]]:
+    added = sorted(aid for aid in curr_att if aid not in prev_att)
+    removed = sorted(aid for aid in prev_att if aid not in curr_att)
+    modified = sorted(aid for aid in (set(curr_att) & set(prev_att)) if prev_att[aid] != curr_att[aid])
+    return {"added": added, "removed": removed, "modified": modified}
 
 
 def _diff_jira_snapshots(
@@ -764,6 +867,7 @@ def _diff_jira_snapshots(
     field_id_map = {**prev_snap["field_id_map"], **curr_snap["field_id_map"]}
     changed_fields: set[str] = set()
     material_fields: set[str] = set()
+    changelog_attachment_changed = False
 
     def _record_jira_field(raw_key: str, human_name: str | None = None) -> None:
         raw_tok = _canonical_field_token(raw_key)
@@ -798,9 +902,23 @@ def _diff_jira_snapshots(
     for hid, items in curr_snap["changelog"]:
         if hid not in prev_hist_ids:
             for f_id, f_name in items:
-                if f_id in {"comment", "attachment"} or f_name in {"comment", "attachment"}:
+                if f_id == "comment" or f_name == "comment":
+                    continue
+                if f_id == "attachment" or f_name == "attachment":
+                    changelog_attachment_changed = True
                     continue
                 _record_jira_field(f_id or f_name, f_name or None)
+
+    source_att_delta = _diff_source_att_maps(prev_snap["source_attachments"], curr_snap["source_attachments"])
+    source_att_changed = bool(
+        changelog_attachment_changed
+        or source_att_delta["added"]
+        or source_att_delta["removed"]
+        or source_att_delta["modified"]
+    )
+    if source_att_changed:
+        changed_fields.add("attachments")
+        material_fields.add("attachments")
 
     prev_comments = {cid: (author, body) for cid, author, body in prev_snap["comments"]}
     curr_comments = {cid: (author, body) for cid, author, body in curr_snap["comments"]}
@@ -824,6 +942,8 @@ def _diff_jira_snapshots(
         "changed_sections": changed_sections,
         "added_comments_count": len(added_comments),
         "comments_changed": comments_changed,
+        "source_attachments_delta": source_att_delta,
+        "source_attachments_changed": source_att_changed,
     }
 
 
@@ -978,6 +1098,24 @@ def _diff_email(
             _add_email_field("body")
             changed_sections.append("body")
 
+        def _extract_email_att_map(msg_obj: Mapping[str, Any]) -> dict[str, tuple[str, str]]:
+            out_att: dict[str, tuple[str, str]] = {}
+            for idx, item in enumerate(msg_obj.get("attachments") or [], start=1):
+                if isinstance(item, dict):
+                    aid = str(item.get("att") or item.get("name") or f"att-{idx}")
+                    out_att[aid] = (str(item.get("name") or aid), str(item.get("mime") or ""))
+                else:
+                    aid = str(item)
+                    out_att[aid] = (aid, "")
+            return out_att
+
+        source_att_delta = _diff_source_att_maps(_extract_email_att_map(prev_json), _extract_email_att_map(curr_json))
+        source_att_changed = bool(
+            source_att_delta["added"] or source_att_delta["removed"] or source_att_delta["modified"]
+        )
+        if source_att_changed:
+            _add_email_field("attachments")
+
         skip_keys = {"id", "subject", "from", "to", "cc", "date", "thread", "body", "html", "attachments"}
         for key in set(prev_json) | set(curr_json):
             if key in skip_keys:
@@ -988,6 +1126,8 @@ def _diff_email(
             "changed_fields": changed_fields,
             "material_fields": material_fields,
             "changed_sections": sorted(changed_sections),
+            "source_attachments_delta": source_att_delta,
+            "source_attachments_changed": source_att_changed,
         }
 
     # Fallback for .eml receipts via markdown rendition + metadata
@@ -1006,6 +1146,8 @@ def _diff_email(
             "changed_fields": changed_fields,
             "material_fields": material_fields,
             "changed_sections": sorted(dict.fromkeys(changed_sections)),
+            "source_attachments_delta": {"added": [], "removed": [], "modified": []},
+            "source_attachments_changed": False,
         }
     return None
 
@@ -1137,11 +1279,15 @@ def classify_receipt_diff(
             material_fields.update(j_diff["material_fields"])
             changed_sections.update(j_diff["changed_sections"])
             added_comments_count = j_diff["added_comments_count"]
+            if j_diff["source_attachments_changed"]:
+                material_reasons.add("attachments_changed")
+                if not prev_att and not curr_att:
+                    attachments_delta = j_diff["source_attachments_delta"]
             if j_diff["comments_changed"]:
                 material_reasons.add("comments_changed")
             if set(j_diff["changed_sections"]) - {"comments"}:
                 material_reasons.add("prose_changed")
-            if j_diff["material_fields"] - {"comments"}:
+            if j_diff["material_fields"] - {"comments", "attachments"}:
                 material_reasons.add("fields_changed")
     elif connector == "confluence":
         c_diff = _diff_confluence(previous_receipt, current_receipt, reader, resolved_policy)
@@ -1168,45 +1314,77 @@ def classify_receipt_diff(
             changed_fields.update(e_diff["changed_fields"])
             material_fields.update(e_diff["material_fields"])
             changed_sections.update(e_diff["changed_sections"])
+            if e_diff["source_attachments_changed"]:
+                material_reasons.add("attachments_changed")
+                if not prev_att and not curr_att:
+                    attachments_delta = e_diff["source_attachments_delta"]
             if e_diff["changed_sections"]:
                 material_reasons.add("prose_changed")
-            if e_diff["material_fields"]:
+            if e_diff["material_fields"] - {"attachments"}:
                 material_reasons.add("fields_changed")
     else:
         # Generic dropbox / Drive / local-path / operator-supplied item
         prev_art = previous_receipt["artifact"]
         curr_art = current_receipt["artifact"]
-        prev_text_ref = (
-            _find_rendition(previous_receipt, "markdown")
-            or _find_rendition(previous_receipt, "plain-text")
-            or (prev_art if str(prev_art["mime"]).startswith("text/") else None)
-        )
-        curr_text_ref = (
-            _find_rendition(current_receipt, "markdown")
-            or _find_rendition(current_receipt, "plain-text")
-            or (curr_art if str(curr_art["mime"]).startswith("text/") else None)
-        )
+        artifact_is_textual = str(prev_art["mime"]).startswith("text/") and str(curr_art["mime"]).startswith("text/")
         if prev_art["sha256"] != curr_art["sha256"]:
-            prev_text = _read_text_safe(reader, prev_text_ref)
-            curr_text = _read_text_safe(reader, curr_text_ref)
-            if prev_text is not None and curr_text is not None:
-                sec_diff = _diff_section_lists(
-                    normalize_markdown_sections(prev_text),
-                    normalize_markdown_sections(curr_text),
-                )
-                if sec_diff or not resolved_policy.ignore_whitespace_and_macro_noise:
-                    changed_sections.update(sec_diff or ["body"])
-                    changed_fields.add("body")
-                    material_fields.add("body")
-                    material_reasons.add("prose_changed")
+            if artifact_is_textual:
+                prev_text = _read_text_safe(reader, prev_art)
+                curr_text = _read_text_safe(reader, curr_art)
+                if prev_text is not None and curr_text is not None:
+                    sec_diff = _diff_section_lists(
+                        normalize_markdown_sections(prev_text),
+                        normalize_markdown_sections(curr_text),
+                    )
+                    if sec_diff or not resolved_policy.ignore_whitespace_and_macro_noise:
+                        changed_sections.update(sec_diff or ["body"])
+                        changed_fields.add("body")
+                        material_fields.add("body")
+                        material_reasons.add("prose_changed")
+                    else:
+                        trivial_reasons.add("whitespace_or_macro_noise")
                 else:
-                    trivial_reasons.add("whitespace_or_macro_noise")
+                    changed_fields.add("artifact")
+                    material_fields.add("artifact")
+                    material_reasons.add("binary_artifact_changed")
             else:
                 changed_fields.add("artifact")
                 material_fields.add("artifact")
                 material_reasons.add("binary_artifact_changed")
         elif prev_ver != curr_ver:
             changed_fields.add("upstream_version")
+
+        # Also compare companion renditions independently (e.g. when rendition changes on same binary artifact)
+        prev_rends = {str(r["role"]): r for r in (previous_receipt.get("renditions") or [])}
+        curr_rends = {str(r["role"]): r for r in (current_receipt.get("renditions") or [])}
+        for role in sorted(set(prev_rends) | set(curr_rends)):
+            pr = prev_rends.get(role)
+            cr = curr_rends.get(role)
+            if pr is None or cr is None:
+                changed_fields.add("body")
+                material_fields.add("body")
+                changed_sections.add("body")
+                material_reasons.add("prose_changed")
+            elif pr["sha256"] != cr["sha256"]:
+                p_txt = _read_text_safe(reader, pr)
+                c_txt = _read_text_safe(reader, cr)
+                if p_txt is not None and c_txt is not None and role in {"markdown", "plain-text"}:
+                    r_sec_diff = _diff_section_lists(
+                        normalize_markdown_sections(p_txt),
+                        normalize_markdown_sections(c_txt),
+                    )
+                    if r_sec_diff or not resolved_policy.ignore_whitespace_and_macro_noise:
+                        changed_sections.update(r_sec_diff or ["body"])
+                        changed_fields.add("body")
+                        material_fields.add("body")
+                        material_reasons.add("prose_changed")
+                    else:
+                        trivial_reasons.add("whitespace_or_macro_noise")
+                else:
+                    changed_fields.add("body")
+                    material_fields.add("body")
+                    changed_sections.add("body")
+                    material_reasons.add("prose_changed")
 
     # 5. Final classification decision (strictly fail-closed toward material)
     is_material = bool(

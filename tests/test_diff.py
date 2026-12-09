@@ -9,6 +9,7 @@ from pathlib import Path
 
 from collector.bucket import AttachmentInput, CollectorBucket, RenditionInput
 from collector.connectors.atlassian import (
+    AtlassianClient,
     build_jira_ticket_renditions,
     confluence_page_to_markdown,
     jira_issue_to_markdown,
@@ -154,6 +155,32 @@ class DiffSchemaAndNormalizationTests(unittest.TestCase):
         xhtml_v3 = xhtml_v2.replace("https://example.org/a", "https://example.org/b")
         norm_v3, _ = normalize_storage_xhtml(xhtml_v3)
         self.assertNotEqual(norm_v1, norm_v3)
+
+        # CDATA inside Confluence code macro, pre/code whitespace, and inline element spacing must be preserved:
+        cdata_v1 = (
+            "<h2>Code</h2>"
+            '<ac:structured-macro ac:name="code" ac:macro-id="c-1">'
+            "<ac:plain-text-body><![CDATA[def check():\n    return True\n]]></ac:plain-text-body>"
+            "</ac:structured-macro>"
+        )
+        cdata_v2 = cdata_v1.replace("return True", "return False")
+        cdata_indent = cdata_v1.replace("    return True", "        return True")
+        self.assertNotEqual(normalize_storage_xhtml(cdata_v1)[0], normalize_storage_xhtml(cdata_v2)[0])
+        self.assertNotEqual(normalize_storage_xhtml(cdata_v1)[0], normalize_storage_xhtml(cdata_indent)[0])
+
+        pre_v1 = "<h2>Snippet</h2><pre>line 1\n  line 2</pre>"
+        pre_v2 = "<h2>Snippet</h2><pre>line 1\n    line 2</pre>"
+        self.assertNotEqual(normalize_storage_xhtml(pre_v1)[0], normalize_storage_xhtml(pre_v2)[0])
+
+        inline_v1 = "<h2>Inline</h2><p>alpha <strong>beta</strong></p>"
+        inline_v2 = "<h2>Inline</h2><p>alpha<strong>beta</strong></p>"
+        self.assertNotEqual(normalize_storage_xhtml(inline_v1)[0], normalize_storage_xhtml(inline_v2)[0])
+
+    def test_arbitrary_markdown_preserves_version_bullets_and_detects_section_reordering(self) -> None:
+        # Arbitrary user markdown (without collector - Page ID: / - URL: header) must not strip - Version:
+        req_v1 = "# Release Requirements\n\n- Version: 1\n- Target: Production\n"
+        req_v2 = "# Release Requirements\n\n- Version: 2\n- Target: Production\n"
+        self.assertNotEqual(normalize_markdown_sections(req_v1), normalize_markdown_sections(req_v2))
 
 
 class SourceAwareDiffClassificationTests(unittest.TestCase):
@@ -726,6 +753,274 @@ class SourceAwareDiffClassificationTests(unittest.TestCase):
         self.assertEqual(direct_diff["classification"], "material")
         self.assertEqual(direct_diff["previous_receipt_id"], s1.receipt["receipt_id"])
         self.assertEqual(direct_diff["receipt_id"], s3.receipt["receipt_id"])
+
+    def test_review_regressions_cdata_reorder_binary_rendition_no_attachments_and_confluence_expand(
+        self,
+    ) -> None:
+        # 1. Reordering Markdown sections without editing section bodies must classify as material:
+        md_order_1 = b"# Runbook\n\n## Step A\n\nRun A.\n\n## Step B\n\nRun B.\n"
+        md_order_2 = b"# Runbook\n\n## Step B\n\nRun B.\n\n## Step A\n\nRun A.\n"
+        self.bucket.record(
+            connector="human-dropbox",
+            origin_kind="local-path",
+            system="human-dropbox",
+            instance=None,
+            upstream_id="order.md",
+            upstream_version=None,
+            locator="order.md",
+            artifact_bytes=md_order_1,
+            artifact_filename="order.md",
+            artifact_mime="text/markdown",
+            handling=detect_handling(md_order_1, mime="text/markdown"),
+        )
+        ord_2 = self.bucket.record(
+            connector="human-dropbox",
+            origin_kind="local-path",
+            system="human-dropbox",
+            instance=None,
+            upstream_id="order.md",
+            upstream_version=None,
+            locator="order.md",
+            artifact_bytes=md_order_2,
+            artifact_filename="order.md",
+            artifact_mime="text/markdown",
+            handling=detect_handling(md_order_2, mime="text/markdown"),
+        )
+        assert ord_2.diff is not None
+        self.assertEqual(ord_2.diff["classification"], "material")
+        self.assertTrue(ord_2.diff["changed_sections"])
+
+        # 2. Binary PDF with changed bytes must classify as material even when accompanied by identical text rendition:
+        self.bucket.record(
+            connector="human-dropbox",
+            origin_kind="declared-remote",
+            system="gdrive",
+            instance="folder-1",
+            upstream_id="doc-bin",
+            upstream_version="1",
+            locator="https://drive.google.com/file/d/doc-bin/view",
+            artifact_bytes=b"%PDF-1.4 diagram v1",
+            artifact_filename="arch.pdf",
+            artifact_mime="application/pdf",
+            renditions=[
+                RenditionInput(role="plain-text", data=b"Same caption text\n", filename="arch.txt", mime="text/plain")
+            ],
+            handling=detect_handling(b"Same caption text\n", mime="text/plain"),
+        )
+        bin_2 = self.bucket.record(
+            connector="human-dropbox",
+            origin_kind="declared-remote",
+            system="gdrive",
+            instance="folder-1",
+            upstream_id="doc-bin",
+            upstream_version="2",
+            locator="https://drive.google.com/file/d/doc-bin/view",
+            artifact_bytes=b"%PDF-1.4 diagram v2 modified image bytes",
+            artifact_filename="arch.pdf",
+            artifact_mime="application/pdf",
+            renditions=[
+                RenditionInput(role="plain-text", data=b"Same caption text\n", filename="arch.txt", mime="text/plain")
+            ],
+            handling=detect_handling(b"Same caption text\n", mime="text/plain"),
+        )
+        assert bin_2.diff is not None
+        self.assertEqual(bin_2.diff["classification"], "material")
+        self.assertIn("binary_artifact_changed", bin_2.diff["reasons"])
+        self.assertIn("artifact", bin_2.diff["changed_fields"])
+
+        # 3. Unchanged binary artifact bytes with a materially updated markdown rendition must classify as material:
+        bin_3 = self.bucket.record(
+            connector="human-dropbox",
+            origin_kind="declared-remote",
+            system="gdrive",
+            instance="folder-1",
+            upstream_id="doc-bin",
+            upstream_version="2",
+            locator="https://drive.google.com/file/d/doc-bin/view",
+            artifact_bytes=b"%PDF-1.4 diagram v2 modified image bytes",
+            artifact_filename="arch.pdf",
+            artifact_mime="application/pdf",
+            renditions=[
+                RenditionInput(
+                    role="plain-text",
+                    data=b"Updated caption text\n",
+                    filename="arch.txt",
+                    mime="text/plain",
+                )
+            ],
+            handling=detect_handling(b"Updated caption text\n", mime="text/plain"),
+        )
+        assert bin_3.diff is not None
+        self.assertEqual(bin_3.diff["classification"], "material")
+        self.assertIn("prose_changed", bin_3.diff["reasons"])
+
+        # 4. Jira & Gmail with --no-attachments (empty receipt.attachments) still detect upstream attachment changes:
+        jira_no_att_1 = self._record_jira_issue(
+            {
+                "id": "20001",
+                "key": "PROJ-20",
+                "fields": {
+                    "summary": "Attachment metadata check",
+                    "status": {"name": "Open"},
+                    "updated": "2026-12-09T10:00:00.000+0000",
+                    "description": "Body",
+                    "comment": {"comments": []},
+                    "attachment": [],
+                },
+            },
+            attachments=[],
+        )
+        jira_no_att_2 = self._record_jira_issue(
+            {
+                "id": "20001",
+                "key": "PROJ-20",
+                "fields": {
+                    "summary": "Attachment metadata check",
+                    "status": {"name": "Open"},
+                    "updated": "2026-12-09T11:00:00.000+0000",
+                    "description": "Body",
+                    "comment": {"comments": []},
+                    "attachment": [{"id": "900", "filename": "design.pdf", "size": 1024}],
+                },
+            },
+            attachments=[],
+        )
+        d_jira_att = classify_receipt_diff(jira_no_att_1, jira_no_att_2, bucket=self.bucket)
+        self.assertEqual(d_jira_att["classification"], "material")
+        self.assertIn("attachments", d_jira_att["changed_fields"])
+        self.assertEqual(d_jira_att["attachments_delta"]["added"], ["900"])
+
+        gm_no_att_1 = {
+            "id": "m-200",
+            "thread": "t-200",
+            "internalDate": "1733745600000",
+            "subject": "Spec attached",
+            "from": "a@example.org",
+            "to": "b@example.org",
+            "body": "See attachment.",
+            "attachments": [],
+        }
+        gm_no_att_2 = {
+            **gm_no_att_1,
+            "internalDate": "1733745700000",
+            "attachments": [{"att": "a-9", "name": "spec.pdf", "mime": "application/pdf"}],
+        }
+        g_rcpt_1 = self.bucket.record(
+            connector="gmail",
+            origin_kind="declared-remote",
+            system="gmail",
+            instance="b@example.org",
+            upstream_id="m-200",
+            upstream_version="1733745600000",
+            locator="https://mail.google.com/mail/u/0/#inbox/m-200",
+            artifact_bytes=(json.dumps(gm_no_att_1, sort_keys=True) + "\n").encode(),
+            artifact_filename="gmail-m-200.json",
+            artifact_mime="application/json",
+            renditions=[
+                RenditionInput(
+                    role="markdown",
+                    data=message_to_markdown(gm_no_att_1).encode(),
+                    filename="gmail-m-200.md",
+                    mime="text/markdown",
+                )
+            ],
+            attachments=[],
+            handling=detect_handling(b"See attachment.", mime="text/plain"),
+        ).receipt
+        g_rcpt_2 = self.bucket.record(
+            connector="gmail",
+            origin_kind="declared-remote",
+            system="gmail",
+            instance="b@example.org",
+            upstream_id="m-200",
+            upstream_version="1733745700000",
+            locator="https://mail.google.com/mail/u/0/#inbox/m-200",
+            artifact_bytes=(json.dumps(gm_no_att_2, sort_keys=True) + "\n").encode(),
+            artifact_filename="gmail-m-200.json",
+            artifact_mime="application/json",
+            renditions=[
+                RenditionInput(
+                    role="markdown",
+                    data=message_to_markdown(gm_no_att_2).encode(),
+                    filename="gmail-m-200.md",
+                    mime="text/markdown",
+                )
+            ],
+            attachments=[],
+            handling=detect_handling(b"See attachment.", mime="text/plain"),
+        ).receipt
+        d_gm_att = classify_receipt_diff(g_rcpt_1, g_rcpt_2, bucket=self.bucket)
+        self.assertEqual(d_gm_att["classification"], "material")
+        self.assertIn("attachments", d_gm_att["changed_fields"])
+        self.assertEqual(d_gm_att["attachments_delta"]["added"], ["a-9"])
+
+        # 5. AtlassianClient.collect_confluence expands metadata.labels and detects label-only + CDATA changes:
+        conf_state = {
+            "version": 1,
+            "labels": [{"name": "initial"}],
+            "code": "echo v1",
+        }
+        seen_expands: list[str] = []
+
+        def fake_conf_opener(req: object, timeout: int) -> bytes:
+            import urllib.parse
+            import urllib.request
+
+            assert isinstance(req, urllib.request.Request)
+            parsed = urllib.parse.urlparse(req.full_url)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if parsed.path == "/wiki/rest/api/content/555":
+                seen_expands.append(qs.get("expand", [""])[0])
+                return json.dumps(
+                    {
+                        "id": "555",
+                        "title": "Code Page",
+                        "space": {"key": "ENG"},
+                        "version": {"number": conf_state["version"], "minorEdit": True},
+                        "metadata": {"labels": {"results": conf_state["labels"]}},
+                        "body": {
+                            "storage": {
+                                "value": (
+                                    "<h2>Script</h2>"
+                                    '<ac:structured-macro ac:name="code">'
+                                    f"<ac:plain-text-body><![CDATA[{conf_state['code']}]]></ac:plain-text-body>"
+                                    "</ac:structured-macro>"
+                                )
+                            }
+                        },
+                        "_links": {"webui": "/spaces/ENG/pages/555"},
+                    }
+                ).encode()
+            if parsed.path == "/wiki/rest/api/content/555/child/attachment":
+                return json.dumps({"results": []}).encode()
+            raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+        client = AtlassianClient(
+            base_url="https://example.atlassian.net",
+            email="bot@example.org",
+            token="synth",
+            opener=fake_conf_opener,
+        )
+        c1 = client.collect_confluence(self.bucket, page_ids=["555"])[0]
+        self.assertIn("metadata.labels", seen_expands[0])
+        assert c1.diff is not None
+        self.assertEqual(c1.diff["classification"], "initial")
+
+        # Label-only change via live collect_confluence:
+        conf_state["version"] = 2
+        conf_state["labels"] = [{"name": "initial"}, {"name": "approved"}]
+        c2 = client.collect_confluence(self.bucket, page_ids=["555"])[0]
+        assert c2.diff is not None
+        self.assertEqual(c2.diff["classification"], "material")
+        self.assertIn("labels", c2.diff["changed_fields"])
+
+        # CDATA-only change inside code macro via live collect_confluence:
+        conf_state["version"] = 3
+        conf_state["code"] = "echo v3"
+        c3 = client.collect_confluence(self.bucket, page_ids=["555"])[0]
+        assert c3.diff is not None
+        self.assertEqual(c3.diff["classification"], "material")
+        self.assertIn("script", c3.diff["changed_sections"])
 
 
 if __name__ == "__main__":

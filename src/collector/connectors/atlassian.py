@@ -537,7 +537,7 @@ class AtlassianClient:
         return self._get_json(
             self.confluence_base,
             f"/rest/api/content/{cleaned}",
-            {"expand": "body.storage,version,space,ancestors"},
+            {"expand": "body.storage,version,space,ancestors,metadata.labels"},
         )
 
     def list_confluence_page_attachments(self, page_id: str, *, page_limit: int = 100) -> list[dict[str, Any]]:
