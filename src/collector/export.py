@@ -505,21 +505,18 @@ def export_jira_ticket(
     state = load_consumer_state(bucket, consumer) if consumer is not None else None
     tracked = dict(state.get("items") or {}) if state is not None else {}
 
-    events = list_changes(
+    all_events = list_changes(
         bucket,
         since_seq=since_seq,
         consumer=consumer,
-        material_only=material_only,
+        material_only=False,
     )
-    snapshot_max_seq = events[-1]["seq"] if events else (state["acked_seq"] if state else 0)
-    if not events and state is not None:
-        all_at_snapshot = list_changes(bucket, since_seq=since_seq, consumer=consumer, material_only=False)
-        if all_at_snapshot:
-            snapshot_max_seq = all_at_snapshot[-1]["seq"]
-    elif events:
-        all_at_snapshot = list_changes(bucket, since_seq=since_seq, consumer=consumer, material_only=False)
-        if all_at_snapshot and all_at_snapshot[-1]["seq"] > snapshot_max_seq:
-            snapshot_max_seq = all_at_snapshot[-1]["seq"]
+    snapshot_max_seq = all_events[-1]["seq"] if all_events else (state["acked_seq"] if state else 0)
+    events = (
+        [ev for ev in all_events if is_material_classification(ev["classification"])]
+        if material_only
+        else all_events
+    )
 
     latest_event_by_key: dict[str, dict[str, Any]] = {}
     for ev in events:
