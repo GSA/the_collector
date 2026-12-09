@@ -15,6 +15,7 @@ from collector.bucket import (
     BucketError,
     CollectorBucket,
     RenditionInput,
+    compute_upstream_key,
     validate_receipt,
 )
 from collector.config import ConfigError, load_atlassian_config, write_private_env_file
@@ -232,13 +233,201 @@ class BucketAndExportTests(unittest.TestCase):
         cohort_dir = self.root / "cohort"
         cohort_res = export_cohort_inbox(self.bucket, cohort_dir)
         self.assertEqual(cohort_res["files_written"], 2)
-        self.assertTrue((cohort_dir / "jira" / "PROJ-77" / "PROJ-77.md").is_file())
+        id_tag = compute_upstream_key(stored.receipt["origin"])[:12]
+        self.assertTrue((cohort_dir / "jira" / f"PROJ-77--{id_tag}" / "PROJ-77.md").is_file())
 
         ticket_dir = self.root / "ticket"
         ticket_res = export_jira_ticket(self.bucket, stored.receipt["receipt_id"], ticket_dir)
         ticket_json = json.loads(Path(ticket_res["ticket_json"]).read_text(encoding="utf-8"))
         self.assertEqual(ticket_json["key"], "PROJ-77")
         validate_receipt(json.loads(Path(ticket_res["receipt_json"]).read_text(encoding="utf-8")))
+
+    def test_stronger_handling_produces_new_immutable_receipt(self) -> None:
+        first = self.bucket.record(
+            connector="human-dropbox",
+            origin_kind="local-path",
+            system="human-dropbox",
+            instance=None,
+            upstream_id="memo.md",
+            upstream_version=None,
+            locator="memo.md",
+            artifact_bytes=b"unchanged bytes\n",
+            artifact_filename="memo.md",
+            handling=detect_handling(b"unchanged bytes\n", mime="text/markdown"),
+        )
+        self.assertFalse(first.receipt["handling"]["cui"])
+
+        second = self.bucket.record(
+            connector="human-dropbox",
+            origin_kind="local-path",
+            system="human-dropbox",
+            instance=None,
+            upstream_id="memo.md",
+            upstream_version=None,
+            locator="memo.md",
+            artifact_bytes=b"unchanged bytes\n",
+            artifact_filename="memo.md",
+            handling=detect_handling(
+                b"unchanged bytes\n",
+                mime="text/markdown",
+                explicit_cui=True,
+                explicit_markings=["CUI//SP-PRVCY"],
+            ),
+        )
+        self.assertTrue(second.created)
+        self.assertNotEqual(first.receipt["receipt_id"], second.receipt["receipt_id"])
+        self.assertTrue(second.receipt["handling"]["cui"])
+        self.assertEqual(second.receipt["handling"]["markings"], ["CUI//SP-PRVCY"])
+        latest = self.bucket.iter_receipts(latest_only=True)
+        self.assertEqual(len(latest), 1)
+        self.assertEqual(latest[0]["receipt_id"], second.receipt["receipt_id"])
+
+    def test_reobserving_reverted_content_updates_latest_pointer_without_duplicating_history(self) -> None:
+        r_a1 = self.bucket.record(
+            connector="human-dropbox",
+            origin_kind="local-path",
+            system="human-dropbox",
+            instance=None,
+            upstream_id="runbook.md",
+            upstream_version=None,
+            locator="runbook.md",
+            artifact_bytes=b"# Version A\n",
+            artifact_filename="runbook.md",
+            handling=detect_handling(b"# Version A\n", mime="text/markdown"),
+            observed_at="2026-12-09T10:00:00Z",
+        )
+        r_b = self.bucket.record(
+            connector="human-dropbox",
+            origin_kind="local-path",
+            system="human-dropbox",
+            instance=None,
+            upstream_id="runbook.md",
+            upstream_version=None,
+            locator="runbook.md",
+            artifact_bytes=b"# Version B\n",
+            artifact_filename="runbook.md",
+            handling=detect_handling(b"# Version B\n", mime="text/markdown"),
+            observed_at="2026-12-09T10:05:00Z",
+        )
+        self.assertNotEqual(r_a1.receipt["receipt_id"], r_b.receipt["receipt_id"])
+
+        r_a2 = self.bucket.record(
+            connector="human-dropbox",
+            origin_kind="local-path",
+            system="human-dropbox",
+            instance=None,
+            upstream_id="runbook.md",
+            upstream_version=None,
+            locator="runbook.md",
+            artifact_bytes=b"# Version A\n",
+            artifact_filename="runbook.md",
+            handling=detect_handling(b"# Version A\n", mime="text/markdown"),
+            observed_at="2026-12-09T10:10:00Z",
+        )
+        self.assertFalse(r_a2.created)
+        self.assertEqual(r_a2.receipt["observed_at"], "2026-12-09T10:00:00Z")
+
+        latest = self.bucket.iter_receipts(latest_only=True)
+        self.assertEqual(len(latest), 1)
+        self.assertEqual(latest[0]["receipt_id"], r_a1.receipt["receipt_id"])
+
+        key = compute_upstream_key(r_a1.receipt["origin"])
+        idx = json.loads((self.bucket.upstream_index_dir / f"{key}.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(idx["history"]), 2)
+
+        cohort_dir = self.root / "cohort-revert"
+        export_cohort_inbox(self.bucket, cohort_dir)
+        self.assertEqual((cohort_dir / "human-dropbox" / "runbook.md").read_bytes(), b"# Version A\n")
+
+    def test_cohort_export_separates_multi_instance_keys_and_stages_local_attachments(self) -> None:
+        for idx, inst in enumerate(("https://alpha.atlassian.net", "https://beta.atlassian.net"), start=1):
+            self.bucket.record(
+                connector="jira",
+                origin_kind="declared-remote",
+                system="jira",
+                instance=inst,
+                upstream_id="PROJ-1",
+                upstream_version=str(idx),
+                locator=f"{inst}/browse/PROJ-1",
+                artifact_bytes=f'{{"instance":"{inst}"}}\n'.encode(),
+                artifact_filename="PROJ-1.json",
+                artifact_mime="application/json",
+                renditions=[
+                    RenditionInput(
+                        role="markdown",
+                        data=f"# PROJ-1 from {inst}\n".encode(),
+                        filename="PROJ-1.md",
+                        mime="text/markdown",
+                    )
+                ],
+                handling=detect_handling(b"# PROJ-1\n", mime="text/markdown"),
+            )
+        self.bucket.record(
+            connector="eml",
+            origin_kind="local-path",
+            system="email-inbox",
+            instance=None,
+            upstream_id="notice.eml",
+            upstream_version=None,
+            locator="notice.eml",
+            artifact_bytes=b"Subject: Notice\n\nBody\n",
+            artifact_filename="notice.eml",
+            artifact_mime="message/rfc822",
+            attachments=[
+                AttachmentInput(
+                    attachment_id="part-1",
+                    filename="annex.pdf",
+                    data=b"%PDF-1.4 annex",
+                    mime="application/pdf",
+                )
+            ],
+            handling=detect_handling(b"Body", mime="text/plain"),
+        )
+
+        with_att = self.root / "cohort-with-att"
+        res_with = export_cohort_inbox(self.bucket, with_att, include_attachments=True)
+        self.assertEqual(res_with["files_written"], 4)
+        md_payloads = {p.read_text(encoding="utf-8") for p in (with_att / "jira").rglob("PROJ-1.md")}
+        self.assertEqual(
+            md_payloads,
+            {"# PROJ-1 from https://alpha.atlassian.net\n", "# PROJ-1 from https://beta.atlassian.net\n"},
+        )
+        exported_pdfs = list((with_att / "email-inbox").rglob("*annex.pdf"))
+        self.assertEqual(len(exported_pdfs), 1)
+        self.assertEqual(exported_pdfs[0].read_bytes(), b"%PDF-1.4 annex")
+
+        no_att = self.root / "cohort-no-att"
+        res_no = export_cohort_inbox(self.bucket, no_att, include_attachments=False)
+        self.assertEqual(res_no["files_written"], 3)
+        self.assertEqual(list((no_att / "email-inbox").rglob("*annex.pdf")), [])
+
+    def test_bucket_rejects_symlinked_root_and_internal_symlink_redirection(self) -> None:
+        real_target = self.root / "outside-target"
+        real_target.mkdir()
+        sym_root = self.root / "symlink-bucket"
+        sym_root.symlink_to(real_target)
+        with self.assertRaises(BucketError):
+            CollectorBucket(sym_root)
+
+        with self.assertRaises(BucketError):
+            CollectorBucket(self.root / "sub" / ".." / "escape")
+
+        self.bucket.initialize()
+        (self.bucket.receipts_dir).rmdir()
+        self.bucket.receipts_dir.symlink_to(real_target)
+        with self.assertRaises(BucketError):
+            self.bucket.record(
+                connector="human-dropbox",
+                origin_kind="local-path",
+                system="human-dropbox",
+                instance=None,
+                upstream_id="safe.txt",
+                upstream_version=None,
+                locator="safe.txt",
+                artifact_bytes=b"hello",
+                artifact_filename="safe.txt",
+                handling=detect_handling(b"hello", mime="text/plain"),
+            )
 
     def test_config_enforces_0600_permissions(self) -> None:
         env_file = self.root / "atlassian.env"

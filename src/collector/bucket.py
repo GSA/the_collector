@@ -58,15 +58,29 @@ def utc_now_iso() -> str:
     return dt.datetime.now(dt.UTC).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def assert_safe_storage_path(raw_path: Path | str) -> Path:
+    """Validate an unresolved storage path, rejecting '..' traversal and symlinked components."""
+    expanded = Path(raw_path).expanduser()
+    if ".." in expanded.parts:
+        raise BucketError(f"Storage path must not contain '..' traversal components: {raw_path}")
+    abs_path = Path(os.path.abspath(os.fspath(expanded)))
+    cur = Path(abs_path.anchor)
+    for part in abs_path.parts[1:]:
+        cur = cur / part
+        if cur.is_symlink():
+            raise BucketError(f"Refusing symlinked storage path component: {cur}")
+    return abs_path
+
+
 def ensure_private_directory(directory: Path) -> None:
-    """Refuse destinations inside a Git checkout that are not ignored by Git."""
-    resolved = directory.expanduser().resolve()
-    probe = resolved
+    """Refuse destinations with symlinks or inside a Git checkout that are not ignored by Git."""
+    safe_dir = assert_safe_storage_path(directory)
+    probe = safe_dir
     while not probe.exists() and probe != probe.parent:
         probe = probe.parent
     try:
         proc = subprocess.run(
-            ["git", "-C", str(probe), "check-ignore", "-q", "--no-index", str(resolved)],
+            ["git", "-C", str(probe), "check-ignore", "-q", "--no-index", str(safe_dir)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
@@ -76,15 +90,18 @@ def ensure_private_directory(directory: Path) -> None:
     # git check-ignore exits 0 when ignored, 1 when inside a Git repo and NOT ignored, 128 outside Git.
     if proc.returncode == 1:
         raise BucketError(
-            f"Bucket directory {resolved} is inside a Git working tree and not gitignored; "
+            f"Bucket directory {safe_dir} is inside a Git working tree and not gitignored; "
             "refusing to store retained source data in tracked paths."
         )
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(path.parent, 0o700)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    safe_target = assert_safe_storage_path(path)
+    safe_target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(safe_target.parent, 0o700)
+    tmp = safe_target.with_name(f".{safe_target.name}.tmp.{os.getpid()}")
+    if tmp.is_symlink():
+        raise BucketError(f"Refusing symlinked temporary path: {tmp}")
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(tmp, flags, 0o600)
     try:
@@ -92,7 +109,9 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, path)
+        if safe_target.is_symlink():
+            raise BucketError(f"Refusing to overwrite symlinked target path: {safe_target}")
+        os.replace(tmp, safe_target)
     finally:
         if tmp.exists():
             tmp.unlink(missing_ok=True)
@@ -102,6 +121,20 @@ def _canonical_json_bytes(payload: Any) -> bytes:
     return (json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
 
 
+def _normalize_handling(handling: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(handling, dict):
+        raise BucketError("handling must be an object")
+    raw_markings = handling.get("markings")
+    if not isinstance(raw_markings, list):
+        raise BucketError("handling.markings must be a list")
+    return {
+        "cui": handling.get("cui"),
+        "markings": sorted(dict.fromkeys(raw_markings)),
+        "detected_banner": handling.get("detected_banner"),
+        "source_scope": handling.get("source_scope"),
+    }
+
+
 def compute_receipt_id(
     *,
     origin: dict[str, Any],
@@ -109,7 +142,9 @@ def compute_receipt_id(
     renditions: list[dict[str, Any]],
     attachments: list[dict[str, Any]],
     scan_completeness: str,
+    handling: dict[str, Any],
 ) -> str:
+    norm_handling = _normalize_handling(handling)
     material = {
         "schema": RECEIPT_SCHEMA,
         "scan_completeness": scan_completeness,
@@ -124,6 +159,7 @@ def compute_receipt_id(
         "artifact_sha256": artifact_sha256,
         "renditions": [(r["role"], r["sha256"]) for r in renditions],
         "attachments": [(a["attachment_id"], a["filename"], a["sha256"]) for a in attachments],
+        "handling": norm_handling,
     }
     digest = sha256_hex(json.dumps(material, sort_keys=True, separators=(",", ":")).encode("utf-8"))
     return f"rcpt-{digest[:24]}"
@@ -256,8 +292,13 @@ class CollectorBucket:
     """Content-addressed source retention bucket emitting collector.receipt/v1."""
 
     def __init__(self, root: Path | str, *, enforce_private: bool = True) -> None:
-        self.root = Path(root).expanduser().resolve()
+        self.root = assert_safe_storage_path(root)
         self.enforce_private = enforce_private
+
+    def _safe_subpath(self, *parts: str) -> Path:
+        assert_safe_storage_path(self.root)
+        candidate = self.root.joinpath(*parts)
+        return assert_safe_storage_path(candidate)
 
     @property
     def manifest_path(self) -> Path:
@@ -276,29 +317,39 @@ class CollectorBucket:
         return self.root / "index" / "by-upstream"
 
     def initialize(self) -> Path:
+        assert_safe_storage_path(self.root)
         if self.enforce_private:
             ensure_private_directory(self.root)
-        for directory in (self.root, self.blobs_dir, self.receipts_dir, self.upstream_index_dir):
+        for directory in (
+            self.root,
+            self.root / "blobs",
+            self.blobs_dir,
+            self.receipts_dir,
+            self.root / "index",
+            self.upstream_index_dir,
+        ):
+            assert_safe_storage_path(directory)
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
             os.chmod(directory, 0o700)
-        if not self.manifest_path.exists():
+        manifest_file = self._safe_subpath(BUCKET_MANIFEST)
+        if not manifest_file.exists():
             manifest = {
                 "schema": BUCKET_SCHEMA,
                 "receipt_schema": RECEIPT_SCHEMA,
                 "created_at": utc_now_iso(),
             }
-            _atomic_write_bytes(self.manifest_path, _canonical_json_bytes(manifest))
+            _atomic_write_bytes(manifest_file, _canonical_json_bytes(manifest))
         else:
-            loaded = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+            loaded = json.loads(manifest_file.read_text(encoding="utf-8"))
             if loaded.get("schema") != BUCKET_SCHEMA:
-                raise BucketError(f"Unsupported bucket schema in {self.manifest_path}: {loaded.get('schema')!r}")
+                raise BucketError(f"Unsupported bucket schema in {manifest_file}: {loaded.get('schema')!r}")
         return self.root
 
     def _store_blob(self, data: bytes, *, filename: str, mime: str | None = None) -> dict[str, Any]:
         safe_name = sanitize_filename(filename)
         digest = sha256_hex(data)
         rel_path = f"blobs/sha256/{digest[:2]}/{digest}"
-        abs_path = self.root / rel_path
+        abs_path = self._safe_subpath("blobs", "sha256", digest[:2], digest)
         if abs_path.exists():
             existing = abs_path.read_bytes()
             if sha256_hex(existing) != digest:
@@ -319,7 +370,7 @@ class CollectorBucket:
             allow_role="role" in blob_ref,
             allow_attachment_id="attachment_id" in blob_ref,
         )
-        abs_path = self.root / blob_ref["blob_path"]
+        abs_path = self._safe_subpath(*Path(blob_ref["blob_path"]).parts)
         if abs_path.is_symlink() or not abs_path.is_file():
             raise BucketError(f"Missing or unsafe blob path: {abs_path}")
         data = abs_path.read_bytes()
@@ -352,6 +403,7 @@ class CollectorBucket:
         observed_at: str | None = None,
     ) -> StoredReceipt:
         self.initialize()
+        norm_handling = _normalize_handling(handling)
         artifact_ref = self._store_blob(artifact_bytes, filename=artifact_filename, mime=artifact_mime)
 
         stored_renditions: list[dict[str, Any]] = []
@@ -379,10 +431,12 @@ class CollectorBucket:
             renditions=stored_renditions,
             attachments=stored_attachments,
             scan_completeness=scan_completeness,
+            handling=norm_handling,
         )
-        receipt_path = self.receipts_dir / f"{receipt_id}.json"
+        receipt_path = self._safe_subpath("receipts", f"{receipt_id}.json")
         if receipt_path.exists():
             existing = validate_receipt(json.loads(receipt_path.read_text(encoding="utf-8")))
+            self._update_upstream_index(existing)
             return StoredReceipt(receipt=existing, receipt_path=receipt_path, created=False)
 
         receipt = validate_receipt(
@@ -395,7 +449,7 @@ class CollectorBucket:
                 "artifact": artifact_ref,
                 "renditions": stored_renditions,
                 "attachments": stored_attachments,
-                "handling": handling,
+                "handling": norm_handling,
                 "metadata": dict(metadata or {}),
             }
         )
@@ -405,7 +459,7 @@ class CollectorBucket:
 
     def _update_upstream_index(self, receipt: dict[str, Any]) -> None:
         key = compute_upstream_key(receipt["origin"])
-        index_path = self.upstream_index_dir / f"{key}.json"
+        index_path = self._safe_subpath("index", "by-upstream", f"{key}.json")
         if index_path.exists():
             entry = json.loads(index_path.read_text(encoding="utf-8"))
         else:
@@ -434,7 +488,7 @@ class CollectorBucket:
     def get_receipt(self, receipt_id: str) -> dict[str, Any]:
         if not RECEIPT_ID_RE.fullmatch(receipt_id):
             raise BucketError(f"Invalid receipt_id: {receipt_id!r}")
-        path = self.receipts_dir / f"{receipt_id}.json"
+        path = self._safe_subpath("receipts", f"{receipt_id}.json")
         if not path.is_file():
             raise BucketError(f"Receipt not found: {receipt_id}")
         return validate_receipt(json.loads(path.read_text(encoding="utf-8")))
@@ -446,19 +500,23 @@ class CollectorBucket:
         system: str | None = None,
         latest_only: bool = False,
     ) -> list[dict[str, Any]]:
+        assert_safe_storage_path(self.root)
         if not self.receipts_dir.exists():
             return []
+        assert_safe_storage_path(self.receipts_dir)
         if latest_only and self.upstream_index_dir.exists():
+            assert_safe_storage_path(self.upstream_index_dir)
             receipts: list[dict[str, Any]] = []
             for idx_file in sorted(self.upstream_index_dir.glob("*.json")):
+                assert_safe_storage_path(idx_file)
                 latest_id = json.loads(idx_file.read_text(encoding="utf-8")).get("latest_receipt_id")
                 if latest_id:
                     receipts.append(self.get_receipt(latest_id))
         else:
-            receipts = [
-                validate_receipt(json.loads(path.read_text(encoding="utf-8")))
-                for path in sorted(self.receipts_dir.glob("rcpt-*.json"))
-            ]
+            receipts = []
+            for path in sorted(self.receipts_dir.glob("rcpt-*.json")):
+                assert_safe_storage_path(path)
+                receipts.append(validate_receipt(json.loads(path.read_text(encoding="utf-8"))))
         filtered = [
             r
             for r in receipts

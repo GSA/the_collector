@@ -480,9 +480,24 @@ class AtlassianClient:
 
     # --- Confluence read-only methods ---
 
-    def list_confluence_spaces(self, *, limit: int = 50) -> list[dict[str, Any]]:
-        data = self._get_json(self.confluence_base, "/rest/api/space", {"limit": min(100, limit)})
-        return list(data.get("results") or [])[:limit]
+    def list_confluence_spaces(self, *, limit: int = 50, page_limit: int = 100) -> list[dict[str, Any]]:
+        if limit <= 0:
+            return []
+        req_cap = max(1, min(page_limit, 100))
+        results: list[dict[str, Any]] = []
+        start = 0
+        while len(results) < limit:
+            req_size = min(req_cap, limit - len(results))
+            data = self._get_json(self.confluence_base, "/rest/api/space", {"limit": req_size, "start": start})
+            batch = list(data.get("results") or [])
+            if not batch:
+                break
+            results.extend(batch)
+            has_next = bool((data.get("_links") or {}).get("next"))
+            if not has_next and len(batch) < req_size:
+                break
+            start += len(batch)
+        return results[:limit]
 
     def search_confluence_pages(self, cql: str, *, limit: int = 50) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
@@ -516,13 +531,38 @@ class AtlassianClient:
             {"expand": "body.storage,version,space,ancestors"},
         )
 
-    def list_confluence_page_attachments(self, page_id: str) -> list[dict[str, Any]]:
-        data = self._get_json(
-            self.confluence_base,
-            f"/rest/api/content/{page_id}/child/attachment",
-            {"limit": 100},
-        )
-        return list(data.get("results") or [])
+    def _fetch_confluence_attachments_paginated(
+        self, page_id: str, *, page_limit: int = 100
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        req_size = max(1, min(page_limit, 100))
+        items: list[dict[str, Any]] = []
+        errors: list[str] = []
+        start = 0
+        while True:
+            try:
+                data = self._get_json(
+                    self.confluence_base,
+                    f"/rest/api/content/{page_id}/child/attachment",
+                    {"limit": req_size, "start": start},
+                )
+            except AtlassianError as exc:
+                errors.append(f"attachment listing failed at start={start}: {exc}")
+                break
+            batch = list(data.get("results") or [])
+            if not batch:
+                break
+            items.extend(batch)
+            has_next = bool((data.get("_links") or {}).get("next"))
+            if not has_next and len(batch) < req_size:
+                break
+            start += len(batch)
+        return items, errors
+
+    def list_confluence_page_attachments(self, page_id: str, *, page_limit: int = 100) -> list[dict[str, Any]]:
+        items, errors = self._fetch_confluence_attachments_paginated(page_id, page_limit=page_limit)
+        if errors:
+            raise AtlassianError(errors[0])
+        return items
 
     def collect_confluence(
         self,
@@ -533,6 +573,7 @@ class AtlassianClient:
         cql: str | None = None,
         limit: int = 50,
         include_attachments: bool = True,
+        attachment_page_limit: int = 100,
         explicit_cui: bool = False,
         explicit_markings: Iterable[str] = (),
     ) -> list[StoredReceipt]:
@@ -582,11 +623,10 @@ class AtlassianClient:
             attachments: list[AttachmentInput] = []
             errors: list[str] = []
             if include_attachments:
-                try:
-                    att_items = self.list_confluence_page_attachments(canonical_id)
-                except AtlassianError as exc:
-                    att_items = []
-                    errors.append(f"attachment listing failed: {exc}")
+                att_items, list_errors = self._fetch_confluence_attachments_paginated(
+                    canonical_id, page_limit=attachment_page_limit
+                )
+                errors.extend(list_errors)
                 for att in att_items:
                     att_id = str(att.get("id") or "att")
                     att_title = sanitize_filename(str(att.get("title") or f"{att_id}.bin"))

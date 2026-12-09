@@ -168,6 +168,41 @@ class GmailWebAppClient:
     def search(self, query: str, *, max_results: int = 25, page_token: str | None = None) -> dict[str, Any]:
         return self.call(action="search", q=query, max=max_results, page=page_token)
 
+    def search_messages(
+        self,
+        query: str,
+        *,
+        max_results: int = 25,
+        page_size: int = 100,
+        exclude_ids: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        if max_results <= 0:
+            return []
+        req_cap = max(1, min(page_size, 100))
+        seen = set(exclude_ids or ())
+        collected: list[dict[str, Any]] = []
+        next_token: str | None = None
+        seen_tokens: set[str] = set()
+        while len(collected) < max_results:
+            req_max = min(req_cap, max_results - len(collected))
+            res = self.search(query, max_results=req_max, page_token=next_token)
+            batch = list(res.get("messages") or [])
+            if not batch:
+                break
+            for item in batch:
+                mid = str(item["id"])
+                if mid not in seen:
+                    seen.add(mid)
+                    collected.append(item)
+                    if len(collected) >= max_results:
+                        break
+            raw_next = res.get("next")
+            next_token = str(raw_next) if raw_next else None
+            if not next_token or next_token in seen_tokens:
+                break
+            seen_tokens.add(next_token)
+        return collected[:max_results]
+
     def get_message(self, message_id: str) -> dict[str, Any]:
         return self.call(action="get", id=message_id)
 
@@ -191,18 +226,21 @@ class GmailWebAppClient:
         message_ids: Iterable[str] = (),
         query: str | None = None,
         max_results: int = 25,
+        search_page_size: int = 100,
         mailbox_instance: str | None = None,
         include_attachments: bool = True,
         explicit_cui: bool = False,
         explicit_markings: Iterable[str] = (),
     ) -> list[StoredReceipt]:
         target_ids = list(dict.fromkeys(mid.strip() for mid in message_ids if mid.strip()))
-        if query:
-            found = self.search(query, max_results=max_results)
-            for item in found.get("messages") or []:
-                mid = str(item["id"])
-                if mid not in target_ids:
-                    target_ids.append(mid)
+        if query and max_results > 0:
+            for item in self.search_messages(
+                query,
+                max_results=max_results,
+                page_size=search_page_size,
+                exclude_ids=set(target_ids),
+            ):
+                target_ids.append(str(item["id"]))
 
         instance = mailbox_instance
         if instance is None and target_ids:

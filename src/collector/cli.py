@@ -90,8 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="collector",
         description=(
-            "Read-only external source connectors and content-addressed "
-            "provenance bucket (collector.receipt/v1)."
+            "Read-only external source connectors and content-addressed provenance bucket (collector.receipt/v1)."
         ),
     )
     parser.add_argument("--version", action="version", version=f"collector {APP_VERSION}")
@@ -141,18 +140,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     e_setup = e_sub.add_parser("setup", help="Save Gmail Apps Script /exec URL and verify whoami")
     e_setup.add_argument("webapp_url", help="https://script.google.com/.../exec URL")
+    e_setup.add_argument("--rclone-remote", dest="sub_rclone_remote", help="Override rclone OAuth remote name")
 
-    e_sub.add_parser("whoami", help="Verify read-only Gmail profile")
+    e_whoami = e_sub.add_parser("whoami", help="Verify read-only Gmail profile")
+    e_whoami.add_argument("--rclone-remote", dest="sub_rclone_remote", help="Override rclone OAuth remote name")
 
     e_search = e_sub.add_parser("search", help="Search Gmail messages")
     e_search.add_argument("query", help="Gmail search query")
     e_search.add_argument("--max", type=int, default=25, dest="max_results")
+    e_search.add_argument("--rclone-remote", dest="sub_rclone_remote", help="Override rclone OAuth remote name")
 
     e_get = e_sub.add_parser("get", help="Print a Gmail message as Markdown")
     e_get.add_argument("message_id", help="Gmail message ID")
+    e_get.add_argument("--rclone-remote", dest="sub_rclone_remote", help="Override rclone OAuth remote name")
 
     e_thread = e_sub.add_parser("thread", help="Print a Gmail thread as Markdown")
     e_thread.add_argument("thread_id", help="Gmail thread ID")
+    e_thread.add_argument("--rclone-remote", dest="sub_rclone_remote", help="Override rclone OAuth remote name")
 
     e_collect = e_sub.add_parser("collect", help="Collect Gmail messages and attachments into the bucket")
     e_collect.add_argument("--bucket", help="Bucket root directory")
@@ -160,6 +164,7 @@ def build_parser() -> argparse.ArgumentParser:
     e_collect.add_argument("--query", help="Gmail query to collect")
     e_collect.add_argument("--max", type=int, default=25, dest="max_results")
     e_collect.add_argument("--no-attachments", action="store_true", help="Skip attachment downloads")
+    e_collect.add_argument("--rclone-remote", dest="sub_rclone_remote", help="Override rclone OAuth remote name")
     _add_handling_args(e_collect)
 
     e_eml_list = e_sub.add_parser("eml-list", help="List local .eml files in a directory")
@@ -312,10 +317,11 @@ def run(argv: list[str] | None = None) -> int:
             return 0
 
         if args.domain == "email":
+            rclone_remote = getattr(args, "sub_rclone_remote", None) or args.rclone_remote
             if args.action == "setup":
                 cfg_path = save_mail_setup(
                     args.webapp_url,
-                    rclone_remote=args.rclone_remote,
+                    rclone_remote=rclone_remote,
                     config_file=Path(args.config) if args.config else None,
                 )
                 _print_json({"config_path": str(cfg_path), "status": "saved"})
@@ -352,12 +358,11 @@ def run(argv: list[str] | None = None) -> int:
                 )
                 return 0
 
-            client = _build_gmail_client(args.config, args.rclone_remote)
+            client = _build_gmail_client(args.config, rclone_remote)
             if args.action == "whoami":
                 _print_json(client.whoami())
             elif args.action == "search":
-                res = client.search(args.query, max_results=args.max_results)
-                for m in res.get("messages") or []:
+                for m in client.search_messages(args.query, max_results=args.max_results):
                     print(
                         f"{m['id']}\t{m.get('thread', '')}\t{str(m.get('date') or '')[:31]}\t"
                         f"{str(m.get('from') or '')[:40]}\t{m.get('subject', '')}"

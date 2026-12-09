@@ -163,6 +163,48 @@ class EmailConnectorTests(unittest.TestCase):
         with self.assertRaises(EmailConnectorError):
             GmailWebAppClient(webapp_url="https://evil.example.com/exec", token_provider=lambda: "tok")
 
+    def test_gmail_search_follows_next_tokens_and_deduplicates_explicit_ids(self) -> None:
+        def fake_opener(req: urllib.request.Request, timeout: int) -> bytes:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(req.full_url).query)
+            action = qs["action"][0]
+            if action == "whoami":
+                return json.dumps({"emailAddress": "operator@example.org"}).encode()
+            if action == "search":
+                page = qs.get("page", [None])[0]
+                if page is None:
+                    return json.dumps({"messages": [{"id": "m1"}, {"id": "m2"}], "next": "p2"}).encode()
+                if page == "p2":
+                    return json.dumps({"messages": [{"id": "m2"}, {"id": "m3"}, {"id": "m4"}], "next": "p3"}).encode()
+                return json.dumps({"messages": [{"id": "m5"}]}).encode()
+            if action == "get":
+                mid = qs["id"][0]
+                return json.dumps(
+                    {
+                        "id": mid,
+                        "thread": f"t-{mid}",
+                        "internalDate": "1733745600000",
+                        "subject": f"Msg {mid}",
+                        "body": f"Body {mid}",
+                        "attachments": [],
+                    }
+                ).encode()
+            raise AssertionError(f"Unexpected action: {qs}")
+
+        client = GmailWebAppClient(
+            webapp_url="https://script.google.com/macros/s/synth/exec",
+            token_provider=lambda: "test-bearer",
+            opener=fake_opener,
+        )
+        stored = client.collect_messages(
+            self.bucket,
+            message_ids=["m1"],
+            query="label:inbox",
+            max_results=3,
+            search_page_size=2,
+        )
+        # Explicit m1 + 3 distinct query results (m2, m3, m4) across pages 1 and 2.
+        self.assertEqual([s.receipt["origin"]["upstream_id"] for s in stored], ["m1", "m2", "m3", "m4"])
+
 
 if __name__ == "__main__":
     unittest.main()

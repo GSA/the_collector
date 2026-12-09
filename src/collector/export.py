@@ -8,7 +8,13 @@ import re
 from pathlib import Path
 from typing import Any
 
-from collector.bucket import BucketError, CollectorBucket, ensure_private_directory
+from collector.bucket import (
+    BucketError,
+    CollectorBucket,
+    assert_safe_storage_path,
+    compute_upstream_key,
+    ensure_private_directory,
+)
 from collector.constants import (
     LIBRARIAN_DESCRIPTOR_SUFFIX,
     LIBRARIAN_DROP_MARKER,
@@ -28,10 +34,11 @@ def _safe_segment(raw: str) -> str:
 
 
 def _write_private_file(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(path.parent, 0o700)
+    safe_path = assert_safe_storage_path(path)
+    safe_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(safe_path.parent, 0o700)
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags, 0o600)
+    fd = os.open(safe_path, flags, 0o600)
     with os.fdopen(fd, "wb") as handle:
         handle.write(data)
 
@@ -103,7 +110,7 @@ def export_librarian_drop(
     enforce_private: bool = True,
 ) -> dict[str, Any]:
     """Materialize a Librarian .librarian-drop directory with v1 .submission.json descriptors."""
-    dest = Path(out_dir).expanduser().resolve()
+    dest = assert_safe_storage_path(out_dir)
     if enforce_private:
         ensure_private_directory(dest)
     dest.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -168,32 +175,58 @@ def export_cohort_inbox(
     include_attachments: bool = True,
     enforce_private: bool = True,
 ) -> dict[str, Any]:
-    """Materialize a deterministic cohort --inbox tree (<system>/<upstream_id>/<filename>)."""
-    dest = Path(out_dir).expanduser().resolve()
+    """Materialize a deterministic, collision-resistant cohort --inbox tree."""
+    dest = assert_safe_storage_path(out_dir)
     if enforce_private:
         ensure_private_directory(dest)
     dest.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(dest, 0o700)
 
     files_written = 0
+    claimed_paths: set[Path] = set()
     for receipt in bucket.iter_receipts(connector=connector, system=system, latest_only=True):
+        id_tag = compute_upstream_key(receipt["origin"])[:12]
         if receipt["origin"]["kind"] == "local-path":
-            # Preserve clean relative paths under system root for local-path dropboxes.
+            # Preserve clean relative paths under system root for local-path dropboxes,
+            # disambiguating with the upstream identity digest only on path collision.
             rel_parts = [p for p in Path(receipt["origin"]["upstream_id"]).parts if p not in ("", ".", "..")]
-            item_dir = dest / _safe_segment(receipt["origin"]["system"]) / Path(*rel_parts[:-1])
+            safe_dirs = [_safe_segment(p) for p in rel_parts[:-1]]
+            item_dir = dest / _safe_segment(receipt["origin"]["system"]) / Path(*safe_dirs)
             primary_name = sanitize_filename(rel_parts[-1] if rel_parts else receipt["artifact"]["filename"])
-            _write_private_file(item_dir / primary_name, bucket.read_blob(receipt["artifact"]))
+            primary_path = item_dir / primary_name
+            if primary_path in claimed_paths:
+                p_obj = Path(primary_name)
+                primary_name = sanitize_filename(f"{p_obj.stem}--{id_tag}{p_obj.suffix}")
+                primary_path = item_dir / primary_name
+            claimed_paths.add(primary_path)
+            _write_private_file(primary_path, bucket.read_blob(receipt["artifact"]))
             files_written += 1
+            if include_attachments and receipt["attachments"]:
+                att_dir = item_dir / f"{primary_name}--{id_tag}.attachments"
+                for idx, att in enumerate(receipt["attachments"], start=1):
+                    att_name = sanitize_filename(f"att-{idx:02d}-{att['filename']}")
+                    att_path = att_dir / att_name
+                    claimed_paths.add(att_path)
+                    _write_private_file(att_path, bucket.read_blob(att))
+                    files_written += 1
             continue
 
-        item_dir = dest / _safe_segment(receipt["origin"]["system"]) / _safe_segment(receipt["origin"]["upstream_id"])
+        item_dir = (
+            dest
+            / _safe_segment(receipt["origin"]["system"])
+            / f"{_safe_segment(receipt['origin']['upstream_id'])}--{id_tag}"
+        )
         primary = _select_primary_for_librarian(receipt) or receipt["artifact"]
-        _write_private_file(item_dir / primary["filename"], bucket.read_blob(primary))
+        primary_path = item_dir / primary["filename"]
+        claimed_paths.add(primary_path)
+        _write_private_file(primary_path, bucket.read_blob(primary))
         files_written += 1
         if include_attachments:
             for idx, att in enumerate(receipt["attachments"], start=1):
                 att_name = sanitize_filename(f"att-{idx:02d}-{att['filename']}")
-                _write_private_file(item_dir / att_name, bucket.read_blob(att))
+                att_path = item_dir / att_name
+                claimed_paths.add(att_path)
+                _write_private_file(att_path, bucket.read_blob(att))
                 files_written += 1
 
     return {"inbox_dir": str(dest), "files_written": files_written}
@@ -211,7 +244,7 @@ def export_jira_ticket(
     rendition = next((r for r in receipt["renditions"] if r["role"] == "normalized-ticket"), None)
     if rendition is None:
         raise BucketError(f"Receipt {receipt_id} has no normalized-ticket rendition")
-    dest = Path(out_dir).expanduser().resolve()
+    dest = assert_safe_storage_path(out_dir)
     if enforce_private:
         ensure_private_directory(dest)
     dest.mkdir(parents=True, exist_ok=True, mode=0o700)

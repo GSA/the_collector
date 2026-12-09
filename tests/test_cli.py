@@ -47,6 +47,24 @@ class CliTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(out.getvalue())["receipts_verified"], 1)
 
+            # Documented `collector email setup URL --rclone-remote ...` ordering works cleanly.
+            mail_cfg = root / "mail.env"
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = run(
+                    [
+                        "email",
+                        "--config",
+                        str(mail_cfg),
+                        "setup",
+                        "https://script.google.com/macros/s/synth/exec",
+                        "--rclone-remote",
+                        "my-google-remote",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("COLLECTOR_MAIL_RCLONE_REMOTE=my-google-remote", mail_cfg.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

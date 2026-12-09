@@ -184,6 +184,78 @@ class AtlassianConnectorTests(unittest.TestCase):
         self.assertEqual(stored[0].receipt["origin"]["upstream_id"], "OPS-9")
         self.assertEqual(stored[0].receipt["origin"]["kind"], "declared-remote")
 
+    def test_confluence_spaces_and_attachment_pagination_plus_partial_error(self) -> None:
+        fail_third_att_page = {"enabled": False}
+
+        def fake_opener(req: urllib.request.Request, timeout: int) -> bytes:
+            parsed = urllib.parse.urlparse(req.full_url)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if parsed.path == "/wiki/rest/api/space":
+                start = int(qs.get("start", ["0"])[0])
+                pages = {
+                    0: {"results": [{"key": "S1"}, {"key": "S2"}], "_links": {"next": "/rest/api/space?start=2"}},
+                    2: {"results": [{"key": "S3"}, {"key": "S4"}], "_links": {"next": "/rest/api/space?start=4"}},
+                    4: {"results": [{"key": "S5"}]},
+                }
+                return json.dumps(pages.get(start, {"results": []})).encode()
+            if parsed.path == "/wiki/rest/api/content/777":
+                version_num = 2 if fail_third_att_page["enabled"] else 1
+                return json.dumps(
+                    {
+                        "id": "777",
+                        "title": "Attachment Heavy Page",
+                        "space": {"key": "S1"},
+                        "version": {"number": version_num},
+                        "body": {"storage": {"value": "<p>Body</p>"}},
+                        "_links": {"webui": "/spaces/S1/pages/777"},
+                    }
+                ).encode()
+            if parsed.path == "/wiki/rest/api/content/777/child/attachment":
+                start = int(qs.get("start", ["0"])[0])
+                if start == 0:
+                    return json.dumps(
+                        {
+                            "results": [
+                                {"id": "a1", "title": "one.txt", "_links": {"download": "/download/a1"}},
+                                {"id": "a2", "title": "two.txt", "_links": {"download": "/download/a2"}},
+                            ],
+                            "_links": {"next": "/rest/api/content/777/child/attachment?start=2"},
+                        }
+                    ).encode()
+                if start == 2:
+                    if fail_third_att_page["enabled"]:
+                        raise AtlassianError("simulated continuation failure")
+                    return json.dumps(
+                        {
+                            "results": [
+                                {"id": "a3", "title": "three.txt", "_links": {"download": "/download/a3"}},
+                            ]
+                        }
+                    ).encode()
+                return json.dumps({"results": []}).encode()
+            if parsed.path.startswith("/wiki/download/"):
+                return f"bytes-{parsed.path.rsplit('/', 1)[-1]}".encode()
+            raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+        client = AtlassianClient(
+            base_url="https://example.atlassian.net",
+            email="bot@example.org",
+            token="synth-token",
+            opener=fake_opener,
+        )
+        spaces = client.list_confluence_spaces(limit=4, page_limit=2)
+        self.assertEqual([s["key"] for s in spaces], ["S1", "S2", "S3", "S4"])
+
+        ok_receipt = client.collect_confluence(self.bucket, page_ids=["777"], attachment_page_limit=2)[0].receipt
+        self.assertEqual(ok_receipt["scan_completeness"], "complete")
+        self.assertEqual([a["attachment_id"] for a in ok_receipt["attachments"]], ["a1", "a2", "a3"])
+
+        fail_third_att_page["enabled"] = True
+        partial_receipt = client.collect_confluence(self.bucket, page_ids=["777"], attachment_page_limit=2)[0].receipt
+        self.assertEqual(partial_receipt["scan_completeness"], "partial")
+        self.assertEqual([a["attachment_id"] for a in partial_receipt["attachments"]], ["a1", "a2"])
+        self.assertTrue(any("start=2" in e for e in partial_receipt["metadata"]["errors"]))
+
 
 if __name__ == "__main__":
     unittest.main()
