@@ -168,6 +168,7 @@ def export_librarian_drop(
     snapshot_max_seq = snapshot_events[-1]["seq"] if snapshot_events else state["acked_seq"]
 
     exported = 0
+    updated = 0
     skipped = 0
     skipped_unchanged = 0
     receipts = _select_export_receipts(
@@ -225,6 +226,7 @@ def export_librarian_drop(
                 desc_file = dest / f"{staged_name}{LIBRARIAN_DESCRIPTOR_SUFFIX}"
                 if staged_file.is_file() and desc_file.is_file():
                     skipped_unchanged += 1
+                    exported += 1
                     continue
                 item_origin = dict(receipt["origin"])
                 item_origin["locator"] = locator
@@ -269,6 +271,7 @@ def export_librarian_drop(
                 "staged_filename": staged_name,
             }
             exported += 1
+            updated += 1
 
         merged_entry = dict(prev_item_entry)
         merged_entry.update(
@@ -288,6 +291,7 @@ def export_librarian_drop(
     result: dict[str, Any] = {
         "drop_dir": str(dest),
         "exported_submissions": exported,
+        "updated_submissions": updated,
         "skipped_items": skipped,
         "skipped_unchanged": skipped_unchanged,
     }

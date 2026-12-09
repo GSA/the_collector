@@ -52,17 +52,18 @@ def config_search_dirs(environ: Mapping[str, str] | None = None) -> list[Path]:
     return dirs
 
 
-def parse_env_file(path: Path, *, require_private_mode: bool = True) -> dict[str, str]:
+def parse_env_file(path: Path | str, *, require_private_mode: bool = True) -> dict[str, str]:
+    file_path = Path(path).expanduser()
     try:
-        st = path.stat(follow_symlinks=False)
+        st = file_path.stat(follow_symlinks=False)
     except FileNotFoundError as exc:
-        raise ConfigError(f"Configuration file does not exist: {path}") from exc
+        raise ConfigError(f"Configuration file does not exist: {file_path}") from exc
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise ConfigError(f"Configuration file must be a regular non-symlink file: {path}")
+        raise ConfigError(f"Configuration file must be a regular non-symlink file: {file_path}")
     if require_private_mode and (st.st_mode & (stat.S_IRWXG | stat.S_IRWXO)):
-        raise ConfigError(f"{path} must have 0600 permissions (run: chmod 600 {path})")
+        raise ConfigError(f"{file_path} must have 0600 permissions (run: chmod 600 {file_path})")
     values: dict[str, str] = {}
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
+    for raw_line in file_path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -78,14 +79,15 @@ def parse_env_file(path: Path, *, require_private_mode: bool = True) -> dict[str
     return values
 
 
-def write_private_env_file(path: Path, entries: Mapping[str, str]) -> None:
+def write_private_env_file(path: Path | str, entries: Mapping[str, str]) -> None:
+    file_path = Path(path).expanduser()
     lines: list[str] = []
     for key, value in entries.items():
         if "\n" in value or "\r" in value:
             raise ConfigError(f"Invalid newline in configuration value for {key}")
         lines.append(f"{key}={value}\n")
     try:
-        write_private_bytes(path, "".join(lines).encode("utf-8"), check_ancestors=False)
+        write_private_bytes(file_path, "".join(lines).encode("utf-8"), check_ancestors=False)
     except BucketError as exc:
         raise ConfigError(str(exc)) from exc
 
@@ -102,12 +104,13 @@ def _first_set(keys: Iterable[str], *sources: Mapping[str, str]) -> str | None:
 def _load_first_matching_file(
     filenames: Iterable[str],
     *,
-    explicit_file: Path | None,
+    explicit_file: Path | str | None,
     require_private_mode: bool,
     environ: Mapping[str, str],
 ) -> tuple[dict[str, str], Path | None]:
     if explicit_file is not None:
-        return parse_env_file(explicit_file, require_private_mode=require_private_mode), explicit_file
+        coerced = Path(explicit_file).expanduser()
+        return parse_env_file(coerced, require_private_mode=require_private_mode), coerced
     for directory in config_search_dirs(environ):
         for name in filenames:
             candidate = directory / name
@@ -118,7 +121,7 @@ def _load_first_matching_file(
 
 def load_mail_config(
     *,
-    config_file: Path | None = None,
+    config_file: Path | str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, str | None]:
     env = os.environ if environ is None else environ
@@ -138,7 +141,7 @@ def load_mail_config(
 
 def load_atlassian_config(
     *,
-    config_file: Path | None = None,
+    config_file: Path | str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, str | None]:
     env = os.environ if environ is None else environ

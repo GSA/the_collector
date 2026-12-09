@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
 import datetime as dt
 import fcntl
 import json
 import os
 import stat
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -89,6 +89,13 @@ def ensure_private_directory(directory: Path) -> None:
             stderr=subprocess.DEVNULL,
             check=False,
         )
+        if proc.returncode == 1 and not safe_dir.is_file():
+            proc = subprocess.run(
+                ["git", "-C", str(probe), "check-ignore", "-q", "--no-index", f"{safe_dir}/"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
     except FileNotFoundError:
         return
     # git check-ignore exits 0 when ignored, 1 when inside a Git repo and NOT ignored, 128 outside Git.
@@ -538,7 +545,12 @@ class CollectorBucket:
         return StoredReceipt(receipt=receipt, receipt_path=receipt_path, created=True)
 
     def _update_upstream_index(self, receipt: dict[str, Any]) -> None:
-        from collector.changes import append_change_event, is_material_classification, normalize_diff_info, read_all_changes
+        from collector.changes import (
+            append_change_event,
+            is_material_classification,
+            normalize_diff_info,
+            read_all_changes,
+        )
 
         with self.lock():
             key = compute_upstream_key(receipt["origin"])

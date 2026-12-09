@@ -108,7 +108,8 @@ def validate_change_event(event: Mapping[str, Any]) -> dict[str, Any]:
         "changed_sections",
     }
     if not isinstance(event, Mapping) or set(event.keys()) != required:
-        raise BucketError(f"Invalid change event keys: {sorted(event.keys()) if isinstance(event, Mapping) else event!r}")
+        bad_keys = sorted(event.keys()) if isinstance(event, Mapping) else event
+        raise BucketError(f"Invalid change event keys: {bad_keys!r}")
     if event["schema"] != CHANGE_SCHEMA:
         raise BucketError(f"Unsupported change event schema: {event['schema']!r}")
     if type(event["seq"]) is not int or event["seq"] < 1:
@@ -150,7 +151,8 @@ def read_all_changes(bucket: CollectorBucket) -> list[dict[str, Any]]:
         validated = validate_change_event(parsed)
         if validated["seq"] != expected_seq:
             raise BucketError(
-                f"Non-monotonic seq in {changes_path} at line {line_no}: expected {expected_seq}, got {validated['seq']}"
+                f"Non-monotonic seq in {changes_path} at line {line_no}: "
+                f"expected {expected_seq}, got {validated['seq']}"
             )
         events.append(validated)
         expected_seq += 1
@@ -246,7 +248,8 @@ def load_consumer_state(bucket: CollectorBucket, consumer: str) -> dict[str, Any
     except json.JSONDecodeError as exc:
         raise BucketError(f"Corrupt consumer state file {path}: {exc}") from exc
     if not isinstance(loaded, dict) or loaded.get("schema") != CONSUMER_SCHEMA:
-        raise BucketError(f"Unsupported consumer state schema in {path}: {loaded.get('schema') if isinstance(loaded, dict) else loaded!r}")
+        bad_schema = loaded.get("schema") if isinstance(loaded, dict) else loaded
+        raise BucketError(f"Unsupported consumer state schema in {path}: {bad_schema!r}")
     if loaded.get("consumer") != safe_name:
         raise BucketError(f"Consumer name mismatch in {path}: {loaded.get('consumer')!r} != {safe_name!r}")
     acked_seq = loaded.get("acked_seq", 0)
