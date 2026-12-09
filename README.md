@@ -30,7 +30,56 @@ python3 -m venv .venv
 .venv/bin/collector --help
 ```
 
-## Quick Start
+## Product vs. Instance Operating Model
+
+Keep `~/the_collector` as a clean product checkout with zero retained data.
+For live collection, create a separate **instance clone** (for example
+`~/alpha-collector`) whose state, retained buckets, outboxes, and multi-project
+routing live entirely inside gitignored `.local/` and `config/*.local.json`:
+
+```bash
+git clone https://github.com/GSA/the_collector.git ~/alpha-collector
+cd ~/alpha-collector
+python3 -m venv .venv
+.venv/bin/pip install -e .
+
+# Initialize .local/instance.json, config/profiles.local.json (0600),
+# and per-profile .local/bucket/<profile>/, .local/state/<profile>/,
+# .local/outbox/<profile>/, and .local/runbook/ (0700):
+.venv/bin/collector init-instance --instance-name alpha-collector
+.venv/bin/collector profile list
+.venv/bin/collector profile validate
+```
+
+Edit `config/profiles.local.json` (mode `0600`, seeded from
+[`config/profiles.example.json`](config/profiles.example.json)) to declare each
+profile's `audience`, `handling` floor (`source_scope`, `cui`, `markings`),
+allowlisted `jira.allow_projects` and `confluence.allow_spaces`, and target
+consumer outboxes:
+
+```bash
+# Run profile-scoped collection and stage consumer outboxes:
+collector sync --profile alpha-program --export
+
+# Or run individual commands scoped to a profile's allowlist, bucket, and outbox:
+collector --profile alpha-program jira collect --key ALPHA-101
+collector --profile alpha-program confluence collect --space ALPHA --max 50
+collector --profile alpha-program export librarian-drop
+collector --profile alpha-program bucket verify
+```
+
+### Upgrading an Instance
+
+```bash
+cd ~/alpha-collector
+git pull --ff-only
+.venv/bin/pip install -e .
+.venv/bin/collector init-instance
+.venv/bin/collector profile validate
+.venv/bin/collector --profile alpha-program bucket verify
+```
+
+## Quick Start (Standalone Bucket)
 
 ### 1. Initialize and verify a private bucket
 
