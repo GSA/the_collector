@@ -213,6 +213,7 @@ class GmailWebAppClient:
         include_attachments: bool = True,
         explicit_cui: bool = False,
         explicit_markings: Iterable[str] = (),
+        source_scope: str = "restricted",
     ) -> list[StoredReceipt]:
         target_ids = list(dict.fromkeys(mid.strip() for mid in message_ids if mid.strip()))
         if query and max_results > 0:
@@ -262,6 +263,7 @@ class GmailWebAppClient:
                 mime="text/markdown",
                 explicit_cui=explicit_cui,
                 explicit_markings=explicit_markings,
+                source_scope=source_scope,
             )
             completeness = "partial" if errors else "complete"
             metadata: dict[str, Any] = {
@@ -370,6 +372,7 @@ def collect_local_eml(
     include_attachments: bool = True,
     explicit_cui: bool = False,
     explicit_markings: Iterable[str] = (),
+    source_scope: str = "restricted",
 ) -> list[StoredReceipt]:
     """Ingest a single .eml file or directory of .eml files with extracted attachments."""
     target = assert_safe_storage_path(source_path, error_cls=EmailConnectorError)
@@ -392,6 +395,7 @@ def collect_local_eml(
             mime="text/markdown",
             explicit_cui=explicit_cui,
             explicit_markings=explicit_markings,
+            source_scope=source_scope,
         )
         safe_stem = sanitize_filename(eml_file.stem, fallback="message")
         stored.append(

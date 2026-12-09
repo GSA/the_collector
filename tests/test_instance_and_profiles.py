@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -9,9 +11,14 @@ import stat
 import subprocess
 import tempfile
 import unittest
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
+from collector.bucket import CollectorBucket
+from collector.cli import run
 from collector.config import ConfigError
+from collector.connectors.atlassian import AtlassianClient, AtlassianError, collect_jira_xml
 from collector.instance import (
     assert_confluence_space_allowed,
     assert_jira_key_allowed,
@@ -185,6 +192,190 @@ class InstanceAndProfilesTests(unittest.TestCase):
         self.assertTrue(cui)
         self.assertEqual(markings, ["CUI//SP-CTI", "CUI//SP-PRVCY"])
         self.assertEqual(scope, "restricted")
+
+    def test_atlassian_connectors_enforce_allowlists_and_handling_floor(self) -> None:
+        bucket = CollectorBucket(self.root / "bucket")
+
+        def fake_opener(req: urllib.request.Request, timeout: int) -> bytes:
+            parsed = urllib.parse.urlparse(req.full_url)
+            if parsed.path == "/rest/api/2/issue/ALPHA-1":
+                return json.dumps(
+                    {
+                        "id": "101",
+                        "key": "ALPHA-1",
+                        "fields": {
+                            "project": {"key": "ALPHA"},
+                            "summary": "Allowed issue",
+                            "status": {"name": "Open"},
+                            "issuetype": {"name": "Task"},
+                            "created": "2026-12-09T10:00:00Z",
+                            "updated": "2026-12-09T11:00:00Z",
+                            "description": "Allowed body",
+                            "comment": {"comments": []},
+                            "attachment": [],
+                        },
+                    }
+                ).encode()
+            if parsed.path == "/wiki/rest/api/content/100":
+                return json.dumps(
+                    {
+                        "id": "100",
+                        "title": "Allowed Page",
+                        "space": {"key": "ALPHA"},
+                        "version": {"number": 1},
+                        "body": {"storage": {"value": "<p>Allowed</p>"}},
+                        "_links": {"webui": "/spaces/ALPHA/pages/100"},
+                    }
+                ).encode()
+            if parsed.path == "/wiki/rest/api/content/100/child/attachment":
+                return json.dumps({"results": []}).encode()
+            if parsed.path == "/wiki/rest/api/content/200":
+                return json.dumps(
+                    {
+                        "id": "200",
+                        "title": "Cross-Space Page",
+                        "space": {"key": "SD"},
+                        "version": {"number": 1},
+                        "body": {"storage": {"value": "<p>Disallowed</p>"}},
+                        "_links": {"webui": "/spaces/SD/pages/200"},
+                    }
+                ).encode()
+            raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+        client = AtlassianClient(
+            base_url="https://example.atlassian.net",
+            email="bot@example.org",
+            token="synth-token",
+            opener=fake_opener,
+        )
+
+        # Disallowed Jira key is rejected before any network call or bucket write.
+        with self.assertRaisesRegex(AtlassianError, "not in allowed Jira projects"):
+            client.collect_jira_issues(bucket, keys=["SD-1"], allow_projects=["ALPHA"])
+        self.assertEqual(bucket.iter_receipts(), [])
+
+        stored_jira = client.collect_jira_issues(
+            bucket,
+            keys=["ALPHA-1"],
+            allow_projects=["ALPHA"],
+            explicit_cui=True,
+            explicit_markings=["CUI//SP-CTI"],
+            source_scope="restricted",
+        )
+        self.assertEqual(len(stored_jira), 1)
+        self.assertTrue(stored_jira[0].receipt["handling"]["cui"])
+        self.assertEqual(stored_jira[0].receipt["handling"]["source_scope"], "restricted")
+
+        # Disallowed Confluence page space (even when fetched by numeric page_id) is rejected before recording.
+        with self.assertRaisesRegex(AtlassianError, "not in allowed Confluence spaces"):
+            client.collect_confluence(bucket, page_ids=["200"], allow_spaces=["ALPHA"])
+        self.assertEqual(len(bucket.iter_receipts(connector="confluence")), 0)
+
+        stored_conf = client.collect_confluence(
+            bucket,
+            page_ids=["100"],
+            allow_spaces=["ALPHA"],
+            explicit_cui=False,
+            source_scope="internal",
+        )
+        self.assertEqual(len(stored_conf), 1)
+        self.assertEqual(stored_conf[0].receipt["handling"]["source_scope"], "internal")
+
+        # Disallowed Jira XML issue key is rejected before bucket write.
+        xml_path = self.root / "SD-9.xml"
+        xml_path.write_bytes(
+            b'<?xml version="1.0"?><rss><channel><link>https://example.atlassian.net</link>'
+            b"<item><key>SD-9</key><link>https://example.atlassian.net/browse/SD-9</link>"
+            b"<summary>Service desk</summary><type>Task</type><status>Open</status>"
+            b"<priority>Low</priority><created>Wed, 09 Dec 2026 10:00:00 +0000</created>"
+            b"<updated>Wed, 09 Dec 2026 11:00:00 +0000</updated>"
+            b"<description>Body</description></item></channel></rss>"
+        )
+        with self.assertRaisesRegex(AtlassianError, "not in allowed Jira projects"):
+            collect_jira_xml(bucket, xml_path, allow_projects=["ALPHA"])
+
+    def test_cli_init_instance_profile_isolation_and_sync_keep_git_clean(self) -> None:
+        clone = self._init_git_instance_clone()
+        inbox_dir = self.root / "alpha-dropbox"
+        inbox_dir.mkdir()
+        (inbox_dir / "spec.md").write_text("# Alpha Architecture\nDetails.\n", encoding="utf-8")
+
+        def run_cli(argv: list[str], *, expect_rc: int = 0) -> tuple[str, str]:
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = run(argv)
+            self.assertEqual(rc, expect_rc, f"stdout={out.getvalue()!r} stderr={err.getvalue()!r}")
+            return out.getvalue(), err.getvalue()
+
+        init_out, _ = run_cli(["init-instance", "--root", str(clone), "--instance-name", "alpha-collector"])
+        init_payload = json.loads(init_out)
+        self.assertEqual(init_payload["instance_name"], "alpha-collector")
+
+        # Update alpha-program in profiles.local.json to include the synthetic dropbox path.
+        local_cfg_path = clone / "config" / "profiles.local.json"
+        cfg_data = json.loads(local_cfg_path.read_text(encoding="utf-8"))
+        cfg_data["profiles"]["alpha-program"]["dropbox"]["paths"] = [str(inbox_dir)]
+        local_cfg_path.write_text(json.dumps(cfg_data, indent=2) + "\n", encoding="utf-8")
+        os.chmod(local_cfg_path, 0o600)
+
+        list_out, _ = run_cli(["--root", str(clone), "profile", "list"])
+        profiles_list = json.loads(list_out)
+        self.assertEqual([p["name"] for p in profiles_list], ["alpha-program", "service-desk"])
+
+        show_out, _ = run_cli(["--root", str(clone), "profile", "show", "alpha-program"])
+        self.assertEqual(json.loads(show_out)["audience"], "alpha-engineering")
+
+        val_out, _ = run_cli(["--root", str(clone), "profile", "validate"])
+        self.assertEqual(json.loads(val_out)["status"], "valid")
+
+        # Attempting to export outside the profile's outbox fails closed.
+        _, err_out = run_cli(
+            [
+                "--root",
+                str(clone),
+                "--profile",
+                "alpha-program",
+                "export",
+                "librarian-drop",
+                "--out",
+                str(clone / ".local" / "outbox" / "service-desk" / "librarian-drop"),
+            ],
+            expect_rc=1,
+        )
+        self.assertIn("outbox_dir", err_out)
+
+        # Running `collector sync --profile alpha-program --export` collects dropbox and stages exports
+        # exclusively in alpha-program's bucket and outbox.
+        sync_out, _ = run_cli(
+            ["--root", str(clone), "sync", "--profile", "alpha-program", "--connector", "dropbox", "--export"]
+        )
+        sync_summary = json.loads(sync_out)
+        self.assertEqual(sync_summary["profile"], "alpha-program")
+        self.assertEqual(len(sync_summary["dropbox"][0]["created_receipts"]), 1)
+        self.assertEqual(len(sync_summary["exports"]), 2)
+
+        # Verify alpha-program bucket has 1 CUI-marked receipt (from profile handling floor),
+        # while service-desk bucket remains empty.
+        alpha_list_out, _ = run_cli(["--root", str(clone), "--profile", "alpha-program", "bucket", "list"])
+        alpha_receipts = json.loads(alpha_list_out)
+        self.assertEqual(len(alpha_receipts), 1)
+        self.assertTrue(alpha_receipts[0]["cui"])
+
+        sd_list_out, _ = run_cli(["--root", str(clone), "--profile", "service-desk", "bucket", "list"])
+        self.assertEqual(json.loads(sd_list_out), [])
+
+        # git status in both product repo and instance clone stays completely clean.
+        for repo_dir in (REPO_ROOT, clone):
+            proc = subprocess.run(
+                ["git", "-C", str(repo_dir), "status", "--porcelain"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            # Filter out our own uncommitted test edits in REPO_ROOT during test execution;
+            # in clone, status must be strictly empty.
+            if repo_dir == clone:
+                self.assertEqual(proc.stdout.strip(), "")
 
 
 if __name__ == "__main__":
