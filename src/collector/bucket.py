@@ -86,6 +86,13 @@ def ensure_private_directory(directory: Path) -> None:
             stderr=subprocess.DEVNULL,
             check=False,
         )
+        if proc.returncode == 1 and not safe_dir.is_file():
+            proc = subprocess.run(
+                ["git", "-C", str(probe), "check-ignore", "-q", "--no-index", f"{safe_dir}/"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
     except FileNotFoundError:
         return
     # git check-ignore exits 0 when ignored, 1 when inside a Git repo and NOT ignored, 128 outside Git.

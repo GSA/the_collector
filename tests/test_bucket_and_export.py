@@ -20,7 +20,14 @@ from collector.bucket import (
     compute_upstream_key,
     validate_receipt,
 )
-from collector.config import ConfigError, load_atlassian_config, write_private_env_file
+from collector.config import (
+    ConfigError,
+    load_atlassian_config,
+    load_mail_config,
+    parse_env_file,
+    write_private_env_file,
+)
+from collector.connectors.email import save_mail_setup
 from collector.export import export_cohort_inbox, export_jira_ticket, export_librarian_drop
 from collector.handling import detect_handling, guess_mime
 
@@ -395,6 +402,34 @@ class BucketAndExportTests(unittest.TestCase):
         os.chmod(env_file, 0o644)
         with self.assertRaises(ConfigError):
             load_atlassian_config(config_file=env_file, environ={})
+
+    def test_config_helpers_accept_str_and_path_inputs(self) -> None:
+        env_file_str = str(self.root / "atlassian-str.env")
+        write_private_env_file(
+            env_file_str,
+            {
+                "COLLECTOR_ATLASSIAN_BASE": "https://example.atlassian.net/",
+                "COLLECTOR_ATLASSIAN_EMAIL": "bot@example.org",
+                "COLLECTOR_ATLASSIAN_TOKEN": "synthetic-secret",
+            },
+        )
+        parsed = parse_env_file(env_file_str)
+        self.assertEqual(parsed["COLLECTOR_ATLASSIAN_EMAIL"], "bot@example.org")
+
+        atl_cfg = load_atlassian_config(config_file=env_file_str, environ={})
+        self.assertEqual(atl_cfg["base_url"], "https://example.atlassian.net")
+        self.assertEqual(atl_cfg["config_path"], str(Path(env_file_str).expanduser()))
+
+        mail_file_str = str(self.root / "mail-str.env")
+        saved_path = save_mail_setup(
+            "https://script.google.com/macros/s/synth/exec",
+            rclone_remote="synth-remote",
+            config_file=mail_file_str,
+        )
+        self.assertEqual(saved_path, Path(mail_file_str))
+        mail_cfg = load_mail_config(config_file=mail_file_str, environ={})
+        self.assertEqual(mail_cfg["webapp_url"], "https://script.google.com/macros/s/synth/exec")
+        self.assertEqual(mail_cfg["rclone_remote"], "synth-remote")
 
 
 if __name__ == "__main__":

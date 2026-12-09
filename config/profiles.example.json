@@ -1,0 +1,106 @@
+{
+  "schema": "collector.profiles/v1",
+  "default_profile": "alpha-program",
+  "profiles": {
+    "alpha-program": {
+      "description": "Synthetic alpha engineering corpus profile",
+      "audience": "alpha-engineering",
+      "bucket": ".local/bucket/alpha-program",
+      "state_dir": ".local/state/alpha-program",
+      "outbox_dir": ".local/outbox/alpha-program",
+      "handling": {
+        "source_scope": "restricted",
+        "cui": true,
+        "markings": [
+          "CUI//SP-CTI"
+        ]
+      },
+      "jira": {
+        "allow_projects": [
+          "ALPHA",
+          "PLAT"
+        ],
+        "jql_scopes": [
+          "project IN (ALPHA, PLAT) ORDER BY updated DESC"
+        ]
+      },
+      "confluence": {
+        "allow_spaces": [
+          "ALPHA",
+          "ARCH"
+        ],
+        "cql_scopes": [
+          "space IN (\"ALPHA\", \"ARCH\") AND type = page ORDER BY id ASC"
+        ]
+      },
+      "email": {
+        "queries": [
+          "label:alpha-intake"
+        ],
+        "eml_paths": []
+      },
+      "dropbox": {
+        "paths": [],
+        "system": "human-dropbox"
+      },
+      "consumers": {
+        "alpha-librarian": {
+          "kind": "librarian-drop",
+          "out_dir": ".local/outbox/alpha-program/librarian-drop",
+          "actor": "collector:alpha-program",
+          "reason": "Profile export for alpha-program"
+        },
+        "alpha-cohort": {
+          "kind": "cohort-inbox",
+          "out_dir": ".local/outbox/alpha-program/cohort-inbox"
+        }
+      }
+    },
+    "service-desk": {
+      "description": "Synthetic service desk operations profile",
+      "audience": "operations-support",
+      "bucket": ".local/bucket/service-desk",
+      "state_dir": ".local/state/service-desk",
+      "outbox_dir": ".local/outbox/service-desk",
+      "handling": {
+        "source_scope": "internal",
+        "cui": false,
+        "markings": []
+      },
+      "jira": {
+        "allow_projects": [
+          "SD",
+          "OPS"
+        ],
+        "jql_scopes": [
+          "project IN (SD, OPS) ORDER BY updated DESC"
+        ]
+      },
+      "confluence": {
+        "allow_spaces": [
+          "SD",
+          "RUNBOOK"
+        ],
+        "cql_scopes": [
+          "space IN (\"SD\", \"RUNBOOK\") AND type = page ORDER BY id ASC"
+        ]
+      },
+      "email": {
+        "queries": [],
+        "eml_paths": []
+      },
+      "dropbox": {
+        "paths": [],
+        "system": "service-desk-dropbox"
+      },
+      "consumers": {
+        "service-desk-librarian": {
+          "kind": "librarian-drop",
+          "out_dir": ".local/outbox/service-desk/librarian-drop",
+          "actor": "collector:service-desk",
+          "reason": "Profile export for service-desk"
+        }
+      }
+    }
+  }
+}
