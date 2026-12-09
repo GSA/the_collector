@@ -102,6 +102,35 @@ class CursorAndPreflightTests(unittest.TestCase):
             "('folder-123' in parents and trashed = false) and modifiedTime >= '2026-12-09T13:55:00Z'",
         )
 
+        # Quoted "ORDER BY" inside filter literals must not be truncated
+        self.assertEqual(
+            build_incremental_jql(
+                'project = PROJ AND summary ~ "Check ORDER BY clause" ORDER BY priority DESC',
+                "2026-12-09T12:00:00Z",
+                overlap_seconds=300,
+            ),
+            (
+                '(project = PROJ AND summary ~ "Check ORDER BY clause") '
+                'AND updated >= "2026-12-09 11:55" ORDER BY updated ASC'
+            ),
+        )
+        self.assertEqual(
+            build_incremental_cql(
+                "space = \"ENG\" AND text ~ 'literal ORDER BY text' ORDER BY title ASC",
+                "2026-12-09T14:00:00Z",
+                overlap_seconds=300,
+            ),
+            (
+                "(space = \"ENG\" AND text ~ 'literal ORDER BY text') "
+                'AND lastModified >= "2026-12-09 13:55" ORDER BY lastModified ASC'
+            ),
+        )
+
+        # Scope keys distinguish upstream instances
+        k_alpha = build_scope_key("jira", instance="https://alpha.atlassian.net", jql="project = PROJ")
+        k_beta = build_scope_key("jira", instance="https://beta.atlassian.net", jql="project = PROJ")
+        self.assertNotEqual(k_alpha, k_beta)
+
     def test_cursor_store_atomic_persistence_permissions_and_symlink_refusal(self) -> None:
         store = CursorStore(self.bucket)
         scope_key = build_scope_key("jira", jql="project = PROJ")
@@ -346,6 +375,35 @@ class CursorAndPreflightTests(unittest.TestCase):
                 modified_time="2026-12-09T14:00:00Z",
                 md5_checksum="changed-md5",
                 version="8",
+            )
+        )
+
+        # Stored receipt without Drive comparison metadata must miss when caller supplies metadata
+        no_meta_rcpt = self.bucket.record(
+            connector="human-dropbox",
+            origin_kind="declared-remote",
+            system="gdrive",
+            instance="drive-shared-1",
+            upstream_id="file-nometa",
+            upstream_version="v1",
+            locator="https://drive.google.com/file/d/file-nometa/view",
+            artifact_bytes=b"initial bytes",
+            artifact_filename="nometa.pdf",
+            artifact_mime="application/pdf",
+            handling={"cui": False, "markings": [], "detected_banner": None, "source_scope": "restricted"},
+            metadata={},
+            scan_completeness="complete",
+        )
+        self.assertIsNotNone(no_meta_rcpt)
+        self.assertIsNone(
+            preflight_drive_item(
+                self.bucket,
+                connector="human-dropbox",
+                system="gdrive",
+                instance="drive-shared-1",
+                file_id="file-nometa",
+                modified_time="2026-12-09T16:00:00Z",
+                md5_checksum="new-checksum",
             )
         )
 

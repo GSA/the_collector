@@ -102,6 +102,8 @@ def parse_upstream_timestamp(value: str | int | float | dt.datetime | None) -> d
         return dt_val.astimezone(dt.UTC).replace(microsecond=0)
     if isinstance(value, (int, float)):
         num = float(value)
+        if num < 1e8:
+            return None
         if num >= 1e11:
             num /= 1000.0
         return dt.datetime.fromtimestamp(num, tz=dt.UTC).replace(microsecond=0)
@@ -111,6 +113,8 @@ def parse_upstream_timestamp(value: str | int | float | dt.datetime | None) -> d
         return None
     if raw.isdigit():
         num = float(raw)
+        if num < 1e8:
+            return None
         if num >= 1e11:
             num /= 1000.0
         return dt.datetime.fromtimestamp(num, tz=dt.UTC).replace(microsecond=0)
@@ -184,10 +188,44 @@ def format_drive_watermark(
 
 
 def _split_order_by(query: str) -> tuple[str, str | None]:
-    parts = re.split(r"\bORDER\s+BY\b", query.strip(), maxsplit=1, flags=re.IGNORECASE)
-    filter_clause = parts[0].strip()
-    order_clause = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
-    return filter_clause, order_clause
+    """Split a JQL/CQL query on the outermost unquoted ORDER BY clause."""
+    s = query.strip()
+    in_quote: str | None = None
+    escaped = False
+    paren_depth = 0
+    order_re = re.compile(r"^ORDER\s+BY\b", flags=re.IGNORECASE)
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if in_quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            i += 1
+            continue
+        if ch == "(":
+            paren_depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            paren_depth = max(0, paren_depth - 1)
+            i += 1
+            continue
+        if paren_depth == 0 and (i == 0 or not (s[i - 1].isalnum() or s[i - 1] == "_")):
+            m = order_re.match(s[i:])
+            if m:
+                filter_clause = s[:i].strip()
+                order_clause = s[i + m.end() :].strip() or None
+                return filter_clause, order_clause
+        i += 1
+    return s, None
 
 
 def build_incremental_jql(
@@ -243,6 +281,7 @@ def build_drive_modified_query(
 def build_scope_key(
     connector: str,
     *,
+    instance: str | None = None,
     jql: str | None = None,
     keys: Iterable[str] = (),
     space_key: str | None = None,
@@ -254,6 +293,8 @@ def build_scope_key(
 ) -> str:
     """Derive a stable human-readable scope_key for a connector invocation."""
     parts: list[str] = []
+    if instance and instance.strip():
+        parts.append(f"instance:{instance.strip().rstrip('/')}")
     if jql and jql.strip():
         parts.append(f"jql:{jql.strip()}")
     key_list = sorted({str(k).strip() for k in keys if str(k).strip()})
@@ -393,10 +434,6 @@ class CursorStore:
         if not has_partial:
             for val in observed_versions:
                 dt_val = parse_upstream_timestamp(val)
-                if dt_val is not None:
-                    candidate_timestamps.append(dt_val)
-            for item in receipts_list:
-                dt_val = parse_upstream_timestamp(item.receipt["origin"].get("upstream_version"))
                 if dt_val is not None:
                     candidate_timestamps.append(dt_val)
 
@@ -629,15 +666,13 @@ def preflight_drive_item(
     if candidate is None:
         return None
     meta = candidate.receipt.get("metadata") or {}
-    if modified_time is not None and meta.get("modifiedTime") not in (None, str(modified_time)):
+    if modified_time is not None and meta.get("modifiedTime") != str(modified_time):
         return None
-    if md5_checksum is not None:
-        stored_md5 = meta.get("md5Checksum")
-        if stored_md5 is not None and stored_md5 != str(md5_checksum):
-            return None
+    if md5_checksum is not None and meta.get("md5Checksum") != str(md5_checksum):
+        return None
     if version is not None:
         stored_ver = meta.get("version")
-        if stored_ver is not None and str(stored_ver) != str(version):
+        if stored_ver is None or str(stored_ver) != str(version):
             return None
     if upstream_version is None and modified_time is None and md5_checksum is None and version is None:
         return None

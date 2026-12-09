@@ -570,6 +570,164 @@ class AtlassianConnectorTests(unittest.TestCase):
         self.assertEqual(len(with_att[0].receipt["attachments"]), 1)
         self.assertEqual(att_downloads, ["99"])
 
+    def test_generator_inputs_and_multi_instance_cursor_isolation(self) -> None:
+        seen_jql_by_host: dict[str, list[str]] = {"alpha.atlassian.net": [], "beta.atlassian.net": []}
+
+        def make_opener(host: str, updated_ts: str):
+            def fake_opener(req: urllib.request.Request, timeout: int) -> bytes:
+                parsed = urllib.parse.urlparse(req.full_url)
+                qs = urllib.parse.parse_qs(parsed.query)
+                if parsed.path == "/rest/api/3/search/jql":
+                    seen_jql_by_host[host].append(qs["jql"][0])
+                    return json.dumps(
+                        {
+                            "issues": [
+                                {
+                                    "key": "PROJ-1",
+                                    "fields": {
+                                        "summary": f"Issue on {host}",
+                                        "status": {"name": "Open"},
+                                        "updated": updated_ts,
+                                    },
+                                }
+                            ],
+                            "isLast": True,
+                        }
+                    ).encode()
+                if parsed.path == "/rest/api/2/issue/PROJ-1":
+                    return json.dumps(
+                        {
+                            "id": "1",
+                            "key": "PROJ-1",
+                            "fields": {
+                                "summary": f"Issue on {host}",
+                                "status": {"name": "Open"},
+                                "issuetype": {"name": "Task"},
+                                "priority": {"name": "Medium"},
+                                "created": "2026-12-09T10:00:00.000+0000",
+                                "updated": updated_ts,
+                                "description": "Body",
+                                "comment": {"comments": []},
+                                "attachment": [],
+                            },
+                        }
+                    ).encode()
+                if parsed.path == "/wiki/rest/api/content/9001":
+                    return json.dumps(
+                        {
+                            "id": "9001",
+                            "title": "Page 9001",
+                            "space": {"key": "ENG"},
+                            "version": {"number": 1, "when": updated_ts},
+                            "body": {"storage": {"value": "<p>Body</p>"}},
+                            "_links": {"webui": "/spaces/ENG/pages/9001"},
+                        }
+                    ).encode()
+                if parsed.path == "/wiki/rest/api/content/9001/child/attachment":
+                    return json.dumps({"results": []}).encode()
+                raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+            return fake_opener
+
+        alpha = AtlassianClient(
+            base_url="https://alpha.atlassian.net",
+            email="bot@example.org",
+            token="tok",
+            opener=make_opener("alpha.atlassian.net", "2026-12-09T18:00:00.000+0000"),
+        )
+        beta = AtlassianClient(
+            base_url="https://beta.atlassian.net",
+            email="bot@example.org",
+            token="tok",
+            opener=make_opener("beta.atlassian.net", "2026-12-09T10:00:00.000+0000"),
+        )
+
+        # Single-use generator inputs for keys and page_ids must not be exhausted before collection
+        gen_jira = alpha.collect_jira_issues(self.bucket, keys=(k for k in ["PROJ-1"]))
+        self.assertEqual(len(gen_jira), 1)
+        gen_conf = alpha.collect_confluence(self.bucket, page_ids=(p for p in ["9001"]))
+        self.assertEqual(len(gen_conf), 1)
+
+        # Incremental sync on alpha sets alpha's watermark to 18:00Z, but beta's initial incremental sync
+        # must NOT inherit alpha's watermark!
+        alpha.collect_jira_issues(self.bucket, jql="project = PROJ", incremental=True)
+        beta.collect_jira_issues(self.bucket, jql="project = PROJ", incremental=True)
+        self.assertNotIn("updated >=", seen_jql_by_host["beta.atlassian.net"][0])
+
+    def test_bounded_overlap_pagination_and_non_incremental_watermark_safety(self) -> None:
+        # 1. A bounded non-incremental DESC scan must not poison the watermark and hide older issues
+        # 2. A bounded incremental scan (limit=2) with 3 items at the same timestamp must reach the 3rd item
+        same_ts = "2026-12-09T12:00:00.000+0000"
+        all_issues = [
+            {"key": "PROJ-1", "fields": {"summary": "One", "status": {"name": "Open"}, "updated": same_ts}},
+            {"key": "PROJ-2", "fields": {"summary": "Two", "status": {"name": "Open"}, "updated": same_ts}},
+            {"key": "PROJ-3", "fields": {"summary": "Three", "status": {"name": "Open"}, "updated": same_ts}},
+        ]
+
+        def fake_opener(req: urllib.request.Request, timeout: int) -> bytes:
+            parsed = urllib.parse.urlparse(req.full_url)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if parsed.path == "/rest/api/3/search/jql":
+                jql = qs["jql"][0]
+                max_res = int(qs.get("maxResults", ["50"])[0])
+                start_idx = int(qs.get("nextPageToken", ["0"])[0])
+                items = list(reversed(all_issues)) if "DESC" in jql else list(all_issues)
+                batch = items[start_idx : start_idx + max_res]
+                next_idx = start_idx + len(batch)
+                payload: dict[str, object] = {"issues": batch, "isLast": next_idx >= len(items)}
+                if next_idx < len(items):
+                    payload["nextPageToken"] = str(next_idx)
+                return json.dumps(payload).encode()
+            if parsed.path.startswith("/rest/api/2/issue/"):
+                key = parsed.path.rsplit("/", 1)[-1]
+                # Simulate an issue whose detail updated timestamp bumped after search
+                detail_ts = "2026-12-09T19:00:00.000+0000" if key == "PROJ-1" else same_ts
+                return json.dumps(
+                    {
+                        "id": f"id-{key}",
+                        "key": key,
+                        "fields": {
+                            "summary": f"Summary {key}",
+                            "status": {"name": "Open"},
+                            "issuetype": {"name": "Task"},
+                            "priority": {"name": "Medium"},
+                            "created": "2026-12-09T10:00:00.000+0000",
+                            "updated": detail_ts,
+                            "description": f"Body {key}",
+                            "comment": {"comments": []},
+                            "attachment": [],
+                        },
+                    }
+                ).encode()
+            raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+        client = AtlassianClient(
+            base_url="https://example.atlassian.net",
+            email="bot@example.org",
+            token="synth-token",
+            opener=fake_opener,
+        )
+
+        # Non-incremental bounded DESC scan collects only PROJ-3 and must NOT set incremental watermark
+        non_inc = client.collect_jira_issues(self.bucket, jql="project = PROJ ORDER BY updated DESC", limit=1)
+        self.assertEqual([r.receipt["origin"]["upstream_id"] for r in non_inc], ["PROJ-3"])
+
+        # Incremental Run 1 with limit=2 collects up to 2 unretained items (PROJ-1, PROJ-2)
+        inc1 = client.collect_jira_issues(self.bucket, jql="project = PROJ", limit=2, incremental=True)
+        retained_after_inc1 = {r["origin"]["upstream_id"] for r in self.bucket.iter_receipts(connector="jira")}
+        self.assertTrue({"PROJ-1", "PROJ-2"}.issubset(retained_after_inc1))
+        self.assertLessEqual(sum(1 for r in inc1 if r.created), 2)
+
+        # Detail timestamp 19:00Z on PROJ-1 must NOT have pushed watermark to 19:00Z!
+        # Incremental Run 2 with limit=2 pages past already-retained items at same_ts so all 3 are retained.
+        all_issues.append(
+            {"key": "PROJ-4", "fields": {"summary": "Four", "status": {"name": "Open"}, "updated": same_ts}}
+        )
+        inc2 = client.collect_jira_issues(self.bucket, jql="project = PROJ", limit=2, incremental=True)
+        retained_after_inc2 = {r["origin"]["upstream_id"] for r in self.bucket.iter_receipts(connector="jira")}
+        self.assertEqual(retained_after_inc2, {"PROJ-1", "PROJ-2", "PROJ-3", "PROJ-4"})
+        self.assertTrue(any(r.receipt["origin"]["upstream_id"] == "PROJ-4" and r.created for r in inc2))
+
 
 if __name__ == "__main__":
     unittest.main()
