@@ -111,6 +111,7 @@ collector export jira-ticket --receipt rcpt-0123456789abcdef01234567 --out ~/.lo
 
 - Architecture and authority boundary: [`docs/design/architecture.md`](docs/design/architecture.md)
 - Receipt JSON Schema: [`schemas/collector-receipt-v1.schema.json`](schemas/collector-receipt-v1.schema.json)
+- Diff & Materiality JSON Schema: [`schemas/collector-diff-v1.schema.json`](schemas/collector-diff-v1.schema.json)
 
 ## Development Checks
 

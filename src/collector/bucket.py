@@ -7,6 +7,7 @@ import json
 import os
 import stat
 import subprocess
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ from collector.constants import (
     SOURCE_SCOPES,
     UTC_ISO_RE,
 )
+from collector.diff import DiffPolicy, classify_receipt_diff, is_material_diff
 from collector.handling import guess_mime, sanitize_filename, sha256_hex
 
 
@@ -53,6 +55,7 @@ class StoredReceipt:
     receipt: dict[str, Any]
     receipt_path: Path
     created: bool
+    diff: dict[str, Any] | None = None
 
 
 def utc_now_iso() -> str:
@@ -327,9 +330,16 @@ def validate_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
 class CollectorBucket:
     """Content-addressed source retention bucket emitting collector.receipt/v1."""
 
-    def __init__(self, root: Path | str, *, enforce_private: bool = True) -> None:
+    def __init__(
+        self,
+        root: Path | str,
+        *,
+        enforce_private: bool = True,
+        diff_policy: DiffPolicy | Mapping[str, Any] | None = None,
+    ) -> None:
         self.root = assert_safe_storage_path(root)
         self.enforce_private = enforce_private
+        self.diff_policy = DiffPolicy.from_mapping(diff_policy)
 
     def _safe_subpath(self, *parts: str) -> Path:
         assert_safe_storage_path(self.root)
@@ -437,8 +447,10 @@ class CollectorBucket:
         metadata: dict[str, Any] | None = None,
         scan_completeness: str = "complete",
         observed_at: str | None = None,
+        diff_policy: DiffPolicy | Mapping[str, Any] | None = None,
     ) -> StoredReceipt:
         self.initialize()
+        active_policy = DiffPolicy.from_mapping(diff_policy) if diff_policy is not None else self.diff_policy
         norm_handling = _normalize_handling(handling)
         artifact_ref = self._store_blob(artifact_bytes, filename=artifact_filename, mime=artifact_mime)
 
@@ -472,8 +484,8 @@ class CollectorBucket:
         receipt_path = self._safe_subpath("receipts", f"{receipt_id}.json")
         if receipt_path.exists():
             existing = validate_receipt(json.loads(receipt_path.read_text(encoding="utf-8")))
-            self._update_upstream_index(existing)
-            return StoredReceipt(receipt=existing, receipt_path=receipt_path, created=False)
+            diff = self._update_upstream_index(existing, policy=active_policy)
+            return StoredReceipt(receipt=existing, receipt_path=receipt_path, created=False, diff=diff)
 
         receipt = validate_receipt(
             {
@@ -490,10 +502,15 @@ class CollectorBucket:
             }
         )
         write_private_bytes(receipt_path, canonical_json_bytes(receipt))
-        self._update_upstream_index(receipt)
-        return StoredReceipt(receipt=receipt, receipt_path=receipt_path, created=True)
+        diff = self._update_upstream_index(receipt, policy=active_policy)
+        return StoredReceipt(receipt=receipt, receipt_path=receipt_path, created=True, diff=diff)
 
-    def _update_upstream_index(self, receipt: dict[str, Any]) -> None:
+    def _update_upstream_index(
+        self,
+        receipt: dict[str, Any],
+        *,
+        policy: DiffPolicy | None = None,
+    ) -> dict[str, Any]:
         key = compute_upstream_key(receipt["origin"])
         index_path = self._safe_subpath("index", "by-upstream", f"{key}.json")
         if index_path.exists():
@@ -507,19 +524,62 @@ class CollectorBucket:
                     "upstream_id": receipt["origin"]["upstream_id"],
                 },
                 "latest_receipt_id": None,
+                "latest_material_receipt_id": None,
+                "latest_diff": None,
                 "history": [],
             }
+        prev_latest_id = entry.get("latest_receipt_id")
+        prev_receipt = self.get_receipt(prev_latest_id) if prev_latest_id else None
+        diff = classify_receipt_diff(
+            prev_receipt,
+            receipt,
+            bucket=self,
+            policy=policy or self.diff_policy,
+        )
         summary = {
             "receipt_id": receipt["receipt_id"],
             "observed_at": receipt["observed_at"],
             "upstream_version": receipt["origin"]["upstream_version"],
             "artifact_sha256": receipt["artifact"]["sha256"],
             "scan_completeness": receipt["scan_completeness"],
+            "diff": diff,
         }
         if not any(h["receipt_id"] == receipt["receipt_id"] for h in entry["history"]):
             entry["history"].append(summary)
+            entry["latest_diff"] = diff
+        elif prev_latest_id != receipt["receipt_id"]:
+            entry["latest_diff"] = diff
+
+        if is_material_diff(diff) or not entry.get("latest_material_receipt_id"):
+            entry["latest_material_receipt_id"] = receipt["receipt_id"]
         entry["latest_receipt_id"] = receipt["receipt_id"]
         write_private_bytes(index_path, canonical_json_bytes(entry))
+        return diff
+
+    def get_upstream_index(self, origin_or_key: Mapping[str, Any] | str) -> dict[str, Any] | None:
+        key = origin_or_key if isinstance(origin_or_key, str) else compute_upstream_key(dict(origin_or_key))
+        if not isinstance(key, str) or len(key) != 24 or any(c not in "0123456789abcdef" for c in key):
+            raise BucketError(f"Invalid upstream index key: {key!r}")
+        index_path = self._safe_subpath("index", "by-upstream", f"{key}.json")
+        if not index_path.is_file():
+            return None
+        return json.loads(index_path.read_text(encoding="utf-8"))
+
+    def diff_receipts(
+        self,
+        previous_receipt_id: str | None,
+        current_receipt_id: str,
+        *,
+        policy: DiffPolicy | Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        curr = self.get_receipt(current_receipt_id)
+        prev = self.get_receipt(previous_receipt_id) if previous_receipt_id is not None else None
+        return classify_receipt_diff(
+            prev,
+            curr,
+            bucket=self,
+            policy=DiffPolicy.from_mapping(policy) if policy is not None else self.diff_policy,
+        )
 
     def get_receipt(self, receipt_id: str) -> dict[str, Any]:
         if not RECEIPT_ID_RE.fullmatch(receipt_id):
