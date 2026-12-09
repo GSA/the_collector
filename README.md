@@ -86,12 +86,16 @@ COLLECTOR_ATLASSIAN_TOKEN=your-api-token
 collector jira whoami
 collector jira search "project = PROJ ORDER BY updated DESC" --max 20
 collector jira collect --key PROJ-101 --key PROJ-102
+collector jira collect --jql "project = PROJ" --incremental
 collector jira collect-xml ~/exports/PROJ-101.xml
 
 # Confluence (canonical numeric page_id + version.number retention)
 collector confluence spaces
 collector confluence search 'space = "ENG" AND type = page'
-collector confluence collect --space ENG --max 50
+collector confluence collect --space ENG --max 50 --incremental
+
+# Inspect persisted per-scope watermarks and sync lag:
+collector status
 ```
 
 ### 5. Stage local exports for The Librarian and The Engineer

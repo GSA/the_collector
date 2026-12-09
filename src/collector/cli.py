@@ -30,7 +30,8 @@ from collector.connectors.email import (
     resolve_rclone_bearer_token,
     save_mail_setup,
 )
-from collector.constants import APP_VERSION, ENV_DEFAULT_BUCKET
+from collector.constants import APP_VERSION, DEFAULT_OVERLAP_SECONDS, ENV_DEFAULT_BUCKET
+from collector.cursors import CursorStore
 from collector.export import export_cohort_inbox, export_jira_ticket, export_librarian_drop
 
 
@@ -84,11 +85,62 @@ def _add_handling_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _add_collection_args(parser: argparse.ArgumentParser, *, with_no_attachments: bool = True) -> None:
+def _add_collection_args(
+    parser: argparse.ArgumentParser,
+    *,
+    with_no_attachments: bool = True,
+    with_incremental: bool = False,
+) -> None:
     _add_bucket_arg(parser)
     if with_no_attachments:
         parser.add_argument("--no-attachments", action="store_true", help="Skip attachment downloads")
     _add_handling_args(parser)
+    if with_incremental:
+        parser.add_argument(
+            "--incremental",
+            action="store_true",
+            help="Use persisted per-scope cursor watermark and lightweight upstream version preflight",
+        )
+        parser.add_argument(
+            "--full-rescan",
+            action="store_true",
+            help="Ignore persisted watermarks and version preflight to force a full rescan",
+        )
+        parser.add_argument(
+            "--overlap-seconds",
+            type=int,
+            default=DEFAULT_OVERLAP_SECONDS,
+            help=f"Clock-skew safety overlap window in seconds (default: {DEFAULT_OVERLAP_SECONDS})",
+        )
+        parser.add_argument(
+            "--profile",
+            default="default",
+            help="Profile namespace for cursor state (default: default)",
+        )
+        parser.add_argument(
+            "--cursor-state",
+            dest="cursor_state",
+            help="Optional path to cursors.json (defaults to <bucket>/state/cursors.json)",
+        )
+
+
+def _add_status_args(parser: argparse.ArgumentParser) -> None:
+    _add_bucket_arg(parser)
+    parser.add_argument("--profile", help="Filter by profile name")
+    parser.add_argument("--connector", help="Filter by connector name")
+    parser.add_argument(
+        "--cursor-state",
+        dest="cursor_state",
+        help="Optional path to cursors.json (defaults to <bucket>/state/cursors.json)",
+    )
+
+
+def _resolve_cursor_store(bucket: CollectorBucket | None, cursor_state: str | None) -> CursorStore:
+    if cursor_state:
+        return CursorStore(bucket, state_path=Path(cursor_state))
+    if bucket is None:
+        raise BucketError(f"Specify --bucket PATH, --cursor-state PATH, or set {ENV_DEFAULT_BUCKET}")
+    return CursorStore(bucket)
 
 
 def _build_gmail_client(config_file: str | None, rclone_remote_override: str | None) -> GmailWebAppClient:
@@ -152,6 +204,13 @@ def build_parser() -> argparse.ArgumentParser:
     b_verify = b_sub.add_parser("verify", help="Verify all receipts and SHA-256 blobs in a bucket")
     _add_bucket_arg(b_verify)
 
+    b_status = b_sub.add_parser("status", help="Report per-scope watch watermarks and sync lag")
+    _add_status_args(b_status)
+
+    # --- status ---
+    p_status = sub.add_parser("status", help="Report per-scope watch watermarks and sync lag")
+    _add_status_args(p_status)
+
     # --- dropbox ---
     p_drop = sub.add_parser("dropbox", help="Local file dropbox (human-dropbox) intake")
     d_sub = p_drop.add_subparsers(dest="action", required=True)
@@ -192,7 +251,7 @@ def build_parser() -> argparse.ArgumentParser:
     e_collect.add_argument("--id", action="append", default=[], dest="message_ids", help="Message ID (repeatable)")
     e_collect.add_argument("--query", help="Gmail query to collect")
     e_collect.add_argument("--max", type=int, default=25, dest="max_results")
-    _add_collection_args(e_collect)
+    _add_collection_args(e_collect, with_incremental=True)
 
     for remote_parser in (e_setup, e_whoami, e_search, e_get, e_thread, e_collect):
         remote_parser.add_argument(
@@ -230,7 +289,7 @@ def build_parser() -> argparse.ArgumentParser:
     j_collect.add_argument("--key", action="append", default=[], dest="keys", help="Issue key (repeatable)")
     j_collect.add_argument("--jql", help="JQL query to collect")
     j_collect.add_argument("--max", type=int, default=50, dest="limit")
-    _add_collection_args(j_collect)
+    _add_collection_args(j_collect, with_incremental=True)
 
     j_xml = j_sub.add_parser("collect-xml", help="Collect local Jira single-issue RSS/XML export(s)")
     j_xml.add_argument("source_path", help="XML file or directory")
@@ -258,7 +317,7 @@ def build_parser() -> argparse.ArgumentParser:
     c_collect.add_argument("--space", dest="space_key", help="Collect pages in a Confluence space key")
     c_collect.add_argument("--cql", help="Collect pages matching CQL")
     c_collect.add_argument("--max", type=int, default=50, dest="limit")
-    _add_collection_args(c_collect)
+    _add_collection_args(c_collect, with_incremental=True)
 
     # --- export ---
     p_exp = sub.add_parser("export", help="Stage local exports for The Librarian or The Engineer")
@@ -291,6 +350,13 @@ def run(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if args.domain == "status" or (args.domain == "bucket" and args.action == "status"):
+            raw_bucket = (args.bucket or os.environ.get(ENV_DEFAULT_BUCKET, "")).strip()
+            bucket = CollectorBucket(Path(raw_bucket)) if raw_bucket else None
+            store = _resolve_cursor_store(bucket, args.cursor_state)
+            _print_json(store.status_report(profile=args.profile, connector=args.connector))
+            return 0
+
         if args.domain == "bucket":
             bucket = _resolve_bucket(args.bucket)
             if args.action == "init":
@@ -388,6 +454,7 @@ def run(argv: list[str] | None = None) -> int:
                 if not args.message_ids and not args.query:
                     raise EmailConnectorError("Specify --id <ID> or --query <QUERY> for email collect")
                 bucket = _resolve_bucket(args.bucket)
+                store = _resolve_cursor_store(bucket, args.cursor_state)
                 stored = client.collect_messages(
                     bucket,
                     message_ids=args.message_ids,
@@ -396,6 +463,11 @@ def run(argv: list[str] | None = None) -> int:
                     include_attachments=not args.no_attachments,
                     explicit_cui=args.cui,
                     explicit_markings=args.marking,
+                    incremental=args.incremental,
+                    full_rescan=args.full_rescan,
+                    overlap_seconds=args.overlap_seconds,
+                    profile=args.profile,
+                    cursor_store=store,
                 )
                 _print_stored_receipts(stored)
             return 0
@@ -433,6 +505,7 @@ def run(argv: list[str] | None = None) -> int:
                 if not args.keys and not args.jql:
                     raise AtlassianError("Specify --key <KEY> or --jql <JQL> for jira collect")
                 bucket = _resolve_bucket(args.bucket)
+                store = _resolve_cursor_store(bucket, args.cursor_state)
                 stored = client.collect_jira_issues(
                     bucket,
                     keys=args.keys,
@@ -441,6 +514,11 @@ def run(argv: list[str] | None = None) -> int:
                     include_attachments=not args.no_attachments,
                     explicit_cui=args.cui,
                     explicit_markings=args.marking,
+                    incremental=args.incremental,
+                    full_rescan=args.full_rescan,
+                    overlap_seconds=args.overlap_seconds,
+                    profile=args.profile,
+                    cursor_store=store,
                 )
                 _print_stored_receipts(stored, id_field="key")
             return 0
@@ -462,6 +540,7 @@ def run(argv: list[str] | None = None) -> int:
                 if not args.page_ids and not args.space_key and not args.cql:
                     raise AtlassianError("Specify --page-id, --space, or --cql for confluence collect")
                 bucket = _resolve_bucket(args.bucket)
+                store = _resolve_cursor_store(bucket, args.cursor_state)
                 stored = client.collect_confluence(
                     bucket,
                     page_ids=args.page_ids,
@@ -471,6 +550,11 @@ def run(argv: list[str] | None = None) -> int:
                     include_attachments=not args.no_attachments,
                     explicit_cui=args.cui,
                     explicit_markings=args.marking,
+                    incremental=args.incremental,
+                    full_rescan=args.full_rescan,
+                    overlap_seconds=args.overlap_seconds,
+                    profile=args.profile,
+                    cursor_store=store,
                 )
                 _print_stored_receipts(stored, id_field="page_id", include_version=True)
             return 0

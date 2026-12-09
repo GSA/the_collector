@@ -513,6 +513,63 @@ class AtlassianConnectorTests(unittest.TestCase):
         self.assertEqual(page_fetches, ["9001"])
         self.assertEqual(attachment_downloads, ["att-1"])
 
+        # Run 4: full_rescan=True forces re-fetch of page and attachments even when version is unchanged
+        page_fetches.clear()
+        attachment_downloads.clear()
+        r4 = client.collect_confluence(self.bucket, space_key="ENG", incremental=True, full_rescan=True)
+        self.assertEqual([x.created for x in r4], [False])
+        self.assertEqual(page_fetches, ["9001"])
+        self.assertEqual(attachment_downloads, ["att-1"])
+
+    def test_no_attachments_run_does_not_skip_subsequent_with_attachments_run(self) -> None:
+        att_downloads: list[str] = []
+
+        def fake_opener(req: urllib.request.Request, timeout: int) -> bytes:
+            parsed = urllib.parse.urlparse(req.full_url)
+            if parsed.path == "/rest/api/2/issue/PROJ-9":
+                return json.dumps(
+                    {
+                        "id": "9",
+                        "key": "PROJ-9",
+                        "fields": {
+                            "summary": "Attachment toggle test",
+                            "status": {"name": "Open"},
+                            "issuetype": {"name": "Task"},
+                            "priority": {"name": "Low"},
+                            "created": "2026-12-09T10:00:00.000+0000",
+                            "updated": "2026-12-09T11:00:00.000+0000",
+                            "description": "Body",
+                            "comment": {"comments": []},
+                            "attachment": [
+                                {
+                                    "id": "99",
+                                    "filename": "spec.pdf",
+                                    "mimeType": "application/pdf",
+                                    "content": "https://example.atlassian.net/secure/attachment/99/spec.pdf",
+                                }
+                            ],
+                        },
+                    }
+                ).encode()
+            if parsed.path == "/secure/attachment/99/spec.pdf":
+                att_downloads.append("99")
+                return b"%PDF-1.4 spec"
+            raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+        client = AtlassianClient(
+            base_url="https://example.atlassian.net",
+            email="bot@example.org",
+            token="synth-token",
+            opener=fake_opener,
+        )
+        no_att = client.collect_jira_issues(self.bucket, keys=["PROJ-9"], include_attachments=False)
+        self.assertEqual(no_att[0].receipt["attachments"], [])
+        self.assertEqual(att_downloads, [])
+
+        with_att = client.collect_jira_issues(self.bucket, keys=["PROJ-9"], include_attachments=True)
+        self.assertEqual(len(with_att[0].receipt["attachments"]), 1)
+        self.assertEqual(att_downloads, ["99"])
+
 
 if __name__ == "__main__":
     unittest.main()
