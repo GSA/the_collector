@@ -352,6 +352,14 @@ class CollectorBucket:
     def upstream_index_dir(self) -> Path:
         return self.root / "index" / "by-upstream"
 
+    @property
+    def changes_path(self) -> Path:
+        return self.root / "index" / "changes.jsonl"
+
+    @property
+    def consumers_dir(self) -> Path:
+        return self.root / "state" / "consumers"
+
     def initialize(self) -> Path:
         assert_safe_storage_path(self.root)
         if self.enforce_private:
@@ -363,6 +371,8 @@ class CollectorBucket:
             self.receipts_dir,
             self.root / "index",
             self.upstream_index_dir,
+            self.root / "state",
+            self.consumers_dir,
         ):
             assert_safe_storage_path(directory)
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -494,6 +504,8 @@ class CollectorBucket:
         return StoredReceipt(receipt=receipt, receipt_path=receipt_path, created=True)
 
     def _update_upstream_index(self, receipt: dict[str, Any]) -> None:
+        from collector.changes import append_change_event, is_material_classification, normalize_diff_info
+
         key = compute_upstream_key(receipt["origin"])
         index_path = self._safe_subpath("index", "by-upstream", f"{key}.json")
         if index_path.exists():
@@ -507,19 +519,32 @@ class CollectorBucket:
                     "upstream_id": receipt["origin"]["upstream_id"],
                 },
                 "latest_receipt_id": None,
+                "latest_material_receipt_id": None,
                 "history": [],
             }
+        prev_latest = entry.get("latest_receipt_id")
+        if prev_latest == receipt["receipt_id"]:
+            return
+
+        diff_info = normalize_diff_info(receipt, previous_receipt_id=prev_latest)
         summary = {
             "receipt_id": receipt["receipt_id"],
+            "previous_receipt_id": prev_latest,
             "observed_at": receipt["observed_at"],
             "upstream_version": receipt["origin"]["upstream_version"],
             "artifact_sha256": receipt["artifact"]["sha256"],
             "scan_completeness": receipt["scan_completeness"],
+            "classification": diff_info["classification"],
+            "changed_fields": diff_info["changed_fields"],
+            "changed_sections": diff_info["changed_sections"],
         }
         if not any(h["receipt_id"] == receipt["receipt_id"] for h in entry["history"]):
             entry["history"].append(summary)
         entry["latest_receipt_id"] = receipt["receipt_id"]
+        if is_material_classification(diff_info["classification"]) or not entry.get("latest_material_receipt_id"):
+            entry["latest_material_receipt_id"] = receipt["receipt_id"]
         write_private_bytes(index_path, canonical_json_bytes(entry))
+        append_change_event(self, receipt=receipt, previous_receipt_id=prev_latest, diff_info=diff_info)
 
     def get_receipt(self, receipt_id: str) -> dict[str, Any]:
         if not RECEIPT_ID_RE.fullmatch(receipt_id):

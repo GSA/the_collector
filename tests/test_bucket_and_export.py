@@ -21,6 +21,7 @@ from collector.bucket import (
     validate_receipt,
 )
 from collector.config import ConfigError, load_atlassian_config, write_private_env_file
+from collector.changes import ack_consumer, list_changes, load_consumer_state
 from collector.export import export_cohort_inbox, export_jira_ticket, export_librarian_drop
 from collector.handling import detect_handling, guess_mime
 
@@ -395,6 +396,114 @@ class BucketAndExportTests(unittest.TestCase):
         os.chmod(env_file, 0o644)
         with self.assertRaises(ConfigError):
             load_atlassian_config(config_file=env_file, environ={})
+
+    def test_append_only_change_feed_and_consumer_cursors(self) -> None:
+        r1 = self.bucket.record(
+            connector="jira",
+            origin_kind="declared-remote",
+            system="jira",
+            instance="https://example.atlassian.net",
+            upstream_id="PROJ-10",
+            upstream_version="1",
+            locator="https://example.atlassian.net/browse/PROJ-10",
+            artifact_bytes=b'{"key":"PROJ-10","v":1}\n',
+            artifact_filename="PROJ-10.json",
+            artifact_mime="application/json",
+            handling=detect_handling(b"# PROJ-10 v1\n", mime="text/markdown"),
+            observed_at="2026-12-09T10:00:00Z",
+        )
+        # Re-observing identical receipt emits no duplicate change event.
+        r1_repeat = self.bucket.record(
+            connector="jira",
+            origin_kind="declared-remote",
+            system="jira",
+            instance="https://example.atlassian.net",
+            upstream_id="PROJ-10",
+            upstream_version="1",
+            locator="https://example.atlassian.net/browse/PROJ-10",
+            artifact_bytes=b'{"key":"PROJ-10","v":1}\n',
+            artifact_filename="PROJ-10.json",
+            artifact_mime="application/json",
+            handling=detect_handling(b"# PROJ-10 v1\n", mime="text/markdown"),
+            observed_at="2026-12-09T10:01:00Z",
+        )
+        self.assertFalse(r1_repeat.created)
+
+        # v2 is explicitly classified as trivial churn.
+        r2 = self.bucket.record(
+            connector="jira",
+            origin_kind="declared-remote",
+            system="jira",
+            instance="https://example.atlassian.net",
+            upstream_id="PROJ-10",
+            upstream_version="2",
+            locator="https://example.atlassian.net/browse/PROJ-10",
+            artifact_bytes=b'{"key":"PROJ-10","v":2,"rank":"0|i0001:"}\n',
+            artifact_filename="PROJ-10.json",
+            artifact_mime="application/json",
+            handling=detect_handling(b"# PROJ-10 v1\n", mime="text/markdown"),
+            metadata={"diff": {"classification": "trivial", "changed_fields": ["Rank"], "changed_sections": []}},
+            observed_at="2026-12-09T10:02:00Z",
+        )
+
+        # v3 omits diff classification -> standalone fallback treats update as material.
+        r3 = self.bucket.record(
+            connector="jira",
+            origin_kind="declared-remote",
+            system="jira",
+            instance="https://example.atlassian.net",
+            upstream_id="PROJ-10",
+            upstream_version="3",
+            locator="https://example.atlassian.net/browse/PROJ-10",
+            artifact_bytes=b'{"key":"PROJ-10","v":3,"summary":"Updated"}\n',
+            artifact_filename="PROJ-10.json",
+            artifact_mime="application/json",
+            handling=detect_handling(b"# PROJ-10 v3\n", mime="text/markdown"),
+            metadata={"diff": {"changed_fields": ["summary"], "changed_sections": ["overview"]}},
+            observed_at="2026-12-09T10:03:00Z",
+        )
+
+        all_events = list_changes(self.bucket)
+        self.assertEqual([e["seq"] for e in all_events], [1, 2, 3])
+        self.assertEqual([e["classification"] for e in all_events], ["initial", "trivial", "material"])
+        self.assertIsNone(all_events[0]["previous_receipt_id"])
+        self.assertEqual(all_events[0]["receipt_id"], r1.receipt["receipt_id"])
+        self.assertEqual(all_events[1]["previous_receipt_id"], r1.receipt["receipt_id"])
+        self.assertEqual(all_events[1]["receipt_id"], r2.receipt["receipt_id"])
+        self.assertEqual(all_events[1]["changed_fields"], ["Rank"])
+        self.assertEqual(all_events[2]["previous_receipt_id"], r2.receipt["receipt_id"])
+        self.assertEqual(all_events[2]["receipt_id"], r3.receipt["receipt_id"])
+        self.assertEqual(all_events[2]["changed_fields"], ["summary"])
+        self.assertEqual(all_events[2]["changed_sections"], ["overview"])
+
+        mat_events = list_changes(self.bucket, material_only=True)
+        self.assertEqual([e["seq"] for e in mat_events], [1, 3])
+
+        # Consumer cursors advance independently and idempotently.
+        self.assertEqual([e["seq"] for e in list_changes(self.bucket, consumer="falcon-librarian")], [1, 2, 3])
+        ack_lib = ack_consumer(self.bucket, "falcon-librarian", 1)
+        self.assertEqual(ack_lib["acked_seq"], 1)
+        self.assertEqual([e["seq"] for e in list_changes(self.bucket, consumer="falcon-librarian")], [2, 3])
+        self.assertEqual(
+            [e["seq"] for e in list_changes(self.bucket, consumer="falcon-librarian", material_only=True)],
+            [3],
+        )
+        # Second consumer is independent.
+        self.assertEqual([e["seq"] for e in list_changes(self.bucket, consumer="engineer")], [1, 2, 3])
+        ack_consumer(self.bucket, "engineer", 2)
+        self.assertEqual([e["seq"] for e in list_changes(self.bucket, consumer="engineer")], [3])
+
+        # Re-acking an earlier or equal seq is idempotent and does not regress acked_seq.
+        ack_again = ack_consumer(self.bucket, "engineer", 1)
+        self.assertEqual(ack_again["acked_seq"], 2)
+
+        # Invalid consumer name or out-of-range seq raises BucketError.
+        with self.assertRaises(BucketError):
+            load_consumer_state(self.bucket, "../escape")
+        with self.assertRaises(BucketError):
+            ack_consumer(self.bucket, "engineer", 99)
+        with self.assertRaises(BucketError):
+            ack_consumer(self.bucket, "engineer", -1)
 
 
 if __name__ == "__main__":

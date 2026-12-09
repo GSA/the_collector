@@ -9,6 +9,11 @@ APP_VERSION = "0.1.0"
 BUCKET_SCHEMA = "collector.bucket/v1"
 BUCKET_MANIFEST = "collector-bucket.json"
 RECEIPT_SCHEMA = "collector.receipt/v1"
+CHANGE_SCHEMA = "collector.change/v1"
+CONSUMER_SCHEMA = "collector.consumer/v1"
+
+DIFF_CLASSIFICATIONS = frozenset({"initial", "identical", "trivial", "material"})
+MATERIAL_CLASSIFICATIONS = frozenset({"initial", "material"})
 
 # Environment variable names (centralized here; modules never hard-code env names).
 ENV_CONFIG_DIR = "COLLECTOR_CONFIG_DIR"
