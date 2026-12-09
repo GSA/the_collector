@@ -99,11 +99,11 @@ def save_mail_setup(
     webapp_url: str,
     *,
     rclone_remote: str | None = None,
-    config_file: Path | None = None,
+    config_file: Path | str | None = None,
 ) -> Path:
     if not WEBAPP_URL_RE.fullmatch(webapp_url.strip()):
         raise EmailConnectorError("Gmail web-app URL must match https://script.google.com/.../exec")
-    dest = config_file or (primary_config_dir() / MAIL_ENV_FILENAMES[0])
+    dest = Path(config_file).expanduser() if config_file is not None else (primary_config_dir() / MAIL_ENV_FILENAMES[0])
     entries = {ENV_MAIL_WEBAPP_URL[0]: webapp_url.strip()}
     if rclone_remote:
         entries[ENV_MAIL_RCLONE_REMOTE[0]] = rclone_remote.strip()
