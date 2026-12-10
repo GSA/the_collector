@@ -11,8 +11,10 @@ and handling markings.
 - **Strictly read-only:** Connectors only read upstream sources (`GET` requests
   and `gmail.readonly`). They never edit, upload, relabel, or delete upstream
   records.
-- **Private by default:** Retained buckets and credential files enforce
-  owner-only permissions (`0700`/`0600`) and refuse paths tracked by Git.
+- **Private by default:** Retained buckets enforce owner-only permissions
+  (`0700`/`0600`) and refuse paths tracked by Git. Credential files enforce
+  owner-only (`0600`) permissions and should be stored outside Git repositories
+  (for example under `~/.config/the_collector/`).
 - **Honest provenance and noise filtering:** Incremental syncs track watermarks,
   preserve exact upstream versions (`null` when none exists), and classify each
   update as `material` (real content/status changes) or `trivial` (background
