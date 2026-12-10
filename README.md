@@ -1,34 +1,39 @@
 # The Collector
 
-The Collector (`GSA/the_collector`) is a stdlib-only Python (`>=3.14`) tool that
-centralizes read-only external source connectors and local dropbox intake into a
-private, content-addressed bucket emitting `collector.receipt/v1` provenance
-sidecars.
+The Collector copies records and files from your team's external tools (Jira,
+Confluence, Gmail, `.eml` mail exports, and local dropbox folders) into a
+private local bucket. Every item is stored once by SHA-256 hash alongside a
+provenance receipt (`collector.receipt/v1`) that records its origin, version,
+and handling markings.
 
-It separates Bronze source transport and raw byte retention from downstream
-Silver qualification, Gold cross-domain analysis, and coding execution:
+## Key guarantees
 
-- **The Collector (Bronze)** fetches read-only upstream sources (Gmail web app +
-  `.eml`, Atlassian Jira REST + RSS/XML exports, Atlassian Confluence REST
-  spaces/pages, local `human-dropbox` folders, and planned Google Drive /
-  ServiceNow connectors), stores immutable blobs by SHA-256 with `0700`/`0600`
-  permissions, records `collector.receipt/v1` provenance and CUI markings, and
-  stages deterministic local exports.
-- **[The Librarian](https://github.com/GSA/the_librarian) (Silver — Business
-  Context & Ontology)** performs offline extraction, standing-policy
-  qualification, normalized work-item/CMDB projections, evidence-backed
-  business-process ontologies, contradiction-driven claim corrections, and
-  confidence-qualified MCP retrieval to educate downstream agents.
-- **The Explorer (`GSA/the_explorer`, Silver — Code/Cloud + Gold)** indexes
-  read-only code mirrors and cloud wiring and correlates them with The Librarian
-  for dead-code archival, cross-repo refactors, and service consolidation.
-- **[The Engineer](https://github.com/GSA/the_engineer)** runs the local
-  agentic coding platform and consumes normalized Jira ticket renditions
-  (`collector export jira-ticket`) for human-approved Kata task decomposition.
+- **Strictly read-only:** Connectors only read upstream sources (`GET` requests
+  and `gmail.readonly`). They never edit, upload, relabel, or delete upstream
+  records.
+- **Private by default:** Retained buckets and credential files enforce
+  owner-only permissions (`0700`/`0600`) and refuse paths tracked by Git.
+- **Honest provenance and noise filtering:** Incremental syncs track watermarks,
+  preserve exact upstream versions (`null` when none exists), and classify each
+  update as `material` (real content/status changes) or `trivial` (background
+  churn) so downstream tools only re-process meaningful updates.
 
-## Requirements and Installation
+## How the tools fit together
 
-Requires Linux or macOS and **Python 3.14+** (no third-party runtime packages):
+The Collector is the **Bronze** acquisition layer in a four-product open-source
+suite:
+
+| Product | Layer | Role |
+| --- | --- | --- |
+| **The Collector** (`GSA/the_collector`) | **Bronze** | Read-only source connectors, immutable SHA-256 blob storage, `collector.receipt/v1` provenance, and local outbox staging |
+| [The Librarian](https://github.com/GSA/the_librarian) | **Silver (Business)** | Document extraction, standing-policy review, claim corrections, and source-cited MCP retrieval for agents |
+| **The Explorer** (`GSA/the_explorer`, planned) | **Silver (Code/Cloud) + Gold** | Read-only repository/cloud graph indexing correlated with Librarian business context |
+| [Engineer](https://github.com/GSA/the_engineer) | **Coding Platform** | Local AI workstation consuming normalized Jira exports (`collector export jira-ticket`) for Kata tasks |
+
+## Requirements and install
+
+Requires Linux or macOS and **Python 3.14+** (standard library only; zero
+third-party runtime dependencies):
 
 ```bash
 python3 -m venv .venv
@@ -36,12 +41,14 @@ python3 -m venv .venv
 .venv/bin/collector --help
 ```
 
-## Product vs. Instance Operating Model
+## Choose your setup
 
-Keep `~/the_collector` as a clean product checkout with zero retained data.
-For live collection, create a separate **instance clone** (for example
-`~/alpha-collector`) whose state, retained buckets, outboxes, and multi-project
-routing live entirely inside gitignored `.local/` and `config/*.local.json`:
+### Option A: Dedicated program instance with profiles (recommended)
+
+Keep a clean product clone if developing, and create a separate **instance
+clone** (for example `~/alpha-collector`) for live data. Instance state,
+buckets, watermarks, and outboxes stay inside gitignored `.local/` and
+`config/*.local.json`:
 
 ```bash
 git clone https://github.com/GSA/the_collector.git ~/alpha-collector
@@ -49,32 +56,27 @@ cd ~/alpha-collector
 python3 -m venv .venv
 .venv/bin/pip install -e .
 
-# Initialize .local/instance.json, config/profiles.local.json (0600),
-# and per-profile .local/bucket/<profile>/, .local/state/<profile>/,
-# .local/outbox/<profile>/, and .local/runbook/ (0700):
+# Create .local/instance.json, config/profiles.local.json (0600),
+# and per-profile .local/{bucket,state,outbox}/<profile>/ + .local/runbook/ (0700):
 .venv/bin/collector init-instance --instance-name alpha-collector
-.venv/bin/collector profile list
-.venv/bin/collector profile validate
 ```
 
-Edit `config/profiles.local.json` (mode `0600`, seeded from
-[`config/profiles.example.json`](config/profiles.example.json)) to declare each
+Edit `config/profiles.local.json` (seeded from
+[`config/profiles.example.json`](config/profiles.example.json)) to set each
 profile's `audience`, `handling` floor (`source_scope`, `cui`, `markings`),
 allowlisted `jira.allow_projects` and `confluence.allow_spaces`, and target
-consumer outboxes:
+consumer outboxes. Validate and sync:
 
 ```bash
-# Run profile-scoped collection and stage consumer outboxes:
-collector sync --profile alpha-program --export
+.venv/bin/collector profile list
+.venv/bin/collector profile validate
 
-# Or run individual commands scoped to a profile's allowlist, bucket, and outbox:
-collector --profile alpha-program jira collect --key ALPHA-101
-collector --profile alpha-program confluence collect --space ALPHA --max 50
-collector --profile alpha-program export librarian-drop
-collector --profile alpha-program bucket verify
+# Run allowlisted collection and stage downstream exports for a profile:
+.venv/bin/collector sync --profile alpha-program --export
+.venv/bin/collector --profile alpha-program bucket verify
 ```
 
-### Upgrading an Instance
+To upgrade an existing instance later:
 
 ```bash
 cd ~/alpha-collector
@@ -85,11 +87,11 @@ git pull --ff-only
 .venv/bin/collector --profile alpha-program bucket verify
 ```
 
-## Quick Start (Standalone Bucket)
+### Option B: Standalone single bucket
 
-### 1. Initialize and verify a private bucket
-
-Buckets refuse tracked Git paths and enforce `0700`/`0600` permissions:
+If you only need one local bucket without multi-project profiles, point
+`COLLECTOR_BUCKET_DIR` outside any tracked Git path (or pass `--bucket` on
+commands):
 
 ```bash
 export COLLECTOR_BUCKET_DIR="$HOME/.local/share/the_collector/bucket"
@@ -97,10 +99,15 @@ collector bucket init --bucket "$COLLECTOR_BUCKET_DIR"
 collector bucket verify
 ```
 
-### 2. Local file dropbox (`human-dropbox`)
+## Connectors
 
-Scans regular files without following symlinks, skips OS/browser noise such as
-`:Zone.Identifier` streams and partial downloads, detects CUI banners, and
+Pass `--profile <name>` before the subcommand when running inside a profile
+instance (for example `collector --profile alpha-program jira ...`).
+
+### 1. Local file dropbox (`collector dropbox`)
+
+Scans regular files without following symlinks, skips browser/OS noise
+(`:Zone.Identifier`, `.DS_Store`, partial downloads), detects CUI banners, and
 automatically extracts normalized ticket renditions from single-issue Jira XML
 exports:
 
@@ -109,26 +116,10 @@ collector dropbox scan ~/dropbox-inbox
 collector bucket list --latest-only
 ```
 
-### 3. Read-only Gmail web app and `.eml` files
+### 2. Atlassian Jira and Confluence (`collector jira`, `collector confluence`)
 
-Deploy [`integrations/gmail/gmail-webapp.gs`](integrations/gmail/gmail-webapp.gs)
-and [`integrations/gmail/appsscript.json`](integrations/gmail/appsscript.json)
-(`gmail.readonly`, *Execute as: Me*, *Who has access: Only myself*):
-
-```bash
-collector email setup "https://script.google.com/macros/s/.../exec" --rclone-remote my-google-remote
-collector email whoami
-collector email search "newer_than:7d" --max 10
-collector email collect --query "label:important newer_than:7d"
-
-# Local RFC 5322 .eml files (with MIME attachment extraction):
-collector email eml-list ~/mail-inbox
-collector email eml-collect ~/mail-inbox
-```
-
-### 4. Read-only Atlassian Jira and Confluence
-
-Configure `~/.config/the_collector/atlassian.env` (`chmod 600`):
+Create `~/.config/the_collector/atlassian.env` with owner-only permissions
+(`chmod 600`):
 
 ```ini
 COLLECTOR_ATLASSIAN_BASE=https://example.atlassian.net
@@ -137,47 +128,72 @@ COLLECTOR_ATLASSIAN_TOKEN=your-api-token
 ```
 
 ```bash
-# Jira (REST v3 JQL search + REST v2 issue & attachment retention + XML intake)
+# Jira (JQL search, issue + attachment retention, or offline XML export intake)
 collector jira whoami
 collector jira search "project = PROJ ORDER BY updated DESC" --max 20
 collector jira collect --key PROJ-101 --key PROJ-102
 collector jira collect --jql "project = PROJ" --incremental
 collector jira collect-xml ~/exports/PROJ-101.xml
 
-# Confluence (canonical numeric page_id + version.number retention)
+# Confluence (numeric page_id + version.number retention with attachments)
 collector confluence spaces
 collector confluence search 'space = "ENG" AND type = page'
 collector confluence collect --space ENG --max 50 --incremental
 
-# Inspect persisted per-scope watermarks and sync lag:
+# Check per-scope sync watermarks and lag:
 collector status
 ```
 
-### 5. Inspect change feed and stage local exports for The Librarian and The Engineer
+### 3. Gmail web app and `.eml` files (`collector email`)
+
+For live Gmail access, deploy
+[`integrations/gmail/gmail-webapp.gs`](integrations/gmail/gmail-webapp.gs) and
+[`integrations/gmail/appsscript.json`](integrations/gmail/appsscript.json) in
+Google Apps Script (`gmail.readonly`, *Execute as: Me*, *Who has access: Only
+myself*):
 
 ```bash
-# Inspect append-only change events and acknowledge consumer cursors:
-collector changes list --consumer falcon-librarian --material-only --json
-collector changes ack --consumer falcon-librarian --seq 12
+collector email setup "https://script.google.com/macros/s/.../exec" --rclone-remote my-google-remote
+collector email whoami
+collector email search "newer_than:7d" --max 10
+collector email collect --query "label:important newer_than:7d"
 
-# Marked .librarian-drop directory with v1 .submission.json descriptors and correction_of chaining:
-collector export librarian-drop --out ~/.local/share/the_collector/drop --consumer falcon-librarian --material-only
+# Local RFC 5322 .eml files (extracts body and MIME attachments):
+collector email eml-list ~/mail-inbox
+collector email eml-collect ~/mail-inbox
+```
 
-# Cohort --inbox tree for `python -m tools.intake.cohort`:
-collector export cohort-inbox --out ~/.local/share/the_collector/cohort-inbox --consumer falcon-librarian --material-only
+## Exporting to The Librarian and Engineer
 
-# Normalized Jira ticket JSON + receipt (single receipt or incremental consumer batch) for The Engineer:
-collector export jira-ticket --receipt rcpt-0123456789abcdef01234567 --out ~/.local/share/the_collector/ticket
+Inspect the append-only change feed or stage deterministic local handoff
+directories for downstream consumers (`--material-only` skips trivial upstream
+churn):
+
+| Export command | Consumer | Output |
+| --- | --- | --- |
+| `collector export librarian-drop` | The Librarian (`drop-submit`) | Marked `.librarian-drop` folder with `.submission.json` v1 descriptors and `correction_of` revision chains |
+| `collector export cohort-inbox` | The Librarian (`cohort qualify`) | Deterministic `<system>/<upstream_id>/<filename>` folder tree |
+| `collector export jira-ticket` | Engineer (Jira-to-Kata) | Normalized ticket JSON + provenance receipt (and `previous-receipt.json` on updates) |
+
+```bash
+# Review and acknowledge consumer change-feed cursors:
+collector changes list --consumer alpha-librarian --material-only --json
+collector changes ack --consumer alpha-librarian --seq 12
+
+# Stage exports:
+collector export librarian-drop --out ~/.local/share/the_collector/drop --consumer alpha-librarian --material-only
+collector export cohort-inbox --out ~/.local/share/the_collector/cohort-inbox --consumer alpha-librarian --material-only
 collector export jira-ticket --consumer engineer --material-only --out ~/.local/share/the_collector/tickets
 ```
 
-## Architecture and Schema
+## Architecture and schemas
 
-- Architecture and authority boundary: [`docs/design/architecture.md`](docs/design/architecture.md)
-- Receipt JSON Schema: [`schemas/collector-receipt-v1.schema.json`](schemas/collector-receipt-v1.schema.json)
-- Diff & Materiality JSON Schema: [`schemas/collector-diff-v1.schema.json`](schemas/collector-diff-v1.schema.json)
+- Architecture and authority boundaries: [`docs/design/architecture.md`](docs/design/architecture.md)
+- Provenance receipt schema: [`schemas/collector-receipt-v1.schema.json`](schemas/collector-receipt-v1.schema.json)
+- Diff and materiality schema: [`schemas/collector-diff-v1.schema.json`](schemas/collector-diff-v1.schema.json)
+- Contributing guide: [`CONTRIBUTING.md`](CONTRIBUTING.md)
 
-## Development Checks
+## Development checks
 
 ```bash
 ruff check src tests
@@ -186,4 +202,7 @@ python3 -X dev -W error::ResourceWarning -m unittest discover -s tests -p 'test_
 
 ## License
 
-Public domain worldwide under [CC0 1.0 Universal](LICENSE.md).
+This project is in the public domain within the United States, and copyright
+and related rights in the work worldwide are waived through the
+[CC0 1.0 Universal public domain dedication](LICENSE.md). See
+[CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
