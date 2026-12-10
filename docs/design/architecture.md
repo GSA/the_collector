@@ -24,12 +24,24 @@ own authority boundaries:
     `--inbox` cohort trees) and **The Engineer** (`normalized-ticket` JSON
     renditions for Jira-to-Kata decomposition).
 
-- **The Librarian (`GSA/the_librarian`)** owns:
+- **The Librarian (`GSA/the_librarian`, Silver — Business Context & Ontology)** owns:
   - Offline format extraction (Docling, LibreOffice sandbox, native text/MIME),
-    standing-policy model review, append-only claim corrections, selection
-    manifests, and confidence-qualified MCP retrieval (`the-librarian`).
+    standing-policy model review, structured work-item and CMDB Silver
+    projections, evidence-backed business-process/domain ontologies,
+    append-only and contradiction-driven claim corrections, selection manifests,
+    and confidence-qualified MCP retrieval (`the-librarian`) educating
+    downstream agents.
   - A `collector.receipt/v1` receipt proves **retained bytes and observed
     origin** only; it never asserts Librarian qualification or review.
+
+- **The Explorer (`GSA/the_explorer`, Silver — Code/Cloud + Gold)** owns:
+  - Read-only repository/AST/SCIP and cloud-wiring indexing plus cross-domain
+    Gold correlation (joining code/cloud reality with The Librarian's Silver
+    business/CMDB context for archival, refactoring, and service consolidation).
+
+- **The Engineer (`GSA/the_engineer`)** owns:
+  - Persistent local agentic coding orchestration (Forge, Kata, Pi/USAi,
+    Superpowers, roborev, AgentsView).
 
 ## 2. Dual Product/Instance Structure and Multi-Project Profiles
 

@@ -5,20 +5,26 @@ centralizes read-only external source connectors and local dropbox intake into a
 private, content-addressed bucket emitting `collector.receipt/v1` provenance
 sidecars.
 
-It separates external transport and raw byte retention from downstream indexing
-and execution:
+It separates Bronze source transport and raw byte retention from downstream
+Silver qualification, Gold cross-domain analysis, and coding execution:
 
-- **The Collector** fetches read-only upstream sources (Gmail web app + `.eml`,
-  Atlassian Jira REST + RSS/XML exports, Atlassian Confluence REST spaces/pages,
-  and local `human-dropbox` folders), stores immutable blobs by SHA-256 with
-  `0700`/`0600` permissions, records `collector.receipt/v1` provenance and CUI
-  markings, and stages local `.librarian-drop` or cohort exports.
-- **[The Librarian](https://github.com/GSA/the_librarian)** performs offline
-  extraction, standing-policy model qualification, claim corrections, and
-  confidence-qualified MCP retrieval.
-- **[The Engineer](https://github.com/GSA/the_engineer)** consumes normalized
-  Jira ticket renditions (`collector export jira-ticket`) for human-approved
-  Kata task decomposition.
+- **The Collector (Bronze)** fetches read-only upstream sources (Gmail web app +
+  `.eml`, Atlassian Jira REST + RSS/XML exports, Atlassian Confluence REST
+  spaces/pages, local `human-dropbox` folders, and planned Google Drive /
+  ServiceNow connectors), stores immutable blobs by SHA-256 with `0700`/`0600`
+  permissions, records `collector.receipt/v1` provenance and CUI markings, and
+  stages deterministic local exports.
+- **[The Librarian](https://github.com/GSA/the_librarian) (Silver — Business
+  Context & Ontology)** performs offline extraction, standing-policy
+  qualification, normalized work-item/CMDB projections, evidence-backed
+  business-process ontologies, contradiction-driven claim corrections, and
+  confidence-qualified MCP retrieval to educate downstream agents.
+- **The Explorer (`GSA/the_explorer`, Silver — Code/Cloud + Gold)** indexes
+  read-only code mirrors and cloud wiring and correlates them with The Librarian
+  for dead-code archival, cross-repo refactors, and service consolidation.
+- **[The Engineer](https://github.com/GSA/the_engineer)** runs the local
+  agentic coding platform and consumes normalized Jira ticket renditions
+  (`collector export jira-ticket`) for human-approved Kata task decomposition.
 
 ## Requirements and Installation
 
