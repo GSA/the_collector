@@ -161,6 +161,29 @@ locations tracked by Git:
      protected and always classify as `material` even if listed in a profile's
      trivial-field allowlist.
 
+### Off-Host Backup (`collector.backup/v1`)
+
+`src/collector/backup.py` backs up a bucket without mutating
+`collector.bucket/v1`:
+
+1. `collector bucket backup --remote <dir|s3://bucket/prefix>` reads
+   `index/`, `state/`, receipts and blobs under the bucket lock, verifies every
+   blob against its SHA-256 name, and stores objects put-if-absent
+   (`blobs/sha256/..`, `receipts/..`, `snapshot-files/sha256/..`). The remote
+   interface has no delete or overwrite operation.
+2. It then writes `snapshots/<snapshot_id>/manifest.sha256` and, last,
+   `manifest.json` (`blobs`, `receipts`, `files` with SHA-256 digests, plus
+   `profile`). Only snapshots with a manifest are restorable.
+3. `collector bucket restore-verify` rebuilds a snapshot in an empty private
+   directory, rejects any object that fails its digest, then runs
+   `CollectorBucket.verify()`, cross-checks index history and the change feed
+   against receipts, rejects cursors from other profiles, and audits `0700`/`0600`
+   modes. Failure removes the partial restore.
+
+A remote prefix records its profile in `collector-backup.json` and rejects other
+profiles. S3 retention controls (versioning, Object Lock, SSE-KMS, IAM) are
+operator-configured; see the README.
+
 ## 4. Provenance Contract (`collector.receipt/v1`)
 
 Defined formally in [`schemas/collector-receipt-v1.schema.json`](../../schemas/collector-receipt-v1.schema.json):
