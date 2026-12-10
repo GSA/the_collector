@@ -534,7 +534,9 @@ class CollectorBucket:
         receipt_path = self._safe_subpath("receipts", f"{receipt_id}.json")
         if receipt_path.exists():
             existing = validate_receipt(json.loads(receipt_path.read_text(encoding="utf-8")))
-            diff = self._update_upstream_index(existing, policy=active_policy)
+            with self.lock():
+                diff = self._update_upstream_index(existing, policy=active_policy)
+                self._note_in_catalog(existing)
             return StoredReceipt(receipt=existing, receipt_path=receipt_path, created=False, diff=diff)
 
         receipt = validate_receipt(
@@ -552,8 +554,16 @@ class CollectorBucket:
             }
         )
         write_private_bytes(receipt_path, canonical_json_bytes(receipt))
-        diff = self._update_upstream_index(receipt, policy=active_policy)
+        with self.lock():
+            diff = self._update_upstream_index(receipt, policy=active_policy)
+            self._note_in_catalog(receipt)
         return StoredReceipt(receipt=receipt, receipt_path=receipt_path, created=True, diff=diff)
+
+    def _note_in_catalog(self, receipt: dict[str, Any]) -> None:
+        """Keep an existing derived lookup catalog current; never creates one."""
+        from collector.catalog import Catalog
+
+        Catalog(self).note_receipt(receipt)
 
     def _update_upstream_index(
         self,

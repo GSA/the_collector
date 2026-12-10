@@ -25,6 +25,7 @@ from collector.backup import (
     restore_verify,
 )
 from collector.bucket import CollectorBucket
+from collector.catalog import Catalog
 from collector.changes import ack_consumer, list_changes
 from collector.cli import run
 from collector.cursors import CursorStore, ScopeCursor
@@ -103,6 +104,16 @@ class BackupRestoreTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(path.lstat().st_mode), want, path)
         # The lock file is machine-local and never backed up.
         self.assertNotIn(".bucket.lock", {p.name for p in (self.remote_dir / "snapshot-files").rglob("*")})
+
+    def test_backup_excludes_disposable_lookup_catalog(self) -> None:
+        Catalog(self.bucket).reindex()
+        result = backup_bucket(self.bucket, self.remote)
+        manifest = json.loads(self.remote.get(f"snapshots/{result['snapshot_id']}/manifest.json"))
+        self.assertNotIn("catalog.sqlite", json.dumps(manifest))
+        restored = self.root / "restore"
+        report = restore_verify(self.remote, restored, expected_manifest_sha256=result["manifest_sha256"])
+        self.assertEqual(report["status"], "verified")
+        self.assertFalse((restored / "index" / "catalog.sqlite").exists())
 
     def test_local_loss_never_propagates_and_old_snapshot_still_restores(self) -> None:
         first = backup_bucket(self.bucket, self.remote)

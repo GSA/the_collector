@@ -101,6 +101,31 @@ collector bucket init --bucket "$COLLECTOR_BUCKET_DIR"
 collector bucket verify
 ```
 
+### Fast lookups over large buckets (optional)
+
+`collector bucket query` answers filter questions from a disposable SQLite
+catalog at `index/catalog.sqlite` (Python stdlib `sqlite3`, mode `0600`)
+instead of reading every receipt file. The catalog is a cache. `blobs/sha256/`
+and `receipts/` stay the only source of truth, and `collector bucket verify`
+still re-hashes every blob and receipt on disk and never reads the catalog.
+
+```bash
+collector bucket reindex                       # build or rebuild from receipts/
+collector bucket query --connector jira --latest-only
+collector bucket query --cui --since 2026-01-01T00:00:00Z --until 2026-02-01T00:00:00Z
+collector bucket query --upstream-id PROJ-1 --scan-completeness partial
+collector bucket query --marking "CUI//SP-PRVCY" --source-scope internal
+collector bucket check-index                   # exit 1 when catalog and receipts/ differ
+```
+
+The catalog stores the last `changes.jsonl` `seq` it covers. Recording a
+receipt updates an existing catalog; recording never creates one. `query`
+rebuilds a missing, corrupt, or stale catalog (use `--no-rebuild` to fail
+instead). Off-host backups skip the catalog; run `bucket reindex` after a
+restore. Deleting `index/catalog.sqlite` and running `bucket reindex`
+reproduces the same results. `PYTHONPATH=src python3 scripts/bench_catalog.py`
+compares scan and catalog timing on a synthetic bucket.
+
 ## Containers (Docker, Kubernetes, AWS ECS)
 
 [`Containerfile`](Containerfile) builds a generic, stdlib-only image that runs as a
