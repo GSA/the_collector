@@ -16,13 +16,14 @@ from typing import Any
 
 from collector.constants import (
     BUCKET_MANIFEST,
+    BUCKET_SCHEMA,
     COLLECTOR_ID_RE,
+    CONNECTORS,
     FEDERATION_CONNECTOR,
     MAX_FEDERATION_DEPTH_LIMIT,
-    PEER_MODES,
-    BUCKET_SCHEMA,
-    CONNECTORS,
     ORIGIN_KINDS,
+    PEER_MODES,
+    PUBLISHED_MANIFEST_RELATIVE,
     RECEIPT_ID_RE,
     RECEIPT_SCHEMA,
     RENDITION_ROLES,
@@ -431,7 +432,8 @@ def validate_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
             raise BucketError(f"Invalid federation.mode: {fed['mode']!r}")
         if fed["origin_connector"] not in CONNECTORS - {FEDERATION_CONNECTOR}:
             raise BucketError(f"Invalid federation.origin_connector: {fed['origin_connector']!r}")
-        refs_retained = [blob_is_retained(r) for r in (receipt["artifact"], *receipt["renditions"], *receipt["attachments"])]
+        all_refs = (receipt["artifact"], *receipt["renditions"], *receipt["attachments"])
+        refs_retained = [blob_is_retained(r) for r in all_refs]
         if fed["mode"] == "reference" and any(refs_retained):
             raise BucketError("reference receipts must mark every blob reference retained=false")
         if fed["mode"] == "mirror" and not all(refs_retained):
@@ -475,6 +477,10 @@ class CollectorBucket:
     @property
     def upstream_index_dir(self) -> Path:
         return self.root / "index" / "by-upstream"
+
+    @property
+    def published_manifest_path(self) -> Path:
+        return self.root / PUBLISHED_MANIFEST_RELATIVE
 
     @property
     def changes_path(self) -> Path:
@@ -675,9 +681,9 @@ class CollectorBucket:
         if receipt_path.exists():
             existing = validate_receipt(json.loads(receipt_path.read_text(encoding="utf-8")))
             if federation is not None:
-                # Re-pulling an peer revision that is already the latest must not append feed events.
+                # Re-pulling an peer revision that is already indexed must not append feed events or move `latest`.
                 entry = self.get_upstream_index(receipt_upstream_key(existing))
-                if entry is not None and entry.get("latest_receipt_id") == receipt_id:
+                if entry is not None and any(h["receipt_id"] == receipt_id for h in entry["history"]):
                     return StoredReceipt(receipt=existing, receipt_path=receipt_path, created=False, diff=None)
             diff = self._update_upstream_index(existing, policy=policy)
             return StoredReceipt(receipt=existing, receipt_path=receipt_path, created=False, diff=diff)

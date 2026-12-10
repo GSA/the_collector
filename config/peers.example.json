@@ -1,0 +1,12 @@
+{
+  "schema": "collector.peers/v1",
+  "max_depth": 4,
+  "accept_audiences": [],
+  "peers": {
+    "leaf-a": {
+      "collector_id": "coll-000000000000000000000001",
+      "locator": "../leaf-a-collector/.local/bucket/leaf-a",
+      "mode": "reference"
+    }
+  }
+}

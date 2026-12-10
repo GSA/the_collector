@@ -171,7 +171,7 @@ Defined formally in [`schemas/collector-receipt-v1.schema.json`](../../schemas/c
 | `receipt_id` | Deterministic `rcpt-<24-hex>` identifier over origin + content digests. |
 | `observed_at` | UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SSZ`) of first observation for this receipt. |
 | `scan_completeness` | `"complete"` when primary payload and all declared attachments succeeded; `"partial"` when any attachment or child fetch failed (recorded in `metadata.errors`). |
-| `origin.connector` | `"human-dropbox"`, `"gmail"`, `"eml"`, `"jira"`, or `"confluence"`. |
+| `origin.connector` | `"human-dropbox"`, `"gmail"`, `"eml"`, `"jira"`, `"confluence"`, or `"collector"` (federated item recorded from a peer; see section 7). |
 | `origin.kind` | Matches Librarian intake origin kinds: `"declared-remote"`, `"local-path"`, or `"operator-supplied"`. |
 | `origin.system` | Logical source namespace (for example `"human-dropbox"`, `"gmail"`, `"jira"`, `"confluence"`). |
 | `origin.instance` | Canonical base URL or mailbox identifier for remote sources; `null` for local files. |
@@ -181,6 +181,7 @@ Defined formally in [`schemas/collector-receipt-v1.schema.json`](../../schemas/c
 | `artifact` | Primary retained bytes (`sha256`, `byte_length`, `mime`, `filename`, `blob_path`). |
 | `renditions` | Optional collector-generated companion representations (`markdown`, `storage-xhtml`, `normalized-ticket`, `plain-text`), each content-addressed by `sha256`. |
 | `attachments` | Content-addressed upstream attachments (`attachment_id`, `filename`, `mime`, `sha256`, `byte_length`, `blob_path`). |
+| `via`, `federation` | Present only when `origin.connector` is `"collector"`: the provenance chain and `{mode, origin_connector}` (section 7). |
 | `handling` | `cui` boolean, explicit/detected `markings` list, `detected_banner`, and `source_scope` (`"restricted"` default, `"internal"`, or `"public"`). |
 
 ## 5. Connector Contracts
@@ -241,3 +242,102 @@ Defined formally in [`schemas/collector-receipt-v1.schema.json`](../../schemas/c
   Exports retained `normalized-ticket` JSON + provenance receipt (and
   `previous-receipt.json` when superseding a prior revision) for Engineer's
   Jira-to-Kata decomposition and staleness workflows.
+
+## 7. Federation: Collectors as Read-Only Sources of Other Collectors
+
+A collector can compose from other collectors. A product-level collector holds
+its own sources; a program-level collector peers with several product
+collectors and tracks everything beneath them without re-collecting every
+upstream. A collector does not need every byte. It must be able to **discover,
+record, and share references** to items other collectors hold.
+
+```text
+leaf-a ─┐
+        ├─> product-a ──> program-x        (each arrow: parent pulls the child's change feed)
+leaf-b ─┘
+```
+
+The shipped transport is a **shared filesystem**: a peer is another collector
+bucket the parent can read. Remote (HTTP/MCP) transports are future work.
+
+### Identity and self-description (`collector.manifest/v1`)
+
+- Each bucket carries a stable `collector_id` (`coll-<24-hex>`) in
+  `collector-bucket.json`, assigned on first use.
+- `collector manifest [--profile P] [--json]` writes
+  [`index/manifest.json`](../../schemas/collector-manifest-v1.schema.json) into
+  the bucket and prints it. The manifest declares identity, profile `audience`
+  and handling floor, scope (systems, instances, Jira projects, Confluence
+  spaces), bucket statistics, the latest change-feed `seq`, federation `depth`,
+  reachable `collector_id`s, and declared peers. It never contains blob bytes
+  or credentials. `collector sync` republishes it.
+
+### Peer registry (`collector.peers/v1`)
+
+`config/peers.<profile>.local.json` (`0600`, gitignored by `config/*.local.json`;
+see `config/peers.example.json`) declares peers by name:
+
+| Field | Meaning |
+| --- | --- |
+| `collector_id` | The peer's expected identity; a mismatch fails closed. |
+| `locator` | Peer bucket path (relative to the instance root). Gets the same symlink, `..`, permission (`0700`), Git-tracking, and overlap checks as buckets. |
+| `mode` | `reference` (default): record identity and locators only. `mirror`: copy SHA-256-verified bytes. |
+
+Top-level `max_depth` (1-32, default 8) bounds peer traversal and `via` chains.
+`accept_audiences` lists extra peer audiences this profile accepts.
+
+Commands: `collector peers list | show NAME | validate | probe`.
+`validate` and `sync` reject a configuration unless every peer:
+
+1. is not this collector and does not federate from it (**cycle detection**,
+   including transitive peers via `reachable_collector_ids`);
+2. has a handling floor no stricter than this profile's (`source_scope`, `cui`,
+   `markings`) and an accepted audience (**never downgrades**, fails closed);
+3. keeps federation depth within `max_depth`; and
+4. is a readable, correctly identified bucket with a published manifest.
+
+### Federated receipts (`origin.connector = "collector"`)
+
+`collector sync --profile P` (or `--connector collector`) pulls each peer's
+change feed with this collector's own cursor (`peer:<collector_id>` scope in
+`state/cursors.json`) and records each item as a `collector.receipt/v1` receipt:
+
+- `origin` keeps the original `kind`, `system`, `instance`, `upstream_id`,
+  `upstream_version`, and `locator`; only `origin.connector` becomes
+  `collector`. `federation.origin_connector` names the original connector.
+- `via: [{collector_id, receipt_id}, ...]` runs from the immediate peer (first)
+  back to the collector that first collected the item (last).
+- `federation.mode` is `reference` or `mirror`. Reference receipts mark every
+  blob reference `retained: false` and copy no bytes. Mirror receipts copy
+  bytes after SHA-256 and length verification against the peer's receipt;
+  tampered peer blobs are rejected and the cursor stops before them.
+- Items are keyed on original upstream identity (plus the original holder for
+  local-path items), so the same item arriving through two peers is one item.
+  `receipt_id` hashes the mode and original identity but never `via`.
+- A new upstream version arrives as a new receipt with `previous_receipt_id`,
+  a feed event, and a materiality classification. Mirror mode classifies with
+  `collector.diff/v1` against local bytes; reference mode carries the peer's
+  own classification. Re-syncing unchanged peers records nothing new.
+- Items inherit the stricter of this profile's handling floor and the item's.
+- Syncing is pull-only. It never writes into a peer's bucket or state.
+
+Because `read_blob` refuses non-retained references and `verify` skips them
+(reporting `blob_refs_unretained`), reference receipts never reach
+`librarian-drop`, `cohort-inbox`, or `jira-ticket` exports. Those exports skip
+them and report `skipped_unresolved_references`. Export from the retaining
+collector, or peer it in `mirror` mode.
+
+### Discovery and resolution
+
+- `collector locate QUERY` searches this bucket and every reachable peer
+  (each visited once, bounded by `max_depth`) by item key, receipt id, SHA-256,
+  or a text fragment of system, upstream id, locator, or filename. Each hit
+  names the holding collector, receipt id, `retained`, bucket locator, original
+  origin, handling, and `via`, even when the bytes are not local. All holders of
+  one item share an `item_key`.
+- `collector resolve RECEIPT_ID` walks `via` to the nearest collector that
+  retains the bytes and returns its receipt and blob path. It refuses cycles and
+  chains deeper than `max_depth`.
+
+`collector.receipt/v1` stays backward compatible: `via` and `federation` appear
+only on `connector = "collector"` receipts, and `retained` only as `false`.

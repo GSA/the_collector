@@ -24,6 +24,8 @@ PEERS_SCHEMA = "collector.peers/v1"
 PROFILES_LOCAL_RELATIVE = "config/profiles.local.json"
 PROFILES_EXAMPLE_RELATIVE = "config/profiles.example.json"
 # Gitignored by the existing `config/*.local.json` rule; one registry per profile.
+# Published self-description inside the bucket (read by parents; never carries credentials or bytes).
+PUBLISHED_MANIFEST_RELATIVE = "index/manifest.json"
 PEERS_LOCAL_TEMPLATE = "config/peers.{profile}.local.json"
 
 # Federation: connector label for receipts recorded from another collector instance.

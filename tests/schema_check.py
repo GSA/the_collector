@@ -38,6 +38,16 @@ def schema_errors(value: Any, schema: dict[str, Any], root: dict[str, Any] | Non
     if "$ref" in schema:
         return schema_errors(value, _resolve_ref(root, schema["$ref"]), root, path)
     errors: list[str] = []
+    for sub in schema.get("allOf", []):
+        errors.extend(schema_errors(value, sub, root, path))
+    if "anyOf" in schema and not any(not schema_errors(value, sub, root, path) for sub in schema["anyOf"]):
+        errors.append(f"{path}: matches none of anyOf")
+    if "not" in schema and not schema_errors(value, schema["not"], root, path):
+        errors.append(f"{path}: matches a forbidden 'not' schema")
+    if "if" in schema:
+        branch = "then" if not schema_errors(value, schema["if"], root, path) else "else"
+        if branch in schema:
+            errors.extend(schema_errors(value, schema[branch], root, path))
     if "const" in schema and value != schema["const"]:
         errors.append(f"{path}: expected const {schema['const']!r}")
     if "enum" in schema and value not in schema["enum"]:

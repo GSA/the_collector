@@ -40,6 +40,16 @@ from collector.connectors.email import (
 from collector.constants import APP_VERSION, DEFAULT_OVERLAP_SECONDS, ENV_DEFAULT_BUCKET, ENV_PROFILE
 from collector.cursors import CursorStore
 from collector.export import export_cohort_inbox, export_jira_ticket, export_librarian_drop
+from collector.federation import (
+    FederationError,
+    load_peer_registry,
+    locate,
+    probe_peers,
+    publish_manifest,
+    resolve,
+    sync_peers,
+    validate_peers,
+)
 from collector.instance import (
     ProfileConfig,
     init_instance,
@@ -338,7 +348,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument(
         "--connector",
         action="append",
-        choices=("dropbox", "email", "jira", "confluence"),
+        choices=("dropbox", "email", "jira", "confluence", "collector"),
         default=[],
         dest="connectors",
         help="Restrict sync to specific connector(s) (repeatable)",
@@ -360,6 +370,39 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Clock-skew safety overlap window in seconds (default: {DEFAULT_OVERLAP_SECONDS})",
     )
     p_sync.add_argument("--export", action="store_true", help="Stage configured consumer exports after collection")
+
+    # --- federation ---
+    p_manifest = sub.add_parser(
+        "manifest",
+        help="Publish and print this collector's collector.manifest/v1 self-description",
+    )
+    _add_profile_args(p_manifest)
+    p_manifest.add_argument("--json", action="store_true", dest="as_json", help="Emit the full manifest JSON")
+
+    p_peers = sub.add_parser("peers", help="Inspect and validate federated peer collectors (read-only)")
+    _add_profile_args(p_peers)
+    pe_sub = p_peers.add_subparsers(dest="action", required=True)
+    for name, text in (
+        ("list", "List declared peers"),
+        ("show", "Show one peer with its published manifest"),
+        ("validate", "Check locators, identity, handling floor, cycles, and depth"),
+        ("probe", "Report each peer's feed position and pending events"),
+    ):
+        pe_parser = pe_sub.add_parser(name, help=text)
+        _add_profile_args(pe_parser)
+        if name == "show":
+            pe_parser.add_argument("peer_name", help="Peer name from the peers registry")
+
+    p_locate = sub.add_parser("locate", help="Find references to items across this collector and its peers")
+    _add_profile_args(p_locate)
+    p_locate.add_argument("query", help="Upstream item key, receipt id, SHA-256, or text fragment")
+    p_locate.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON (default)")
+    p_locate.add_argument("--max-depth", type=int, default=None, help="Limit peer traversal depth")
+
+    p_resolve = sub.add_parser("resolve", help="Walk a receipt's via chain to the collector that retains the bytes")
+    _add_profile_args(p_resolve)
+    p_resolve.add_argument("receipt_id", help="Receipt ID (rcpt-...) in this collector")
+    p_resolve.add_argument("--max-depth", type=int, default=None, help="Limit via-chain depth")
 
     # --- bucket ---
     p_bucket = sub.add_parser("bucket", help="Initialize, inspect, and verify a collector bucket")
@@ -589,7 +632,7 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
     bucket = CollectorBucket(profile.bucket_dir)
     bucket.initialize()
 
-    requested = set(args.connectors or ("dropbox", "email", "jira", "confluence"))
+    requested = set(args.connectors or ("dropbox", "email", "jira", "confluence", "collector"))
     cui, markings, source_scope = merge_handling_floor(profile)
     include_attachments = not args.no_attachments
 
@@ -601,6 +644,7 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
         "email": [],
         "jira": [],
         "confluence": [],
+        "collector": [],
         "exports": [],
     }
 
@@ -690,6 +734,13 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
                 _stored_receipt_rows(stored_conf, id_field="page_id", include_version=True)
             )
 
+    registry = load_peer_registry(profile)
+    if "collector" in requested and registry.peers:
+        summary["collector"] = sync_peers(bucket, profile, registry=registry)["peers"]
+    else:
+        # Keep the published self-description current so parents can read it (also validates peers).
+        publish_manifest(bucket, profile, registry)
+
     if args.export:
         for consumer in profile.consumers:
             if consumer.kind == "librarian-drop":
@@ -709,6 +760,63 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
             summary["exports"].append({"consumer": consumer.name, "kind": consumer.kind, **exp_res})
 
     return summary
+
+
+def _run_federation_command(args: argparse.Namespace) -> None:
+    profile = _resolve_active_profile(args, required=True)
+    assert profile is not None
+    bucket = CollectorBucket(profile.bucket_dir)
+    bucket.initialize()
+    registry = load_peer_registry(profile)
+
+    if args.domain == "manifest":
+        doc = publish_manifest(bucket, profile, registry)
+        if args.as_json:
+            _print_json(doc)
+        else:
+            print(
+                f"collector_id={doc['collector_id']} profile={doc['profile']} audience={doc['audience']} "
+                f"receipts={doc['bucket']['receipts']} latest_seq={doc['change_feed']['latest_seq']} "
+                f"peers={len(doc['peers'])}"
+            )
+    elif args.domain == "peers":
+        if args.action == "list":
+            _print_json(
+                [
+                    {"name": p.name, "collector_id": p.collector_id, "mode": p.mode, "locator": str(p.locator)}
+                    for p in registry.peers
+                ]
+            )
+        elif args.action == "show":
+            states = {s.peer.name: s for s in validate_peers(profile, registry, bucket.collector_id())}
+            if args.peer_name not in states:
+                raise FederationError(f"Unknown peer: {args.peer_name!r}")
+            st = states[args.peer_name]
+            _print_json(
+                {
+                    "name": st.peer.name,
+                    "collector_id": st.peer.collector_id,
+                    "mode": st.peer.mode,
+                    "locator": str(st.peer.locator),
+                    "manifest": st.manifest,
+                }
+            )
+        elif args.action == "validate":
+            states_list = validate_peers(profile, registry, bucket.collector_id())
+            _print_json(
+                {
+                    "status": "valid",
+                    "collector_id": bucket.collector_id(),
+                    "max_depth": registry.max_depth,
+                    "peers": [s.peer.name for s in states_list],
+                }
+            )
+        elif args.action == "probe":
+            _print_json(probe_peers(bucket, profile, registry))
+    elif args.domain == "locate":
+        _print_json(locate(bucket, profile, args.query, registry=registry, max_depth=args.max_depth))
+    elif args.domain == "resolve":
+        _print_json(resolve(bucket, profile, args.receipt_id, registry=registry, max_depth=args.max_depth))
 
 
 def run(argv: list[str] | None = None) -> int:
@@ -769,6 +877,10 @@ def run(argv: list[str] | None = None) -> int:
 
         if args.domain == "sync":
             _print_json(_run_profile_sync(args))
+            return 0
+
+        if args.domain in {"manifest", "peers", "locate", "resolve"}:
+            _run_federation_command(args)
             return 0
 
         explicit_profile_name = (_effective_profile_name(args) or os.environ.get(ENV_PROFILE, "")).strip() or None
