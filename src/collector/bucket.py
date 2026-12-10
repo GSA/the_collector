@@ -523,18 +523,43 @@ class CollectorBucket:
             "upstream_version": upstream_version,
             "locator": locator,
         }
+        return self._persist_receipt(
+            origin=origin,
+            artifact_ref=artifact_ref,
+            renditions=stored_renditions,
+            attachments=stored_attachments,
+            handling=norm_handling,
+            metadata=metadata,
+            scan_completeness=scan_completeness,
+            observed_at=observed_at,
+            policy=active_policy,
+        )
+
+    def _persist_receipt(
+        self,
+        *,
+        origin: dict[str, Any],
+        artifact_ref: dict[str, Any],
+        renditions: list[dict[str, Any]],
+        attachments: list[dict[str, Any]],
+        handling: dict[str, Any],
+        metadata: dict[str, Any] | None,
+        scan_completeness: str,
+        observed_at: str | None,
+        policy: DiffPolicy,
+    ) -> StoredReceipt:
         receipt_id = compute_receipt_id(
             origin=origin,
             artifact_sha256=artifact_ref["sha256"],
-            renditions=stored_renditions,
-            attachments=stored_attachments,
+            renditions=renditions,
+            attachments=attachments,
             scan_completeness=scan_completeness,
-            handling=norm_handling,
+            handling=handling,
         )
         receipt_path = self._safe_subpath("receipts", f"{receipt_id}.json")
         if receipt_path.exists():
             existing = validate_receipt(json.loads(receipt_path.read_text(encoding="utf-8")))
-            diff = self._update_upstream_index(existing, policy=active_policy)
+            diff = self._update_upstream_index(existing, policy=policy)
             return StoredReceipt(receipt=existing, receipt_path=receipt_path, created=False, diff=diff)
 
         receipt = validate_receipt(
@@ -545,14 +570,14 @@ class CollectorBucket:
                 "scan_completeness": scan_completeness,
                 "origin": origin,
                 "artifact": artifact_ref,
-                "renditions": stored_renditions,
-                "attachments": stored_attachments,
-                "handling": norm_handling,
+                "renditions": renditions,
+                "attachments": attachments,
+                "handling": handling,
                 "metadata": dict(metadata or {}),
             }
         )
         write_private_bytes(receipt_path, canonical_json_bytes(receipt))
-        diff = self._update_upstream_index(receipt, policy=active_policy)
+        diff = self._update_upstream_index(receipt, policy=policy)
         return StoredReceipt(receipt=receipt, receipt_path=receipt_path, created=True, diff=diff)
 
     def _update_upstream_index(
