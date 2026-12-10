@@ -13,8 +13,9 @@ from collector.bucket import (
     CollectorBucket,
     assert_safe_storage_path,
     canonical_json_bytes,
-    compute_upstream_key,
     ensure_private_directory,
+    receipt_is_retained,
+    receipt_upstream_key,
     write_private_bytes,
 )
 from collector.changes import (
@@ -197,7 +198,7 @@ def export_librarian_drop(
             skipped += 1
             continue
 
-        upstream_key = compute_upstream_key(receipt["origin"])
+        upstream_key = receipt_upstream_key(receipt)
         prev_item_entry = tracked_items.get(upstream_key) if isinstance(tracked_items.get(upstream_key), dict) else {}
         prev_subs: dict[str, Any] = {}
         if isinstance(prev_item_entry.get("submissions"), dict):
@@ -345,7 +346,7 @@ def export_cohort_inbox(
         material_only=material_only,
     )
     for receipt in receipts:
-        id_tag = compute_upstream_key(receipt["origin"])[:12]
+        id_tag = receipt_upstream_key(receipt)[:12]
         if receipt["origin"]["kind"] == "local-path":
             # Preserve safe relative paths under system root for local-path dropboxes,
             # disambiguating with the upstream identity digest on file or directory collision.
@@ -392,7 +393,7 @@ def export_cohort_inbox(
     if consumer is not None and state is not None:
         tracked = dict(state.get("items") or {})
         for receipt in receipts:
-            ukey = compute_upstream_key(receipt["origin"])
+            ukey = receipt_upstream_key(receipt)
             prev_entry = tracked.get(ukey) if isinstance(tracked.get(ukey), dict) else {}
             merged = dict(prev_entry)
             merged.update(
@@ -468,7 +469,7 @@ def export_jira_ticket(
 
     if receipt_id is not None:
         receipt = bucket.get_receipt(receipt_id)
-        upstream_key = compute_upstream_key(receipt["origin"])
+        upstream_key = receipt_upstream_key(receipt)
         idx_path = bucket.upstream_index_dir / f"{upstream_key}.json"
         previous_receipt_id: str | None = None
         if idx_path.is_file():

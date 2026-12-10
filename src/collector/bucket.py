@@ -16,6 +16,10 @@ from typing import Any
 
 from collector.constants import (
     BUCKET_MANIFEST,
+    COLLECTOR_ID_RE,
+    FEDERATION_CONNECTOR,
+    MAX_FEDERATION_DEPTH_LIMIT,
+    PEER_MODES,
     BUCKET_SCHEMA,
     CONNECTORS,
     ORIGIN_KINDS,
@@ -193,6 +197,8 @@ def compute_receipt_id(
     attachments: list[dict[str, Any]],
     scan_completeness: str,
     handling: dict[str, Any],
+    federation: dict[str, Any] | None = None,
+    via: list[dict[str, str]] | None = None,
 ) -> str:
     norm_handling = _normalize_handling(handling)
     material = {
@@ -211,6 +217,14 @@ def compute_receipt_id(
         "attachments": [(a["attachment_id"], a["filename"], a["sha256"]) for a in attachments],
         "handling": norm_handling,
     }
+    if federation is not None:
+        # Federated receipts hash mode, original connector and (for identity-less local origins) the original
+        # holder. Intermediate hops are never hashed, so the same item arriving via two peers dedupes.
+        material["federation"] = {
+            "mode": federation["mode"],
+            "origin_connector": federation["origin_connector"],
+            "holder": _original_holder(origin, via),
+        }
     digest = sha256_hex(json.dumps(material, sort_keys=True, separators=(",", ":")).encode("utf-8"))
     return f"rcpt-{digest[:24]}"
 
@@ -227,10 +241,52 @@ def compute_upstream_key(origin: dict[str, Any]) -> str:
     return sha256_hex(raw)[:24]
 
 
+def _original_holder(origin: Mapping[str, Any], via: list[dict[str, str]] | None) -> str:
+    """Collector that first collected a federated item; only needed when the origin has no global identity."""
+    if origin["instance"] is None and via:
+        return via[-1]["collector_id"]
+    return ""
+
+
+def federated_item_key(origin_connector: str, origin: Mapping[str, Any], holder_collector_id: str) -> str:
+    """Stable key for an item across every collector that references it.
+
+    Items with a remote instance are globally identified. Local-path items are only unique per original
+    holder, so the holder collector joins the key.
+    """
+    holder = holder_collector_id if origin["instance"] is None else ""
+    raw = "\0".join(
+        [
+            FEDERATION_CONNECTOR,
+            origin_connector,
+            origin["system"],
+            origin["instance"] or "",
+            origin["upstream_id"],
+            holder,
+        ]
+    ).encode("utf-8")
+    return sha256_hex(raw)[:24]
+
+
+def receipt_upstream_key(receipt: Mapping[str, Any]) -> str:
+    """Return the upstream-index key for a receipt.
+
+    Federated receipts key on the original upstream identity (never the intermediate collector).
+    """
+    origin = receipt["origin"]
+    if origin["connector"] != FEDERATION_CONNECTOR:
+        return compute_upstream_key(dict(origin))
+    return federated_item_key(receipt["federation"]["origin_connector"], origin, receipt["via"][-1]["collector_id"])
+
+
 def _validate_blob_ref(ref: Any, *, allow_role: bool = False, allow_attachment_id: bool = False) -> None:
     if not isinstance(ref, dict):
         raise BucketError("Blob reference must be an object")
     expected_keys = {"sha256", "byte_length", "mime", "filename", "blob_path"}
+    if "retained" in ref:
+        expected_keys.add("retained")
+        if ref["retained"] is not False:
+            raise BucketError("blob reference 'retained' may only be present as false")
     if allow_role:
         expected_keys.add("role")
     if allow_attachment_id:
@@ -258,6 +314,34 @@ def _validate_blob_ref(ref: Any, *, allow_role: bool = False, allow_attachment_i
             raise BucketError(f"Invalid attachment_id: {att_id!r}")
 
 
+def blob_is_retained(ref: Mapping[str, Any]) -> bool:
+    """True when the blob bytes live in this bucket (reference receipts mark refs `retained: false`)."""
+    return ref.get("retained", True) is not False
+
+
+def receipt_is_retained(receipt: Mapping[str, Any]) -> bool:
+    """True when every blob the receipt references is stored locally."""
+    refs = (receipt["artifact"], *receipt["renditions"], *receipt["attachments"])
+    return all(blob_is_retained(ref) for ref in refs)
+
+
+def validate_via_chain(via: Any) -> list[dict[str, str]]:
+    if not isinstance(via, list) or not (1 <= len(via) <= MAX_FEDERATION_DEPTH_LIMIT):
+        raise BucketError("via must be a non-empty list of {collector_id, receipt_id} hops")
+    seen: set[str] = set()
+    for hop in via:
+        if not isinstance(hop, dict) or set(hop.keys()) != {"collector_id", "receipt_id"}:
+            raise BucketError(f"Invalid via hop: {hop!r}")
+        if not isinstance(hop["collector_id"], str) or not COLLECTOR_ID_RE.fullmatch(hop["collector_id"]):
+            raise BucketError(f"Invalid via collector_id: {hop['collector_id']!r}")
+        if not isinstance(hop["receipt_id"], str) or not RECEIPT_ID_RE.fullmatch(hop["receipt_id"]):
+            raise BucketError(f"Invalid via receipt_id: {hop['receipt_id']!r}")
+        if hop["collector_id"] in seen:
+            raise BucketError(f"via chain revisits collector {hop['collector_id']} (cycle)")
+        seen.add(hop["collector_id"])
+    return via
+
+
 def validate_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
     """Validate a collector.receipt/v1 dictionary against every contract invariant."""
     required = {
@@ -272,7 +356,8 @@ def validate_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
         "handling",
         "metadata",
     }
-    if not isinstance(receipt, dict) or set(receipt.keys()) != required:
+    optional = {"via", "federation"}
+    if not isinstance(receipt, dict) or not required <= set(receipt.keys()) <= (required | optional):
         raise BucketError(
             f"Receipt keys mismatch: {sorted(receipt.keys()) if isinstance(receipt, dict) else type(receipt)}"
         )
@@ -333,6 +418,26 @@ def validate_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
         raise BucketError(f"Invalid handling.source_scope: {handling['source_scope']!r}")
     if not isinstance(receipt["metadata"], dict):
         raise BucketError("metadata must be an object")
+
+    federated = origin["connector"] == FEDERATION_CONNECTOR
+    if federated != ("via" in receipt) or federated != ("federation" in receipt):
+        raise BucketError("Federated receipts (and only those) must carry both 'via' and 'federation'")
+    if federated:
+        validate_via_chain(receipt["via"])
+        fed = receipt["federation"]
+        if not isinstance(fed, dict) or set(fed.keys()) != {"mode", "origin_connector"}:
+            raise BucketError("Invalid federation object keys")
+        if fed["mode"] not in PEER_MODES:
+            raise BucketError(f"Invalid federation.mode: {fed['mode']!r}")
+        if fed["origin_connector"] not in CONNECTORS - {FEDERATION_CONNECTOR}:
+            raise BucketError(f"Invalid federation.origin_connector: {fed['origin_connector']!r}")
+        refs_retained = [blob_is_retained(r) for r in (receipt["artifact"], *receipt["renditions"], *receipt["attachments"])]
+        if fed["mode"] == "reference" and any(refs_retained):
+            raise BucketError("reference receipts must mark every blob reference retained=false")
+        if fed["mode"] == "mirror" and not all(refs_retained):
+            raise BucketError("mirror receipts must retain every blob locally")
+    elif not receipt_is_retained(receipt):
+        raise BucketError("Only federated reference receipts may carry non-retained blob references")
     return receipt
 
 
@@ -432,6 +537,7 @@ class CollectorBucket:
             manifest = {
                 "schema": BUCKET_SCHEMA,
                 "receipt_schema": RECEIPT_SCHEMA,
+                "collector_id": f"coll-{os.urandom(12).hex()}",
                 "created_at": utc_now_iso(),
             }
             write_private_bytes(manifest_file, canonical_json_bytes(manifest))
@@ -466,6 +572,11 @@ class CollectorBucket:
             allow_role="role" in blob_ref,
             allow_attachment_id="attachment_id" in blob_ref,
         )
+        if not blob_is_retained(blob_ref):
+            raise BucketError(
+                f"Blob {blob_ref['sha256']} is a reference held by another collector; "
+                "resolve it to the retaining collector first"
+            )
         abs_path = self._safe_subpath(*Path(blob_ref["blob_path"]).parts)
         if abs_path.is_symlink() or not abs_path.is_file():
             raise BucketError(f"Missing or unsafe blob path: {abs_path}")
@@ -547,6 +658,8 @@ class CollectorBucket:
         scan_completeness: str,
         observed_at: str | None,
         policy: DiffPolicy,
+        via: list[dict[str, str]] | None = None,
+        federation: dict[str, Any] | None = None,
     ) -> StoredReceipt:
         receipt_id = compute_receipt_id(
             origin=origin,
@@ -555,30 +668,100 @@ class CollectorBucket:
             attachments=attachments,
             scan_completeness=scan_completeness,
             handling=handling,
+            federation=federation,
+            via=via,
         )
         receipt_path = self._safe_subpath("receipts", f"{receipt_id}.json")
         if receipt_path.exists():
             existing = validate_receipt(json.loads(receipt_path.read_text(encoding="utf-8")))
+            if federation is not None:
+                # Re-pulling an peer revision that is already the latest must not append feed events.
+                entry = self.get_upstream_index(receipt_upstream_key(existing))
+                if entry is not None and entry.get("latest_receipt_id") == receipt_id:
+                    return StoredReceipt(receipt=existing, receipt_path=receipt_path, created=False, diff=None)
             diff = self._update_upstream_index(existing, policy=policy)
             return StoredReceipt(receipt=existing, receipt_path=receipt_path, created=False, diff=diff)
 
-        receipt = validate_receipt(
-            {
-                "schema": RECEIPT_SCHEMA,
-                "receipt_id": receipt_id,
-                "observed_at": observed_at or utc_now_iso(),
-                "scan_completeness": scan_completeness,
-                "origin": origin,
-                "artifact": artifact_ref,
-                "renditions": renditions,
-                "attachments": attachments,
-                "handling": handling,
-                "metadata": dict(metadata or {}),
-            }
-        )
+        payload: dict[str, Any] = {
+            "schema": RECEIPT_SCHEMA,
+            "receipt_id": receipt_id,
+            "observed_at": observed_at or utc_now_iso(),
+            "scan_completeness": scan_completeness,
+            "origin": origin,
+            "artifact": artifact_ref,
+            "renditions": renditions,
+            "attachments": attachments,
+            "handling": handling,
+            "metadata": dict(metadata or {}),
+        }
+        if federation is not None:
+            payload["via"] = via
+            payload["federation"] = federation
+        receipt = validate_receipt(payload)
         write_private_bytes(receipt_path, canonical_json_bytes(receipt))
         diff = self._update_upstream_index(receipt, policy=policy)
         return StoredReceipt(receipt=receipt, receipt_path=receipt_path, created=True, diff=diff)
+
+    def record_federated(
+        self,
+        *,
+        origin: dict[str, Any],
+        federation: dict[str, Any],
+        via: list[dict[str, str]],
+        artifact: dict[str, Any],
+        renditions: list[dict[str, Any]],
+        attachments: list[dict[str, Any]],
+        handling: dict[str, Any],
+        metadata: dict[str, Any] | None = None,
+        scan_completeness: str = "complete",
+    ) -> StoredReceipt:
+        """Record a receipt for an item held by another collector (blob refs already verified by the caller)."""
+        self.initialize()
+        return self._persist_receipt(
+            origin=origin,
+            artifact_ref=artifact,
+            renditions=renditions,
+            attachments=attachments,
+            handling=_normalize_handling(handling),
+            metadata=metadata,
+            scan_completeness=scan_completeness,
+            observed_at=None,
+            policy=self.diff_policy,
+            via=via,
+            federation=federation,
+        )
+
+    def store_blob_bytes(self, data: bytes, *, filename: str, mime: str | None = None) -> dict[str, Any]:
+        """Store verified bytes and return their blob reference (used when mirroring a peer)."""
+        self.initialize()
+        return self._store_blob(data, filename=filename, mime=mime)
+
+    def peek_collector_id(self) -> str | None:
+        """Read the stable collector_id without writing (safe on a peer's bucket)."""
+        manifest_file = self._safe_subpath(BUCKET_MANIFEST)
+        if manifest_file.is_symlink() or not manifest_file.is_file():
+            return None
+        existing = json.loads(manifest_file.read_text(encoding="utf-8")).get("collector_id")
+        if existing is None:
+            return None
+        if not isinstance(existing, str) or not COLLECTOR_ID_RE.fullmatch(existing):
+            raise BucketError(f"Invalid collector_id in {manifest_file}: {existing!r}")
+        return existing
+
+    def collector_id(self) -> str:
+        """Return this bucket's stable collector_id, assigning one on first use."""
+        self.initialize()
+        with self.lock():
+            manifest_file = self._safe_subpath(BUCKET_MANIFEST)
+            loaded = json.loads(manifest_file.read_text(encoding="utf-8"))
+            existing = loaded.get("collector_id")
+            if existing is not None:
+                if not isinstance(existing, str) or not COLLECTOR_ID_RE.fullmatch(existing):
+                    raise BucketError(f"Invalid collector_id in {manifest_file}: {existing!r}")
+                return existing
+            loaded["collector_id"] = f"coll-{os.urandom(12).hex()}"
+            write_private_bytes(manifest_file, canonical_json_bytes(loaded))
+            return str(loaded["collector_id"])
 
     def _update_upstream_index(
         self,
@@ -595,7 +778,7 @@ class CollectorBucket:
 
         active_policy = policy or self.diff_policy
         with self.lock():
-            key = compute_upstream_key(receipt["origin"])
+            key = receipt_upstream_key(receipt)
             index_path = self._safe_subpath("index", "by-upstream", f"{key}.json")
             if index_path.exists():
                 entry = json.loads(index_path.read_text(encoding="utf-8"))
@@ -637,10 +820,17 @@ class CollectorBucket:
                         break
 
             prev_receipt = self.get_receipt(prev_latest) if prev_latest else None
+            # Reference receipts have no local bytes to read; diffing then fails closed to material
+            # unless the peer's own classification is supplied through metadata["diff"].
+            diff_bucket = (
+                self
+                if receipt_is_retained(receipt) and (prev_receipt is None or receipt_is_retained(prev_receipt))
+                else None
+            )
             diff = classify_receipt_diff(
                 prev_receipt,
                 receipt,
-                bucket=self,
+                bucket=diff_bucket,
                 policy=active_policy,
             )
             # Allow explicit metadata["diff"] overrides on receipts when supplied by callers/tests.
@@ -761,8 +951,15 @@ class CollectorBucket:
         """Verify every stored receipt and referenced SHA-256 blob on disk."""
         receipts = self.iter_receipts()
         blobs_checked = 0
+        unretained = 0
         for receipt in receipts:
             for ref in (receipt["artifact"], *receipt["renditions"], *receipt["attachments"]):
+                if not blob_is_retained(ref):
+                    unretained += 1
+                    continue
                 self.read_blob(ref)
                 blobs_checked += 1
-        return {"receipts_verified": len(receipts), "blob_refs_verified": blobs_checked}
+        report = {"receipts_verified": len(receipts), "blob_refs_verified": blobs_checked}
+        if unretained:
+            report["blob_refs_unretained"] = unretained
+        return report

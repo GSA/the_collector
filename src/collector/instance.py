@@ -113,6 +113,7 @@ class ProfileConfig:
     dropbox_paths: tuple[Path, ...]
     dropbox_system: str
     consumers: tuple[ConsumerConfig, ...]
+    instance_root: Path | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -267,7 +268,7 @@ def _resolve_profile_path(instance_root: Path, raw_path: Any, *, field_name: str
     return safe
 
 
-def _read_private_json_file(path: Path | str, *, require_private_mode: bool = True) -> dict[str, Any]:
+def read_private_json_file(path: Path | str, *, require_private_mode: bool = True) -> dict[str, Any]:
     file_path = assert_safe_storage_path(path, error_cls=ConfigError)
     try:
         st = file_path.stat(follow_symlinks=False)
@@ -748,6 +749,7 @@ def validate_profiles_payload(
             dropbox_paths=dropbox_paths,
             dropbox_system=dropbox_system,
             consumers=tuple(consumers),
+            instance_root=root,
         )
 
     default_profile = payload.get("default_profile")
@@ -776,7 +778,7 @@ def load_profiles_manifest(
 ) -> ProfilesManifest:
     root = resolve_instance_root(instance_root, environ)
     cfg_path = resolve_profiles_config_path(root, profiles_config, environ)
-    payload = _read_private_json_file(cfg_path, require_private_mode=require_private_mode)
+    payload = read_private_json_file(cfg_path, require_private_mode=require_private_mode)
     return validate_profiles_payload(
         payload,
         instance_root=root,
@@ -877,7 +879,7 @@ def init_instance(
     existing_created: str | None = None
     existing_name: str | None = None
     if inst_file.exists() or inst_file.is_symlink():
-        existing = _read_private_json_file(inst_file, require_private_mode=True)
+        existing = read_private_json_file(inst_file, require_private_mode=True)
         existing_id = str(existing.get("instance_id") or "") or None
         existing_created = str(existing.get("created_at") or "") or None
         existing_name = str(existing.get("instance_name") or "") or None
