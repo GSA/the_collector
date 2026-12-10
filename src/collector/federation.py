@@ -489,6 +489,7 @@ def import_peer_receipt(
         handling=merge_item_handling(profile.handling, receipt["handling"]),
         metadata=metadata,
         scan_completeness=receipt["scan_completeness"],
+        source_event=(peer.collector_id, event["seq"]),
     )
 
 
@@ -687,7 +688,7 @@ def locate(
 ) -> list[dict[str, Any]]:
     """Find references to items by upstream key, receipt id, SHA-256, or a text fragment, even when bytes are remote.
 
-    Searches this bucket and walks every reachable peer (each visited once, depth-limited).
+    Searches this bucket and walks every reachable peer (each visited once at its shortest distance, depth-limited).
     """
     needle = query.strip()
     if not needle:
@@ -696,22 +697,21 @@ def locate(
     limit = max_depth if max_depth is not None else active.max_depth
     own_id = bucket.collector_id()
     results: list[dict[str, Any]] = []
-    visited: set[str] = set()
-
-    def visit(holder_id: str, holder_bucket: CollectorBucket, depth: int, reg: PeerRegistry | None) -> None:
-        if holder_id in visited:
-            return
-        visited.add(holder_id)
+    visited: set[str] = {own_id}
+    # Breadth-first so each collector is reached by its shortest path and the depth limit never hides it.
+    queue: list[tuple[str, CollectorBucket, int, PeerRegistry | None]] = [(own_id, bucket, 0, active)]
+    while queue:
+        holder_id, holder_bucket, depth, reg = queue.pop(0)
         root = None if holder_id == own_id else holder_bucket.root
         for receipt in holder_bucket.iter_receipts(latest_only=True):
             if _matches(holder_id, receipt, needle):
                 results.append(_reference_row(holder_id, receipt, root))
         if depth >= limit:
-            return
+            continue
         for peer_id, peer_bucket in _peer_buckets_of(holder_bucket, reg):
-            visit(peer_id, peer_bucket, depth + 1, None)
-
-    visit(own_id, bucket, 0, active)
+            if peer_id not in visited:
+                visited.add(peer_id)
+                queue.append((peer_id, peer_bucket, depth + 1, None))
     return sorted(results, key=lambda r: (r["item_key"], not r["retained"], r["collector_id"], r["receipt_id"]))
 
 

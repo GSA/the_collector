@@ -1192,7 +1192,7 @@ def run(argv: list[str] | None = None) -> int:
                 profile=active_profile,
                 receipt_id=getattr(args, "receipt_id", None),
             )
-            include_att = consumer_include_att and (not args.no_attachments)
+            include_att = consumer_include_att and (not getattr(args, "no_attachments", False))
             if args.action == "librarian-drop":
                 _print_json(
                     export_librarian_drop(

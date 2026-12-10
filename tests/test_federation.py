@@ -12,7 +12,7 @@ from typing import Any
 
 from schema_check import schema_errors
 
-from collector.bucket import BucketError, CollectorBucket, validate_receipt
+from collector.bucket import BucketError, CollectorBucket, RenditionInput, validate_receipt
 from collector.changes import list_changes
 from collector.cli import run
 from collector.constants import MANIFEST_SCHEMA
@@ -274,6 +274,24 @@ class ThreeLevelFederationTests(FederationTestBase):
         resolved = self.cli("resolve", "--profile", "program-x", latest_id)
         self.assertTrue(resolved["receipt"]["artifact"]["sha256"])
 
+    def test_reverted_upstream_content_updates_latest_receipt(self) -> None:
+        for name in ("leaf", "parent"):
+            self.add_profile(name)
+        for text in ("# Doc\nfirst\n", "# Doc\nsecond\n", "# Doc\nfirst\n"):
+            self.drop("leaf", "doc.md", text)
+            self.sync("leaf", "dropbox")
+            self.declare_peers("parent", {"leaf": ("leaf", "reference")})
+            self.sync("parent", "collector")
+        parent = self.bucket("parent")
+        events = [ev for ev in list_changes(parent) if ev["origin"]["upstream_id"] == "doc.md"]
+        self.assertEqual(len(events), 3)
+        latest = parent.iter_receipts(latest_only=True)[0]
+        self.assertEqual(latest["receipt_id"], events[2]["receipt_id"])
+        self.assertEqual(events[2]["receipt_id"], events[0]["receipt_id"])
+        self.assertEqual(events[2]["previous_receipt_id"], events[1]["receipt_id"])
+        leaf_latest = self.bucket("leaf").iter_receipts(latest_only=True)[0]
+        self.assertEqual(latest["via"][-1]["receipt_id"], leaf_latest["receipt_id"])
+
     def test_dedupe_same_item_arriving_through_two_peers(self) -> None:
         for name in ("leaf-a", "mid-1", "mid-2", "top"):
             self.add_profile(name)
@@ -509,6 +527,32 @@ class FederationSafetyTests(FederationTestBase):
         self.assertEqual(cohort["files_written"], 0)
         self.assertEqual(cohort["skipped_unresolved_references"], 1)
 
+    def test_feed_based_jira_ticket_export_reports_skipped_references(self) -> None:
+        self.add_profile("leaf")
+        self.add_profile("parent")
+        self.bucket("leaf").record(
+            connector="jira",
+            origin_kind="declared-remote",
+            system="jira",
+            instance="https://example.invalid",
+            upstream_id="SYN-1",
+            upstream_version="1",
+            locator="https://example.invalid/browse/SYN-1",
+            artifact_bytes=b"{}",
+            artifact_filename="SYN-1.json",
+            artifact_mime="application/json",
+            renditions=[RenditionInput(role="normalized-ticket", data=b'{"key": "SYN-1"}', filename="t.json")],
+            handling={"cui": False, "markings": [], "detected_banner": None, "source_scope": "internal"},
+        )
+        self.publish("leaf")
+        self.declare_peers("parent", {"leaf": ("leaf", "reference")})
+        self.sync("parent", "collector")
+        out = str(self.root / "tickets")
+        parent_root = str(self.bucket("parent").root)
+        result = self.cli("export", "jira-ticket", "--bucket", parent_root, "--out", out, "--since-seq", "0")
+        self.assertEqual(result["exported_tickets"], 0)
+        self.assertEqual(result["skipped_unresolved_references"], 1)
+
     def test_parse_registry_rejects_bad_documents(self) -> None:
         for payload in (
             {"schema": "wrong", "peers": {}},
@@ -524,6 +568,22 @@ class FederationSafetyTests(FederationTestBase):
 
 
 class LocateTests(FederationTestBase):
+    def test_locate_depth_limit_uses_shortest_path_in_diamond_graph(self) -> None:
+        # root -> a -> shared -> leaf and root -> shared: with max depth 2, leaf is reachable via shared directly.
+        for name in ("leaf", "shared", "a", "root"):
+            self.add_profile(name)
+        self.drop("leaf", "deep.md", "# Deep\n")
+        self.sync("leaf", "dropbox")
+        self.declare_peers("shared", {"leaf": ("leaf", "reference")})
+        self.sync("shared", "collector")
+        self.declare_peers("a", {"shared": ("shared", "reference")})
+        self.sync("a", "collector")
+        self.declare_peers("root", {"a": ("a", "reference"), "shared": ("shared", "reference")})
+        self.sync("root", "collector")
+        hits = self.cli("locate", "--profile", "root", "deep.md", "--max-depth", "2")
+        self.assertIn(self.bucket("leaf").collector_id(), {h["collector_id"] for h in hits})
+
+
     def test_locate_finds_local_receipts_and_by_sha256_and_item_key(self) -> None:
         self.add_profile("leaf")
         self.add_profile("parent")

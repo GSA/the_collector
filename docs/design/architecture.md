@@ -280,7 +280,7 @@ see `config/peers.example.json`) declares peers by name:
 | Field | Meaning |
 | --- | --- |
 | `collector_id` | The peer's expected identity; a mismatch fails closed. |
-| `locator` | Peer bucket path (relative to the instance root). Gets the same symlink, `..`, permission (`0700`), Git-tracking, and overlap checks as buckets. |
+| `locator` | Peer bucket path: absolute, or relative to the instance root without `..` (use an absolute path for a sibling instance). Gets the same symlink, `..`, permission (`0700`), Git-tracking, and overlap checks as buckets. |
 | `mode` | `reference` (default): record identity and locators only. `mirror`: copy SHA-256-verified bytes. |
 
 Top-level `max_depth` (1-32, default 8) bounds peer traversal and `via` chains.

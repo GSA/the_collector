@@ -5,7 +5,7 @@
   "peers": {
     "leaf-a": {
       "collector_id": "coll-000000000000000000000001",
-      "locator": "../leaf-a-collector/.local/bucket/leaf-a",
+      "locator": "/srv/collectors/leaf-a/.local/bucket/leaf-a",
       "mode": "reference"
     }
   }

@@ -538,11 +538,13 @@ def export_jira_ticket(
         latest_event_by_key[ev["upstream_key"]] = ev
 
     exported_bundles: list[dict[str, Any]] = []
+    unresolved = 0
     for ukey, ev in latest_event_by_key.items():
         candidate = bucket.get_receipt(ev["receipt_id"])
         if not any(r["role"] == "normalized-ticket" for r in candidate["renditions"]):
             continue
         if not receipt_is_retained(candidate):
+            unresolved += 1
             continue
         prev_tracked = tracked.get(ukey) if isinstance(tracked.get(ukey), dict) else None
         prev_receipt_id = (
@@ -579,6 +581,7 @@ def export_jira_ticket(
     result: dict[str, Any] = {
         "tickets_dir": str(dest),
         "exported_tickets": len(exported_bundles),
+        "skipped_unresolved_references": unresolved,
         "tickets": exported_bundles,
     }
     if consumer is not None and state is not None:

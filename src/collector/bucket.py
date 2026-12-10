@@ -666,6 +666,39 @@ class CollectorBucket:
         policy: DiffPolicy,
         via: list[dict[str, str]] | None = None,
         federation: dict[str, Any] | None = None,
+        source_event: tuple[str, int] | None = None,
+    ) -> StoredReceipt:
+        with self.lock():
+            return self._persist_receipt_locked(
+                origin=origin,
+                artifact_ref=artifact_ref,
+                renditions=renditions,
+                attachments=attachments,
+                handling=handling,
+                metadata=metadata,
+                scan_completeness=scan_completeness,
+                observed_at=observed_at,
+                policy=policy,
+                via=via,
+                federation=federation,
+                source_event=source_event,
+            )
+
+    def _persist_receipt_locked(
+        self,
+        *,
+        origin: dict[str, Any],
+        artifact_ref: dict[str, Any],
+        renditions: list[dict[str, Any]],
+        attachments: list[dict[str, Any]],
+        handling: dict[str, Any],
+        metadata: dict[str, Any] | None,
+        scan_completeness: str,
+        observed_at: str | None,
+        policy: DiffPolicy,
+        via: list[dict[str, str]] | None,
+        federation: dict[str, Any] | None,
+        source_event: tuple[str, int] | None,
     ) -> StoredReceipt:
         receipt_id = compute_receipt_id(
             origin=origin,
@@ -680,12 +713,10 @@ class CollectorBucket:
         receipt_path = self._safe_subpath("receipts", f"{receipt_id}.json")
         if receipt_path.exists():
             existing = validate_receipt(json.loads(receipt_path.read_text(encoding="utf-8")))
-            if federation is not None:
-                # Re-pulling an peer revision that is already indexed must not append feed events or move `latest`.
-                entry = self.get_upstream_index(receipt_upstream_key(existing))
-                if entry is not None and any(h["receipt_id"] == receipt_id for h in entry["history"]):
-                    return StoredReceipt(receipt=existing, receipt_path=receipt_path, created=False, diff=None)
+            if self._peer_event_already_applied(existing, source_event):
+                return StoredReceipt(receipt=existing, receipt_path=receipt_path, created=False, diff=None)
             diff = self._update_upstream_index(existing, policy=policy)
+            self._mark_peer_event(existing, source_event)
             return StoredReceipt(receipt=existing, receipt_path=receipt_path, created=False, diff=diff)
 
         payload: dict[str, Any] = {
@@ -706,7 +737,32 @@ class CollectorBucket:
         receipt = validate_receipt(payload)
         write_private_bytes(receipt_path, canonical_json_bytes(receipt))
         diff = self._update_upstream_index(receipt, policy=policy)
+        self._mark_peer_event(receipt, source_event)
         return StoredReceipt(receipt=receipt, receipt_path=receipt_path, created=True, diff=diff)
+
+    def _peer_event_already_applied(self, receipt: dict[str, Any], source_event: tuple[str, int] | None) -> bool:
+        """True when this peer change event (collector_id, seq) was already applied to the item's history.
+
+        Replays (cursor resets) are skipped, while a genuine reversion to an earlier receipt arrives as a
+        new peer event and still advances `latest`.
+        """
+        if source_event is None:
+            return False
+        entry = self.get_upstream_index(receipt_upstream_key(receipt))
+        applied = (entry or {}).get("peer_seq", {}).get(source_event[0], 0)
+        return source_event[1] <= applied
+
+    def _mark_peer_event(self, receipt: dict[str, Any], source_event: tuple[str, int] | None) -> None:
+        if source_event is None:
+            return
+        with self.lock():
+            key = receipt_upstream_key(receipt)
+            index_path = self._safe_subpath("index", "by-upstream", f"{key}.json")
+            entry = json.loads(index_path.read_text(encoding="utf-8"))
+            peer_seq = dict(entry.get("peer_seq") or {})
+            peer_seq[source_event[0]] = max(source_event[1], peer_seq.get(source_event[0], 0))
+            entry["peer_seq"] = peer_seq
+            write_private_bytes(index_path, canonical_json_bytes(entry))
 
     def record_federated(
         self,
@@ -720,8 +776,12 @@ class CollectorBucket:
         handling: dict[str, Any],
         metadata: dict[str, Any] | None = None,
         scan_completeness: str = "complete",
+        source_event: tuple[str, int] | None = None,
     ) -> StoredReceipt:
-        """Record a receipt for an item held by another collector (blob refs already verified by the caller)."""
+        """Record a receipt for an item held by another collector (blob refs already verified by the caller).
+
+        `source_event` is the peer's (collector_id, seq); applying it twice is a no-op.
+        """
         self.initialize()
         return self._persist_receipt(
             origin=origin,
@@ -735,6 +795,7 @@ class CollectorBucket:
             policy=self.diff_policy,
             via=via,
             federation=federation,
+            source_event=source_event,
         )
 
     def store_blob_bytes(self, data: bytes, *, filename: str, mime: str | None = None) -> dict[str, Any]:
