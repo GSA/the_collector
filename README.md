@@ -169,6 +169,7 @@ collector export jira-ticket --consumer engineer --material-only --out ~/.local/
 
 - Architecture and authority boundary: [`docs/design/architecture.md`](docs/design/architecture.md)
 - Receipt JSON Schema: [`schemas/collector-receipt-v1.schema.json`](schemas/collector-receipt-v1.schema.json)
+- Diff & Materiality JSON Schema: [`schemas/collector-diff-v1.schema.json`](schemas/collector-diff-v1.schema.json)
 
 ## Development Checks
 

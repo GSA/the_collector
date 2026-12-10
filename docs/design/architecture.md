@@ -106,8 +106,12 @@ locations tracked by Git:
 2. Re-observing unchanged upstream bytes and metadata returns the existing
    receipt without duplicating blobs or rewriting history (`created = false`).
 3. Observing updated content or a new `upstream_version` for the same
-   `(system, instance, upstream_id)` writes a new blob and receipt and appends
-   to `index/by-upstream/<key>.json` without overwriting prior versions.
+   `(system, instance, upstream_id)` writes a new blob and receipt, classifies
+   the transition against the prior receipt via `collector.diff/v1`
+   ([`schemas/collector-diff-v1.schema.json`](../../schemas/collector-diff-v1.schema.json)),
+   and appends to `index/by-upstream/<key>.json` (`history[*].diff`,
+   `latest_diff`, and `latest_material_receipt_id`) without overwriting prior
+   versions.
 4. `state/cursors.json` (`collector.cursors/v1`) persists atomic per-`(profile,
    connector, scope_key)` watermarks (`watermark_updated_at`, `last_run_at`,
    `overlap_seconds`, `page_cursor`, `history_id`, `page_token`). Incremental
@@ -115,6 +119,35 @@ locations tracked by Git:
    check `index/by-upstream/<key>.json` before downloading attachments or
    redundant page bodies, and advance watermarks only after all items in the
    batch are durably recorded with `scan_completeness == "complete"`.
+
+### Source-Aware Diffing and Materiality (`collector.diff/v1`)
+
+`src/collector/diff.py` classifies each revision transition (`initial`,
+`identical`, `trivial`, or `material`) across two layers while failing closed to
+`material`:
+
+1. **Source-native revision signals**:
+   - **Jira**: Compares `normalized-ticket` and raw issue `fields` + `changelog`
+     (`?expand=changelog`), separating material fields (`summary`,
+     `description`, `acceptance_criteria`, `status`, `resolution`, `priority`,
+     `labels`, `fix_versions`, `components`, `issuelinks`, `security`,
+     `comments`, `attachments`) from configurable operational noise (`rank`,
+     `sprint`, `last_viewed`, time-tracking, watches/votes, `updated`,
+     `export_generated`).
+   - **Confluence**: Inspects `version.minorEdit`, `version.message`, `title`,
+     `space_key`, `labels`, `ancestors`, and canonicalized `storage-xhtml`
+     (stripping volatile `ac:macro-id`, `ri:version-at-save`, and `local-id`
+     attributes and normalizing attribute order while preserving link targets
+     and macro parameters).
+   - **Email / Dropbox / Drive**: Compares headers, normalized Markdown/text
+     sections, handling markings, and binary artifact digests.
+2. **Normalized rendition & handling diffing**:
+   - Compares section-level SHA-256 digests (`changed_sections` heading slugs
+     only, never CUI prose snippets), attachment SHA-256 manifests
+     (`attachments_delta`), `scan_completeness`, and `handling` markings.
+   - Core semantic, security, handling, comment, and attachment fields are
+     protected and always classify as `material` even if listed in a profile's
+     trivial-field allowlist.
 
 ## 4. Provenance Contract (`collector.receipt/v1`)
 

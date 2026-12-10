@@ -12,6 +12,7 @@ RECEIPT_SCHEMA = "collector.receipt/v1"
 CURSOR_SCHEMA = "collector.cursors/v1"
 CURSOR_STATE_FILENAME = "cursors.json"
 DEFAULT_OVERLAP_SECONDS = 300
+DIFF_SCHEMA = "collector.diff/v1"
 CHANGE_SCHEMA = "collector.change/v1"
 CONSUMER_SCHEMA = "collector.consumer/v1"
 INSTANCE_SCHEMA = "collector.instance/v1"
