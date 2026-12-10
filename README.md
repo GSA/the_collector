@@ -121,9 +121,68 @@ collector bucket check-index                   # exit 1 when catalog and receipt
 The catalog stores the last `changes.jsonl` `seq` it covers. Recording a
 receipt updates an existing catalog; recording never creates one. `query`
 rebuilds a missing, corrupt, or stale catalog (use `--no-rebuild` to fail
-instead). Deleting `index/catalog.sqlite` and running `bucket reindex`
+instead). Off-host backups skip the catalog; run `bucket reindex` after a
+restore. Deleting `index/catalog.sqlite` and running `bucket reindex`
 reproduces the same results. `PYTHONPATH=src python3 scripts/bench_catalog.py`
 compares scan and catalog timing on a synthetic bucket.
+
+## Off-host backup and restore drill
+
+`collector bucket backup` copies a bucket to a remote **without ever deleting
+or overwriting** remote objects. `collector bucket restore-verify` proves the
+copy is usable. Local deletion or corruption never propagates to the remote.
+
+```bash
+# Back up (one remote directory or S3 prefix per profile):
+collector --profile alpha-program bucket backup \
+  --remote s3://example-evidence/alpha-program --kms-key-id alias/example-collector
+
+# Restore the latest snapshot into a NEW or empty private directory and verify it:
+collector --profile alpha-program bucket restore-verify \
+  --remote s3://example-evidence/alpha-program \
+  --dest "$HOME/restore-drill" --expect-manifest-sha256 <manifest_sha256 from backup>
+```
+
+- **What is copied:** `blobs/sha256/` and `receipts/` objects (put-if-absent),
+  plus `index/`, `state/` (cursors, consumer state) and `collector-bucket.json`
+  as hash-named files named in a `collector.backup/v1` snapshot manifest. The
+  bucket is read under its lock, so no live file is copied piecemeal. The `.bucket.lock` file is never copied.
+- **Snapshot publication:** snapshot ids carry a publication ordinal (`snap-000002-...`) so the latest snapshot is unambiguous. The manifest is written last. A snapshot with no
+  manifest is invisible to restore. Pin `--expect-manifest-sha256` (store it
+  outside the remote) to detect a replaced manifest.
+- **Refusals:** backup stops if a local blob fails its SHA-256 name check, a
+  receipt or index/change-feed entry references a missing item, or an existing
+  remote object differs from the local bytes; it never publishes an unrestorable
+  snapshot. Restore stops on any remote object whose SHA-256 differs, a missing
+  object, a non-empty destination, a destination inside the live bucket or
+  the remote, or cursors from another profile. A failed restore removes what it
+  wrote.
+- **Verification:** restore runs the full byte-level `bucket verify`, checks
+  that index history and the change feed reference only restored receipts, and
+  audits that every restored directory is `0700` and every file `0600`.
+- **Remotes:** a local directory (private `0700`/`0600`) or `s3://bucket/prefix`
+  through the `aws` CLI (credentials from the normal AWS environment). S3
+  uploads use `--if-none-match "*"` and SSE-KMS (`--kms-key-id`).
+
+### Required S3 controls (CUI retention)
+
+POSIX modes do not carry over to object storage, so configure the destination
+bucket before the first backup:
+
+1. **Versioning** on, and **Object Lock** enabled at bucket creation with a
+   default retention (`COMPLIANCE` for CUI retention periods; `GOVERNANCE`
+   only for drills).
+2. **Default encryption** SSE-KMS with a customer-managed key; deny
+   `PutObject` requests that are not `aws:kms`. Block all public access and
+   require TLS (`aws:SecureTransport`).
+3. **IAM for the backup role:** allow `s3:PutObject`, `s3:GetObject` and
+   `s3:ListBucket` on the prefix plus `kms:GenerateDataKey` and `kms:Decrypt`.
+   Do **not** grant `s3:DeleteObject*`, `s3:PutBucketPolicy`,
+   `s3:PutObjectRetention` or `s3:BypassGovernanceRetention`. Use a separate
+   read-only role for restore drills.
+4. **One prefix per profile** with its own policy, so profile isolation holds
+   off-host. A remote prefix is bound to its first profile and refuses others.
+5. Run the restore drill on a schedule and after any bucket-policy change.
 
 ## Connectors
 
@@ -216,6 +275,8 @@ collector export jira-ticket --consumer engineer --material-only --out ~/.local/
 
 - Architecture and authority boundaries: [`docs/design/architecture.md`](docs/design/architecture.md)
 - Provenance receipt schema: [`schemas/collector-receipt-v1.schema.json`](schemas/collector-receipt-v1.schema.json)
+  (additive-only extension policy, `gdrive` and `servicenow` connector values,
+  and `upstream_version` rules are in the architecture document)
 - Diff and materiality schema: [`schemas/collector-diff-v1.schema.json`](schemas/collector-diff-v1.schema.json)
 - Contributing guide: [`CONTRIBUTING.md`](CONTRIBUTING.md)
 

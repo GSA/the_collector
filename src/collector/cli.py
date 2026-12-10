@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from collector.backup import backup_bucket, parse_remote, restore_verify
 from collector.bucket import (
     BucketError,
     CollectorBucket,
@@ -423,6 +424,27 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_bucket_arg(b_check)
     _add_profile_args(b_check)
+    b_backup = b_sub.add_parser(
+        "backup",
+        help="Non-destructively copy blobs, receipts, and a hashed snapshot manifest to an off-host remote",
+    )
+    _add_bucket_arg(b_backup)
+    _add_profile_args(b_backup)
+    b_backup.add_argument(
+        "--remote", required=True, help="Local directory or s3://bucket/prefix (one prefix per profile)"
+    )
+    b_backup.add_argument("--kms-key-id", help="SSE-KMS key id/ARN for s3:// uploads")
+
+    b_restore = b_sub.add_parser(
+        "restore-verify",
+        help="Restore a snapshot into an isolated private directory and verify every byte",
+    )
+    _add_bucket_arg(b_restore)
+    _add_profile_args(b_restore)
+    b_restore.add_argument("--remote", required=True, help="Local directory or s3://bucket/prefix")
+    b_restore.add_argument("--dest", required=True, help="New or empty directory to restore into (kept for inspection)")
+    b_restore.add_argument("--snapshot", help="Snapshot id (default: latest complete snapshot)")
+    b_restore.add_argument("--expect-manifest-sha256", help="Pinned manifest SHA-256 printed by 'bucket backup'")
 
     b_status = b_sub.add_parser("status", help="Report per-scope watch watermarks and sync lag")
     _add_status_args(b_status)
@@ -837,6 +859,20 @@ def run(argv: list[str] | None = None) -> int:
         cursor_profile_name = (
             active_profile.name if active_profile is not None else (explicit_profile_name or "default")
         )
+        if args.domain == "bucket" and args.action == "restore-verify":
+            raw_live = (args.bucket or os.environ.get(ENV_DEFAULT_BUCKET, "")).strip()
+            live_root = active_profile.bucket_dir if active_profile else (Path(raw_live) if raw_live else None)
+            _print_json(
+                restore_verify(
+                    parse_remote(args.remote),
+                    args.dest,
+                    snapshot_id=args.snapshot,
+                    expected_manifest_sha256=args.expect_manifest_sha256,
+                    profile=active_profile.name if active_profile else None,
+                    live_bucket_root=live_root,
+                )
+            )
+            return 0
         if args.domain == "bucket":
             bucket = _resolve_bucket(args.bucket, profile=active_profile)
             if args.action == "init":
@@ -891,6 +927,14 @@ def run(argv: list[str] | None = None) -> int:
                 report = Catalog(bucket).check()
                 _print_json(report)
                 return 0 if report["status"] == "ok" else 1
+            elif args.action == "backup":
+                _print_json(
+                    backup_bucket(
+                        bucket,
+                        parse_remote(args.remote, kms_key_id=args.kms_key_id),
+                        profile=active_profile.name if active_profile else None,
+                    )
+                )
             return 0
 
         if args.domain == "dropbox":
