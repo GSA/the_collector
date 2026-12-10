@@ -104,6 +104,7 @@ locations tracked by Git:
   index/
     by-upstream/<24-hex>.json               # Upstream identity -> latest receipt + version history
     changes.jsonl                           # Append-only collector.change/v1 change feed
+    catalog.sqlite                          # Optional disposable SQLite lookup cache (rebuildable, never authoritative)
   state/
     cursors.json                            # Per-(profile, connector, scope_key) watermarks & sync cursors
     consumers/<consumer>.json               # Per-consumer cursor & exported submission state
@@ -131,6 +132,29 @@ locations tracked by Git:
    check `index/by-upstream/<key>.json` before downloading attachments or
    redundant page bodies, and advance watermarks only after all items in the
    batch are durably recorded with `scan_completeness == "complete"`.
+
+### Derived Lookup Catalog (`index/catalog.sqlite`)
+
+`src/collector/catalog.py` keeps an optional SQLite cache of receipt metadata
+(connector, system, upstream key/id/version, `observed_at`, completeness,
+`handling.cui`, `source_scope`, markings, artifact digest, and whether the
+receipt is the latest for its upstream item) for filtered queries over buckets
+with tens of thousands of receipts.
+
+1. **Non-authoritative**: `blobs/sha256/`, `receipts/`, and `index/by-upstream/`
+   remain the only source of truth. `collector bucket reindex` rebuilds the file
+   from scratch (atomic replace, `0600`); deleting it loses nothing.
+2. **Change-feed boundary**: the `meta` table records the `seq` of the last
+   `changes.jsonl` event covered. `CollectorBucket.record` updates an existing
+   catalog under the bucket lock and advances `seq` only when it covers exactly
+   the newest event; it never creates a catalog. `collector bucket query`
+   treats a `missing`, `invalid`, or `stale` catalog (seq mismatch) by
+   rebuilding, or refuses with `--no-rebuild`.
+3. **Separate from fixity**: `collector bucket verify` reads and SHA-256 hashes
+   blobs and receipts on disk and never consults the catalog; the catalog has no
+   `verified` column. `collector bucket check-index` compares catalog rows with
+   `receipts/` (missing, extra, and changed rows) without modifying either and
+   exits 1 on mismatch.
 
 ### Source-Aware Diffing and Materiality (`collector.diff/v1`)
 
