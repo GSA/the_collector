@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/GSA/the_collector/schemas/collector-receipt-v1.schema.json",
   "title": "collector.receipt/v1",
-  "description": "Provenance and content-addressed retention receipt emitted by The Collector.",
+  "description": "Provenance and content-addressed retention receipt emitted by The Collector. Extension policy: v1 evolves additively only. New origin.connector and renditions[*].role values may be added; existing values are never renamed, removed, or repurposed, and no fields are added or removed. Readers reject values outside their own enums, so upgrade readers before ingesting receipts from newer collectors.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -48,7 +48,7 @@
       "properties": {
         "connector": {
           "type": "string",
-          "enum": ["human-dropbox", "gmail", "eml", "jira", "confluence"]
+          "enum": ["human-dropbox", "gmail", "eml", "jira", "confluence", "gdrive", "servicenow"]
         },
         "kind": {
           "type": "string",
@@ -161,7 +161,7 @@
       "properties": {
         "role": {
           "type": "string",
-          "enum": ["markdown", "storage-xhtml", "normalized-ticket", "plain-text"]
+          "enum": ["markdown", "storage-xhtml", "normalized-ticket", "plain-text", "structured-record"]
         },
         "sha256": {
           "type": "string",
