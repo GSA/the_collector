@@ -122,11 +122,12 @@ collector --profile alpha-program bucket restore-verify \
   plus `index/`, `state/` (cursors, consumer state) and `collector-bucket.json`
   as hash-named files named in a `collector.backup/v1` snapshot manifest. The
   bucket is read under its lock, so no live file is copied piecemeal. The `.bucket.lock` file is never copied.
-- **Snapshot publication:** the manifest is written last. A snapshot with no
+- **Snapshot publication:** snapshot ids carry a publication ordinal (`snap-000002-...`) so the latest snapshot is unambiguous. The manifest is written last. A snapshot with no
   manifest is invisible to restore. Pin `--expect-manifest-sha256` (store it
   outside the remote) to detect a replaced manifest.
-- **Refusals:** backup stops if a local blob fails its SHA-256 name check or a
-  receipt references a missing blob; it never publishes an unrestorable
+- **Refusals:** backup stops if a local blob fails its SHA-256 name check, a
+  receipt or index/change-feed entry references a missing item, or an existing
+  remote object differs from the local bytes; it never publishes an unrestorable
   snapshot. Restore stops on any remote object whose SHA-256 differs, a missing
   object, a non-empty destination, a destination inside the live bucket or
   the remote, or cursors from another profile. A failed restore removes what it

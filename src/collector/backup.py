@@ -40,6 +40,7 @@ from collector.constants import (
     BACKUP_SNAPSHOT_ID_RE,
     BUCKET_MANIFEST,
     BUCKET_SCHEMA,
+    CURSOR_STATE_FILENAME,
     RECEIPT_ID_RE,
     SHA256_RE,
 )
@@ -320,6 +321,31 @@ def _read_bucket_objects(bucket: CollectorBucket) -> tuple[list[tuple[str, bytes
     return files, receipts, blobs
 
 
+def _check_captured_references(
+    files: list[tuple[str, bytes]], receipts: Mapping[str, bytes], profile: str | None
+) -> None:
+    """Check index, change-feed and cursor invariants on the captured bytes (what restore will enforce)."""
+    ids = set(receipts)
+    for rel, data in files:
+        if rel.startswith("index/by-upstream/"):
+            entry = json.loads(data)
+            referenced = [h["receipt_id"] for h in entry.get("history", [])]
+            if entry.get("latest_receipt_id"):
+                referenced.append(entry["latest_receipt_id"])
+            missing = sorted({r for r in referenced if r not in ids})
+            if missing:
+                raise BackupError(f"Local {rel} references missing receipts {missing}; refusing to publish a snapshot")
+        elif rel == "index/changes.jsonl":
+            for line in data.decode("utf-8").splitlines():
+                if line.strip() and json.loads(line)["receipt_id"] not in ids:
+                    raise BackupError("Local change feed references a missing receipt; refusing to publish a snapshot")
+        elif rel == f"state/{CURSOR_STATE_FILENAME}" and profile is not None:
+            scopes = json.loads(data).get("scopes", {})
+            foreign = sorted(k for k, v in scopes.items() if v.get("profile") != profile)
+            if foreign:
+                raise BackupError(f"Local cursors belong to other profiles than {profile!r}: {foreign}")
+
+
 def _marker_bytes(profile: str | None) -> bytes:
     return canonical_json_bytes({"schema": BACKUP_MARKER_SCHEMA, "profile": profile})
 
@@ -349,16 +375,23 @@ def backup_bucket(
         raise BackupError("Backup remote must not overlap the source bucket")
     files, receipts, blobs = _read_bucket_objects(bucket)
     _ensure_marker(remote, profile)
+    _check_captured_references(files, receipts, profile)
 
     existing = remote.list_keys("blobs/") | remote.list_keys("receipts/") | remote.list_keys(SNAPSHOT_FILES_PREFIX)
     stored = skipped = 0
 
     def push(key: str, data: bytes) -> None:
         nonlocal stored, skipped
-        if key in existing or not remote.put_if_absent(key, data):
-            skipped += 1
-        else:
+        if key not in existing and remote.put_if_absent(key, data):
             stored += 1
+            return
+        # Never trust a present object: read it back and refuse to publish over a mismatch.
+        if remote.get(key) != data:
+            raise BackupError(
+                f"Remote object {key} in {remote.describe()} differs from the local bytes; "
+                "refusing to publish a snapshot that would not restore (remote objects are never overwritten)"
+            )
+        skipped += 1
 
     for digest, data in sorted(blobs.items()):
         push(_blob_key(digest), data)
@@ -383,7 +416,9 @@ def backup_bucket(
         json.dumps({k: manifest[k] for k in ("blobs", "receipts", "files")}, sort_keys=True).encode()
     )
     stamp = manifest["created_at"].replace("-", "").replace(":", "")
-    snapshot_id = f"snap-{stamp}-{entries_digest[:8]}"
+    # The zero-padded ordinal records publication order; the timestamp alone cannot (second resolution).
+    ordinal = max((_snapshot_ordinal(k) for k in remote.list_keys(SNAPSHOT_PREFIX)), default=0) + 1
+    snapshot_id = f"snap-{ordinal:06d}-{stamp}-{entries_digest[:8]}"
     manifest["snapshot_id"] = snapshot_id
     manifest_bytes = canonical_json_bytes(manifest)
     manifest_sha = sha256_hex(manifest_bytes)
@@ -409,8 +444,13 @@ def backup_bucket(
     }
 
 
+def _snapshot_ordinal(key: str) -> int:
+    parts = key.split("/")
+    return int(parts[1][5:11]) if len(parts) > 1 and BACKUP_SNAPSHOT_ID_RE.fullmatch(parts[1]) else 0
+
+
 def iter_snapshot_ids(remote: BackupRemote) -> list[str]:
-    """Return complete snapshot ids (manifest present) in chronological order."""
+    """Return complete snapshot ids (manifest present) in publication order."""
     return sorted(
         {
             key.split("/")[1]

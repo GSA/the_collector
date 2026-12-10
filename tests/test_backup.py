@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -12,6 +13,7 @@ import tempfile
 import unittest
 from collections.abc import Sequence
 from pathlib import Path
+from unittest import mock
 
 from collector.backup import (
     BackupError,
@@ -124,6 +126,41 @@ class BackupRestoreTests(unittest.TestCase):
         self.assertTrue(set(after) >= set(before))
         self.assertTrue(first["snapshot_id"])
 
+    def test_backup_refuses_when_existing_remote_object_differs(self) -> None:
+        backup_bucket(self.bucket, self.remote)
+        blob = next((self.remote_dir / "blobs").rglob("*/*/*"))
+        blob.write_bytes(b"bit rot")
+        _record(self.bucket, "c.txt", b"gamma\n")
+        snapshots = iter_snapshot_ids(self.remote)
+        with self.assertRaisesRegex(BackupError, "differs from the local bytes"):
+            backup_bucket(self.bucket, self.remote)
+        self.assertEqual(iter_snapshot_ids(self.remote), snapshots)
+        # Same receipt id with different bytes (for example from another bucket) is refused too.
+        receipt = next((self.remote_dir / "receipts").glob("*.json"))
+        receipt.write_bytes(b"{}")
+        with self.assertRaisesRegex(BackupError, "differs from the local bytes"):
+            backup_bucket(self.bucket, self.remote)
+
+    def test_backup_refuses_missing_receipt_still_referenced_by_index(self) -> None:
+        backup_bucket(self.bucket, self.remote)
+        next(self.bucket.receipts_dir.glob("rcpt-*.json")).unlink()
+        snapshots = iter_snapshot_ids(self.remote)
+        with self.assertRaisesRegex(BackupError, "references missing receipt"):
+            backup_bucket(self.bucket, self.remote)
+        self.assertEqual(iter_snapshot_ids(self.remote), snapshots)
+
+    def test_default_restore_picks_latest_published_snapshot_within_one_second(self) -> None:
+        with mock.patch("collector.backup.utc_now_iso", return_value="2026-01-01T00:00:00Z"):
+            backup_bucket(self.bucket, self.remote)
+            for n in range(5):
+                _record(self.bucket, f"extra{n}.txt", f"x{n}\n".encode())
+                last = backup_bucket(self.bucket, self.remote)
+        ids = iter_snapshot_ids(self.remote)
+        self.assertEqual(ids[-1], last["snapshot_id"])
+        report = restore_verify(self.remote, self.root / "latest")
+        self.assertEqual(report["snapshot_id"], last["snapshot_id"])
+        self.assertEqual(report["receipts_verified"], 8)
+
     def test_second_backup_skips_present_objects(self) -> None:
         first = backup_bucket(self.bucket, self.remote)
         _record(self.bucket, "c.txt", b"gamma\n")
@@ -204,9 +241,21 @@ class BackupRestoreTests(unittest.TestCase):
             restore_verify(self.remote, self.root / "restore", profile="beta")
         self.assertEqual(restore_verify(self.remote, self.root / "ok", profile="alpha")["profile"], "alpha")
 
-    def test_restore_rejects_foreign_profile_cursor(self) -> None:
+    def test_backup_rejects_foreign_profile_cursor(self) -> None:
         CursorStore(self.bucket).save_cursor(ScopeCursor(profile="beta", connector="jira", scope_key="z"))
-        backup_bucket(self.bucket, self.remote, profile="alpha")
+        with self.assertRaisesRegex(BackupError, "other profiles"):
+            backup_bucket(self.bucket, self.remote, profile="alpha")
+        self.assertEqual(iter_snapshot_ids(self.remote), [])
+
+    def test_restore_rejects_foreign_profile_cursor_in_snapshot(self) -> None:
+        CursorStore(self.bucket).save_cursor(ScopeCursor(profile="beta", connector="jira", scope_key="z"))
+        result = backup_bucket(self.bucket, self.remote)  # unbound backup (profile=None) still records cursors
+        manifest = self.remote_dir / "snapshots" / result["snapshot_id"] / "manifest.json"
+        doc = json.loads(manifest.read_text())
+        doc["profile"] = "alpha"
+        raw = json.dumps(doc, indent=2, sort_keys=True).encode() + b"\n"
+        manifest.write_bytes(raw)
+        (manifest.parent / "manifest.sha256").write_text(f"{hashlib.sha256(raw).hexdigest()}  manifest.json\n")
         with self.assertRaisesRegex(BackupError, "other profiles"):
             restore_verify(self.remote, self.root / "restore")
         self.assertFalse((self.root / "restore").exists())
