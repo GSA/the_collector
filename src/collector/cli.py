@@ -17,6 +17,7 @@ from collector.bucket import (
     assert_safe_storage_path,
     read_regular_file_bytes,
 )
+from collector.catalog import Catalog
 from collector.changes import ack_consumer, list_changes
 from collector.config import ConfigError, load_atlassian_config, load_mail_config
 from collector.connectors.atlassian import (
@@ -38,7 +39,14 @@ from collector.connectors.email import (
     resolve_rclone_bearer_token,
     save_mail_setup,
 )
-from collector.constants import APP_VERSION, DEFAULT_OVERLAP_SECONDS, ENV_DEFAULT_BUCKET, ENV_PROFILE
+from collector.constants import (
+    APP_VERSION,
+    DEFAULT_OVERLAP_SECONDS,
+    ENV_DEFAULT_BUCKET,
+    ENV_PROFILE,
+    SCAN_COMPLETENESS,
+    SOURCE_SCOPES,
+)
 from collector.cursors import CursorStore
 from collector.export import export_cohort_inbox, export_jira_ticket, export_librarian_drop
 from collector.instance import (
@@ -387,6 +395,35 @@ def build_parser() -> argparse.ArgumentParser:
     _add_bucket_arg(b_verify)
     _add_profile_args(b_verify)
 
+    b_reindex = b_sub.add_parser(
+        "reindex", help="Rebuild the disposable SQLite lookup catalog (index/catalog.sqlite) from receipts"
+    )
+    _add_bucket_arg(b_reindex)
+    _add_profile_args(b_reindex)
+
+    b_query = b_sub.add_parser("query", help="Query receipts through the SQLite lookup catalog")
+    _add_bucket_arg(b_query)
+    _add_profile_args(b_query)
+    b_query.add_argument("--connector", help="Filter by connector name")
+    b_query.add_argument("--system", help="Filter by origin.system")
+    b_query.add_argument("--upstream-key", help="Filter by 24-hex upstream key")
+    b_query.add_argument("--upstream-id", help="Filter by origin.upstream_id")
+    b_query.add_argument("--cui", action=argparse.BooleanOptionalAction, default=None, help="Filter by handling.cui")
+    b_query.add_argument("--marking", help="Filter by one handling marking")
+    b_query.add_argument("--source-scope", choices=sorted(SOURCE_SCOPES), help="Filter by handling.source_scope")
+    b_query.add_argument("--scan-completeness", choices=sorted(SCAN_COMPLETENESS), help="Filter by completeness")
+    b_query.add_argument("--since", help="Earliest observed_at (YYYY-MM-DDTHH:MM:SSZ, inclusive)")
+    b_query.add_argument("--until", help="Latest observed_at (YYYY-MM-DDTHH:MM:SSZ, inclusive)")
+    b_query.add_argument("--latest-only", action="store_true", help="Return only the latest receipt per upstream item")
+    b_query.add_argument(
+        "--no-rebuild", action="store_true", help="Fail instead of rebuilding a missing or stale catalog"
+    )
+
+    b_check = b_sub.add_parser(
+        "check-index", help="Assert parity between receipts/ and the SQLite catalog (exit 1 on mismatch)"
+    )
+    _add_bucket_arg(b_check)
+    _add_profile_args(b_check)
     b_backup = b_sub.add_parser(
         "backup",
         help="Non-destructively copy blobs, receipts, and a hashed snapshot manifest to an off-host remote",
@@ -867,6 +904,29 @@ def run(argv: list[str] | None = None) -> int:
                 _print_json(bucket.get_receipt(args.receipt_id))
             elif args.action == "verify":
                 _print_json(bucket.verify())
+            elif args.action == "reindex":
+                _print_json(Catalog(bucket).reindex())
+            elif args.action == "query":
+                _print_json(
+                    Catalog(bucket).query(
+                        connector=args.connector,
+                        system=args.system,
+                        upstream_key=args.upstream_key,
+                        upstream_id=args.upstream_id,
+                        cui=args.cui,
+                        marking=args.marking,
+                        source_scope=args.source_scope,
+                        scan_completeness=args.scan_completeness,
+                        since=args.since,
+                        until=args.until,
+                        latest_only=args.latest_only,
+                        rebuild=not args.no_rebuild,
+                    )
+                )
+            elif args.action == "check-index":
+                report = Catalog(bucket).check()
+                _print_json(report)
+                return 0 if report["status"] == "ok" else 1
             elif args.action == "backup":
                 _print_json(
                     backup_bucket(
