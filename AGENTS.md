@@ -7,13 +7,22 @@
   paths in `src/collector/constants.py` and `src/collector/config.py` with
   explicit fallback support; never hard-code product/project names, internal
   hostnames, or config directories across modules.
-- Preserve strict separation of authority:
-  - `the_collector` handles read-only external source collection, local dropbox
-    scanning, immutable SHA-256 blob storage, `collector.receipt/v1` provenance
-    sidecars, and deterministic staging exports (`.librarian-drop`, cohort
-    inboxes, and normalized ticket JSON).
-  - `the_librarian` owns extraction, standing-policy qualification, claim
-    corrections, selection, and qualified MCP retrieval.
+- Preserve strict separation of authority across the four-product Medallion architecture:
+  - `the_collector` (Bronze) handles read-only external source collection
+    (Gmail/EML, Jira, Confluence, local dropbox, and planned Google Drive /
+    ServiceNow), immutable SHA-256 blob storage, `collector.receipt/v1` +
+    `collector.diff/v1` provenance, derived rebuildable lookup indexes, and
+    deterministic staging exports (`.librarian-drop`, cohort inboxes,
+    structured evidence batches, and normalized ticket JSON). Never add
+    schema-mutating ETL, ontology inference, or code analysis here.
+  - `the_librarian` (Silver — Business Context & Ontology) owns extraction,
+    standing-policy qualification, normalized work-item and CMDB projections,
+    evidence-backed business-process/domain ontologies, contradiction-driven
+    claim corrections, selection, and qualified MCP retrieval.
+  - `the_explorer` (Silver — Code/Cloud + Gold) owns repository/cloud graph
+    indexing and cross-domain archival, refactor, and service-consolidation
+    correlation consuming `the_librarian`.
+  - `the_engineer` owns the local agentic coding platform.
   - Connectors are strictly read-only (`GET` / read-only OAuth scopes); never
     add upstream write, upload, modify, or delete operations.
 - Never fabricate `upstream_version` or remote identity from filenames; local
