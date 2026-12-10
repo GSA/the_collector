@@ -143,17 +143,22 @@ collector confluence search 'space = "ENG" AND type = page'
 collector confluence collect --space ENG --max 50
 ```
 
-### 5. Stage local exports for The Librarian and The Engineer
+### 5. Inspect change feed and stage local exports for The Librarian and The Engineer
 
 ```bash
-# Marked .librarian-drop directory with v1 .submission.json descriptors:
-collector export librarian-drop --out ~/.local/share/the_collector/drop
+# Inspect append-only change events and acknowledge consumer cursors:
+collector changes list --consumer falcon-librarian --material-only --json
+collector changes ack --consumer falcon-librarian --seq 12
+
+# Marked .librarian-drop directory with v1 .submission.json descriptors and correction_of chaining:
+collector export librarian-drop --out ~/.local/share/the_collector/drop --consumer falcon-librarian --material-only
 
 # Cohort --inbox tree for `python -m tools.intake.cohort`:
-collector export cohort-inbox --out ~/.local/share/the_collector/cohort-inbox
+collector export cohort-inbox --out ~/.local/share/the_collector/cohort-inbox --consumer falcon-librarian --material-only
 
-# Normalized Jira ticket JSON + receipt for The Engineer:
+# Normalized Jira ticket JSON + receipt (single receipt or incremental consumer batch) for The Engineer:
 collector export jira-ticket --receipt rcpt-0123456789abcdef01234567 --out ~/.local/share/the_collector/ticket
+collector export jira-ticket --consumer engineer --material-only --out ~/.local/share/the_collector/tickets
 ```
 
 ## Architecture and Schema

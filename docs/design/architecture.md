@@ -91,6 +91,9 @@ locations tracked by Git:
     rcpt-<24-hex>.json                      # Canonical UTF-8 collector.receipt/v1 JSON
   index/
     by-upstream/<24-hex>.json               # Upstream identity -> latest receipt + version history
+    changes.jsonl                           # Append-only collector.change/v1 change feed
+  state/
+    consumers/<consumer>.json               # Per-consumer cursor & exported submission state
 ```
 
 ### Idempotency and Version History
@@ -161,15 +164,27 @@ Defined formally in [`schemas/collector-receipt-v1.schema.json`](../../schemas/c
 
 ## 6. Handoff Bridges to The Librarian and The Engineer
 
-- **`collector export librarian-drop --bucket B --out DIR`**: Materializes a
-  Librarian marked drop directory (`.librarian-drop` + `<name>.submission.json`
-  version 1 descriptors conforming to `tools.intake.upload:validate_descriptor`)
-  mapping supported file extensions to Librarian format classes (`pdf`, `image`,
-  `odt`, `text`, `mhtml`, `docx`, `xlsx`, `pptx`, `rtf`) and preserving exact
-  `origin` (`kind`, `system`, `locator`, `version`) and `expected_sha256`.
-- **`collector export cohort-inbox --bucket B --out DIR`**: Materializes a
-  deterministic `<system>/<upstream_id>/<filename>` tree for
-  `python -m tools.intake.cohort classify|ingest|qualify --inbox DIR`.
-- **`collector export jira-ticket --bucket B --receipt ID --out DIR`**: Exports
-  the retained `normalized-ticket` JSON + provenance summary for Engineer's
-  Jira-to-Kata decomposition workflow.
+- **`collector changes list` / `collector changes ack`**: Reads the append-only
+  `index/changes.jsonl` stream (`collector.change/v1` events with monotonic
+  `seq`, `previous_receipt_id`, `receipt_id`, `classification`,
+  `changed_fields`, and `changed_sections`) and advances per-consumer cursors
+  in `state/consumers/<consumer>.json`. Receipts without an explicit diff
+  `classification` default to `initial` (first observation) or `material`
+  (subsequent revisions).
+- **`collector export librarian-drop --bucket B --out DIR [--material-only] [--consumer NAME]`**:
+  Materializes a Librarian marked drop directory (`.librarian-drop` +
+  `<name>.submission.json` version 1 descriptors conforming to
+  `tools.intake.upload:validate_descriptor`) mapping supported file extensions
+  to Librarian format classes (`pdf`, `image`, `odt`, `text`, `mhtml`, `docx`,
+  `xlsx`, `pptx`, `rtf`), preserving exact `origin` (`kind`, `system`,
+  `locator`, `version`) and `expected_sha256`, and chaining
+  `correction_of: <previous_submission_id>` across updated revisions while
+  skipping `trivial` churn when `--material-only` is set.
+- **`collector export cohort-inbox --bucket B --out DIR [--material-only] [--consumer NAME]`**:
+  Materializes a deterministic `<system>/<upstream_id>/<filename>` tree for
+  `python -m tools.intake.cohort classify|ingest|qualify --inbox DIR`, keeping
+  the latest material revision staged when `--material-only` is enabled.
+- **`collector export jira-ticket --bucket B (--receipt ID | --consumer NAME | --since-seq N) --out DIR [--material-only]`**:
+  Exports retained `normalized-ticket` JSON + provenance receipt (and
+  `previous-receipt.json` when superseding a prior revision) for Engineer's
+  Jira-to-Kata decomposition and staleness workflows.

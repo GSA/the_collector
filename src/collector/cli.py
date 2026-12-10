@@ -16,6 +16,7 @@ from collector.bucket import (
     assert_safe_storage_path,
     read_regular_file_bytes,
 )
+from collector.changes import ack_consumer, list_changes
 from collector.config import ConfigError, load_atlassian_config, load_mail_config
 from collector.connectors.atlassian import (
     AtlassianClient,
@@ -443,6 +444,31 @@ def build_parser() -> argparse.ArgumentParser:
     c_collect.add_argument("--max", type=int, default=50, dest="limit")
     _add_collection_args(c_collect)
 
+    # --- changes ---
+    p_changes = sub.add_parser("changes", help="Inspect append-only change feed and manage consumer cursors")
+    _add_profile_args(p_changes)
+    ch_sub = p_changes.add_subparsers(dest="action", required=True)
+
+    ch_list = ch_sub.add_parser("list", help="List append-only change events")
+    _add_bucket_arg(ch_list)
+    _add_profile_args(ch_list)
+    ch_list.add_argument("--since-seq", type=int, default=None, help="Only events with seq > N")
+    ch_list.add_argument("--consumer", help="Read starting cursor from state/consumers/<consumer>.json")
+    ch_list.add_argument(
+        "--material-only",
+        action="store_true",
+        help="Exclude trivial and identical revisions",
+    )
+    ch_list.add_argument("--connector", help="Filter by connector name")
+    ch_list.add_argument("--system", help="Filter by origin.system")
+    ch_list.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON array")
+
+    ch_ack = ch_sub.add_parser("ack", help="Advance consumer cursor to sequence N")
+    _add_bucket_arg(ch_ack)
+    _add_profile_args(ch_ack)
+    ch_ack.add_argument("--consumer", required=True, help="Consumer name (e.g. falcon-librarian, engineer)")
+    ch_ack.add_argument("--seq", required=True, type=int, help="Acknowledge through sequence number N")
+
     # --- export ---
     p_exp = sub.add_parser("export", help="Stage local exports for The Librarian or The Engineer")
     _add_profile_args(p_exp)
@@ -462,12 +488,25 @@ def build_parser() -> argparse.ArgumentParser:
         x_parser.add_argument("--connector", help="Optional connector filter")
         x_parser.add_argument("--system", help="Optional system filter")
         x_parser.add_argument("--no-attachments", action="store_true", help="Exclude attachments")
+        x_parser.add_argument(
+            "--material-only",
+            action="store_true",
+            help="Stage only initial/material revisions and skip trivial churn",
+        )
+        x_parser.add_argument("--consumer", help="Optional consumer cursor/state name")
 
     x_ticket = x_sub.add_parser("jira-ticket", help="Export normalized Jira ticket JSON + receipt for The Engineer")
     _add_bucket_arg(x_ticket)
     _add_profile_args(x_ticket)
-    x_ticket.add_argument("--receipt", required=True, dest="receipt_id", help="Receipt ID (rcpt-...)")
+    x_ticket.add_argument("--receipt", required=False, dest="receipt_id", help="Receipt ID (rcpt-...)")
     x_ticket.add_argument("--out", required=False, help="Destination private directory")
+    x_ticket.add_argument(
+        "--material-only",
+        action="store_true",
+        help="Skip trivial revisions and export only material ticket updates",
+    )
+    x_ticket.add_argument("--consumer", help="Consumer cursor name for incremental Jira ticket export")
+    x_ticket.add_argument("--since-seq", type=int, default=None, help="Export tickets changed after seq N")
 
     return parser
 
@@ -878,6 +917,33 @@ def run(argv: list[str] | None = None) -> int:
                 _print_stored_receipts(stored, id_field="page_id", include_version=True)
             return 0
 
+        if args.domain == "changes":
+            bucket = _resolve_bucket(args.bucket, profile=active_profile)
+            if args.action == "list":
+                events = list_changes(
+                    bucket,
+                    since_seq=args.since_seq,
+                    consumer=args.consumer,
+                    material_only=args.material_only,
+                    connector=args.connector,
+                    system=args.system,
+                )
+                if args.as_json:
+                    _print_json(events)
+                else:
+                    for ev in events:
+                        origin = ev["origin"]
+                        prev = ev["previous_receipt_id"] or "-"
+                        ver = ev["upstream_version"] or "-"
+                        print(
+                            f"seq={ev['seq']}\t{ev['observed_at']}\t{ev['classification']}\t"
+                            f"{origin['system']}:{origin['upstream_id']}\tv={ver}\t"
+                            f"{prev}->{ev['receipt_id']}"
+                        )
+            elif args.action == "ack":
+                _print_json(ack_consumer(bucket, args.consumer, args.seq))
+            return 0
+
         if args.domain == "export":
             bucket = _resolve_bucket(args.bucket, profile=active_profile)
             out_dir, default_actor, default_reason, consumer_include_att = _resolve_export_out(
@@ -897,6 +963,8 @@ def run(argv: list[str] | None = None) -> int:
                         connector=args.connector,
                         system=args.system,
                         include_attachments=include_att,
+                        material_only=args.material_only,
+                        consumer=args.consumer,
                     )
                 )
             elif args.action == "cohort-inbox":
@@ -907,10 +975,21 @@ def run(argv: list[str] | None = None) -> int:
                         connector=args.connector,
                         system=args.system,
                         include_attachments=include_att,
+                        material_only=args.material_only,
+                        consumer=args.consumer,
                     )
                 )
             elif args.action == "jira-ticket":
-                _print_json(export_jira_ticket(bucket, args.receipt_id, out_dir))
+                _print_json(
+                    export_jira_ticket(
+                        bucket,
+                        args.receipt_id,
+                        out_dir,
+                        material_only=args.material_only,
+                        consumer=args.consumer,
+                        since_seq=args.since_seq,
+                    )
+                )
             return 0
 
     except (BucketError, ConfigError, DropboxError, EmailConnectorError, AtlassianError) as exc:
