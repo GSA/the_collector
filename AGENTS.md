@@ -25,6 +25,10 @@
   - `the_engineer` owns the local agentic coding platform.
   - Connectors are strictly read-only (`GET` / read-only OAuth scopes); never
     add upstream write, upload, modify, or delete operations.
+- Evolve `collector.receipt/v1` additively only: add enum values to
+  `CONNECTORS` / `RENDITION_ROLES` and the schema together, never rename, remove,
+  or repurpose them. Build `upstream_version` for ServiceNow and Drive with
+  `src/collector/versions.py`.
 - Never fabricate `upstream_version` or remote identity from filenames; local
   path and `.eml` sources record `upstream_version: null`.
 - Enforce `0700` directory and `0600` file permissions on credential files and

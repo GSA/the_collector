@@ -57,9 +57,14 @@ ENV_ATLASSIAN_TOKEN = ("COLLECTOR_ATLASSIAN_TOKEN", "JIRA_TOKEN")
 MAIL_ENV_FILENAMES = ("mail.env",)
 ATLASSIAN_ENV_FILENAMES = ("atlassian.env", "jira.env")
 
-CONNECTORS = frozenset({"human-dropbox", "gmail", "eml", "jira", "confluence"})
+# collector.receipt/v1 enum policy: values are only ever added (never renamed, removed, or repurposed).
+# Readers fail closed on values outside their own set, so upgrade readers before ingesting new connectors.
+# Keep these sets identical to the enums in schemas/collector-receipt-v1.schema.json (enforced by tests).
+CONNECTORS = frozenset({"human-dropbox", "gmail", "eml", "jira", "confluence", "gdrive", "servicenow"})
 ORIGIN_KINDS = frozenset({"declared-remote", "local-path", "operator-supplied"})
-RENDITION_ROLES = frozenset({"markdown", "storage-xhtml", "normalized-ticket", "plain-text"})
+# Connectors whose canonical JSON artifact is structured evidence, never prose for .librarian-drop or cohort inboxes.
+STRUCTURED_RECORD_CONNECTORS = frozenset({"servicenow"})
+RENDITION_ROLES = frozenset({"markdown", "storage-xhtml", "normalized-ticket", "plain-text", "structured-record"})
 SOURCE_SCOPES = frozenset({"restricted", "internal", "public"})
 SOURCE_SCOPE_RANK: dict[str, int] = {"public": 0, "internal": 1, "restricted": 2}
 SCAN_COMPLETENESS = frozenset({"complete", "partial"})
