@@ -105,11 +105,11 @@ def save_mail_setup(
     webapp_url: str,
     *,
     rclone_remote: str | None = None,
-    config_file: Path | None = None,
+    config_file: Path | str | None = None,
 ) -> Path:
     if not WEBAPP_URL_RE.fullmatch(webapp_url.strip()):
         raise EmailConnectorError("Gmail web-app URL must match https://script.google.com/.../exec")
-    dest = config_file or (primary_config_dir() / MAIL_ENV_FILENAMES[0])
+    dest = Path(config_file).expanduser() if config_file is not None else (primary_config_dir() / MAIL_ENV_FILENAMES[0])
     entries = {ENV_MAIL_WEBAPP_URL[0]: webapp_url.strip()}
     if rclone_remote:
         entries[ENV_MAIL_RCLONE_REMOTE[0]] = rclone_remote.strip()
@@ -218,6 +218,7 @@ class GmailWebAppClient:
         include_attachments: bool,
         explicit_cui: bool,
         explicit_markings: list[str],
+        source_scope: str,
         seen_ids: set[str],
     ) -> tuple[list[str], dict[str, StoredReceipt]]:
         """Paginate Gmail search until `max_results` unretained messages are found or pages end."""
@@ -250,6 +251,7 @@ class GmailWebAppClient:
                     require_attachments_collected=include_attachments,
                     explicit_cui=explicit_cui,
                     explicit_markings=explicit_markings,
+                    source_scope=source_scope,
                 )
                 if hit is not None and "labels" in item:
                     try:
@@ -288,6 +290,7 @@ class GmailWebAppClient:
         include_attachments: bool = True,
         explicit_cui: bool = False,
         explicit_markings: Iterable[str] = (),
+        source_scope: str = "restricted",
         incremental: bool = False,
         full_rescan: bool = False,
         overlap_seconds: int = DEFAULT_OVERLAP_SECONDS,
@@ -329,6 +332,7 @@ class GmailWebAppClient:
                     include_attachments=include_attachments,
                     explicit_cui=explicit_cui,
                     explicit_markings=markings_list,
+                    source_scope=source_scope,
                     seen_ids=set(target_ids),
                 )
                 for mid in disc_ids:
@@ -389,6 +393,7 @@ class GmailWebAppClient:
                     require_attachments_collected=include_attachments,
                     explicit_cui=explicit_cui,
                     explicit_markings=markings_list,
+                    source_scope=source_scope,
                 )
                 if exact_hit is not None:
                     stored.append(exact_hit)
@@ -451,6 +456,7 @@ class GmailWebAppClient:
                 mime="text/markdown",
                 explicit_cui=explicit_cui,
                 explicit_markings=markings_list,
+                source_scope=source_scope,
             )
             completeness = "partial" if errors else "complete"
             metadata: dict[str, Any] = {
@@ -574,6 +580,7 @@ def collect_local_eml(
     include_attachments: bool = True,
     explicit_cui: bool = False,
     explicit_markings: Iterable[str] = (),
+    source_scope: str = "restricted",
 ) -> list[StoredReceipt]:
     """Ingest a single .eml file or directory of .eml files with extracted attachments."""
     target = assert_safe_storage_path(source_path, error_cls=EmailConnectorError)
@@ -596,6 +603,7 @@ def collect_local_eml(
             mime="text/markdown",
             explicit_cui=explicit_cui,
             explicit_markings=explicit_markings,
+            source_scope=source_scope,
         )
         safe_stem = sanitize_filename(eml_file.stem, fallback="message")
         stored.append(

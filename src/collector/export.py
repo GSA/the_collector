@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from pathlib import Path
@@ -15,6 +16,15 @@ from collector.bucket import (
     compute_upstream_key,
     ensure_private_directory,
     write_private_bytes,
+)
+from collector.changes import (
+    is_material_classification,
+    list_changes,
+    load_consumer_state,
+    normalize_diff_info,
+    read_all_changes,
+    resolve_upstream_receipts,
+    save_consumer_state,
 )
 from collector.constants import (
     LIBRARIAN_DESCRIPTOR_SUFFIX,
@@ -68,6 +78,7 @@ def _select_primary_for_librarian(receipt: dict[str, Any]) -> dict[str, Any] | N
 def _build_librarian_descriptor(
     *,
     submission_id: str,
+    correction_of: str | None,
     format_name: str,
     staged_filename: str,
     actor: str,
@@ -95,7 +106,7 @@ def _build_librarian_descriptor(
     return {
         "version": 1,
         "submission_id": submission_id,
-        "correction_of": None,
+        "correction_of": correction_of,
         "format": format_name,
         "name": staged_filename,
         "actor": actor,
@@ -103,6 +114,32 @@ def _build_librarian_descriptor(
         "origin": lib_origin,
         "expected_sha256": expected_sha256,
     }
+
+
+def _unlink_stale_drop_files(dest: Path, staged_name: str | None) -> None:
+    if not staged_name:
+        return
+    for name in (staged_name, f"{staged_name}{LIBRARIAN_DESCRIPTOR_SUFFIX}"):
+        candidate = dest / name
+        if candidate.is_file() and not candidate.is_symlink():
+            candidate.unlink(missing_ok=True)
+
+
+def _select_export_receipts(
+    bucket: CollectorBucket,
+    *,
+    connector: str | None,
+    system: str | None,
+    material_only: bool,
+) -> list[dict[str, Any]]:
+    if material_only:
+        return resolve_upstream_receipts(
+            bucket,
+            connector=connector,
+            system=system,
+            material_only=True,
+        )
+    return bucket.iter_receipts(connector=connector, system=system, latest_only=True)
 
 
 def export_librarian_drop(
@@ -114,15 +151,33 @@ def export_librarian_drop(
     connector: str | None = None,
     system: str | None = None,
     include_attachments: bool = True,
+    material_only: bool = False,
+    consumer: str | None = None,
     enforce_private: bool = True,
 ) -> dict[str, Any]:
     """Materialize a Librarian .librarian-drop directory with v1 .submission.json descriptors."""
     dest = _prepare_export_dir(out_dir, enforce_private=enforce_private)
     write_private_bytes(dest / LIBRARIAN_DROP_MARKER, b"")
 
+    state_consumer = consumer or "librarian-drop"
+    state = load_consumer_state(bucket, state_consumer)
+    tracked_items: dict[str, Any] = dict(state.get("items") or {})
+
+    # Capture feed high-water mark before selecting receipts so concurrent arrivals stay pending.
+    snapshot_events = read_all_changes(bucket)
+    snapshot_max_seq = snapshot_events[-1]["seq"] if snapshot_events else state["acked_seq"]
+
     exported = 0
+    updated = 0
     skipped = 0
-    for receipt in bucket.iter_receipts(connector=connector, system=system, latest_only=True):
+    skipped_unchanged = 0
+    receipts = _select_export_receipts(
+        bucket,
+        connector=connector,
+        system=system,
+        material_only=material_only,
+    )
+    for receipt in receipts:
         if receipt["scan_completeness"] != "complete":
             skipped += 1
             continue
@@ -142,18 +197,59 @@ def export_librarian_drop(
             skipped += 1
             continue
 
+        upstream_key = compute_upstream_key(receipt["origin"])
+        prev_item_entry = tracked_items.get(upstream_key) if isinstance(tracked_items.get(upstream_key), dict) else {}
+        prev_subs: dict[str, Any] = {}
+        if isinstance(prev_item_entry.get("submissions"), dict):
+            prev_subs = dict(prev_item_entry["submissions"])
+        next_subs: dict[str, Any] = dict(prev_subs)
+
         for tag, blob_ref, locator in items:
             fmt = _librarian_format_for(blob_ref["filename"])
             if fmt is None:
                 skipped += 1
                 continue
-            sub_hash = sha256_hex(f"{receipt['receipt_id']}\0{tag}\0{blob_ref['sha256']}".encode())[:20]
-            submission_id = f"col-{sub_hash}"
-            staged_name = sanitize_filename(f"{submission_id}-{blob_ref['filename']}")
-            item_origin = dict(receipt["origin"])
-            item_origin["locator"] = locator
+            prev_tag = prev_subs.get(tag) if isinstance(prev_subs.get(tag), dict) else None
+            same_content = (
+                prev_tag is not None
+                and prev_tag.get("sha256") == blob_ref["sha256"]
+                and prev_tag.get("filename") == blob_ref["filename"]
+                and prev_tag.get("locator") == locator
+            )
+            if same_content:
+                assert prev_tag is not None
+                revision = int(prev_tag.get("revision", 1))
+                submission_id = str(prev_tag["submission_id"])
+                correction_of = prev_tag.get("correction_of")
+                staged_name = str(prev_tag["staged_filename"])
+                staged_file = dest / staged_name
+                desc_file = dest / f"{staged_name}{LIBRARIAN_DESCRIPTOR_SUFFIX}"
+                if staged_file.is_file() and desc_file.is_file():
+                    skipped_unchanged += 1
+                    exported += 1
+                    continue
+                item_origin = dict(receipt["origin"])
+                item_origin["locator"] = locator
+                if "upstream_version" in prev_tag:
+                    item_origin["upstream_version"] = prev_tag["upstream_version"]
+            else:
+                revision = (int(prev_tag.get("revision", 1)) + 1) if prev_tag is not None else 1
+                seed = f"{receipt['receipt_id']}\0{tag}\0{blob_ref['sha256']}"
+                if revision > 1:
+                    seed = f"{seed}\0rev-{revision}"
+                sub_hash = sha256_hex(seed.encode())[:20]
+                submission_id = f"col-{sub_hash}"
+                correction_of = None
+                if prev_tag is not None and prev_tag.get("submission_id") != submission_id:
+                    correction_of = str(prev_tag["submission_id"])
+                    _unlink_stale_drop_files(dest, prev_tag.get("staged_filename"))
+                staged_name = sanitize_filename(f"{submission_id}-{blob_ref['filename']}")
+                item_origin = dict(receipt["origin"])
+                item_origin["locator"] = locator
+
             descriptor = _build_librarian_descriptor(
                 submission_id=submission_id,
+                correction_of=correction_of,
                 format_name=fmt,
                 staged_filename=staged_name,
                 actor=actor,
@@ -163,9 +259,46 @@ def export_librarian_drop(
             )
             write_private_bytes(dest / staged_name, bucket.read_blob(blob_ref))
             write_private_bytes(dest / f"{staged_name}{LIBRARIAN_DESCRIPTOR_SUFFIX}", canonical_json_bytes(descriptor))
+            next_subs[tag] = {
+                "receipt_id": receipt["receipt_id"],
+                "submission_id": submission_id,
+                "correction_of": correction_of,
+                "revision": revision,
+                "sha256": blob_ref["sha256"],
+                "filename": blob_ref["filename"],
+                "locator": locator,
+                "upstream_version": item_origin["upstream_version"],
+                "staged_filename": staged_name,
+            }
             exported += 1
+            updated += 1
 
-    return {"drop_dir": str(dest), "exported_submissions": exported, "skipped_items": skipped}
+        merged_entry = dict(prev_item_entry)
+        merged_entry.update(
+            {
+                "receipt_id": receipt["receipt_id"],
+                "upstream_version": receipt["origin"]["upstream_version"],
+                "submissions": next_subs,
+            }
+        )
+        tracked_items[upstream_key] = merged_entry
+
+    if consumer is not None and snapshot_max_seq > state["acked_seq"]:
+        state["acked_seq"] = snapshot_max_seq
+    state["items"] = tracked_items
+    save_consumer_state(bucket, state_consumer, state)
+
+    result: dict[str, Any] = {
+        "drop_dir": str(dest),
+        "exported_submissions": exported,
+        "updated_submissions": updated,
+        "skipped_items": skipped,
+        "skipped_unchanged": skipped_unchanged,
+    }
+    if consumer is not None:
+        result["consumer"] = consumer
+        result["acked_seq"] = state["acked_seq"]
+    return result
 
 
 def export_cohort_inbox(
@@ -175,6 +308,8 @@ def export_cohort_inbox(
     connector: str | None = None,
     system: str | None = None,
     include_attachments: bool = True,
+    material_only: bool = False,
+    consumer: str | None = None,
     enforce_private: bool = True,
 ) -> dict[str, Any]:
     """Materialize a deterministic, collision-resistant cohort --inbox tree."""
@@ -199,7 +334,17 @@ def export_cohort_inbox(
             att_name = sanitize_filename(f"att-{idx:02d}-{att['filename']}")
             _stage_file(target_dir / att_name, att)
 
-    for receipt in bucket.iter_receipts(connector=connector, system=system, latest_only=True):
+    state = load_consumer_state(bucket, consumer) if consumer is not None else None
+    snapshot_events = read_all_changes(bucket) if consumer is not None else []
+    snapshot_max_seq = snapshot_events[-1]["seq"] if snapshot_events else (state["acked_seq"] if state else 0)
+
+    receipts = _select_export_receipts(
+        bucket,
+        connector=connector,
+        system=system,
+        material_only=material_only,
+    )
+    for receipt in receipts:
         id_tag = compute_upstream_key(receipt["origin"])[:12]
         if receipt["origin"]["kind"] == "local-path":
             # Preserve safe relative paths under system root for local-path dropboxes,
@@ -243,25 +388,183 @@ def export_cohort_inbox(
         if include_attachments:
             _stage_attachments(item_dir, receipt["attachments"])
 
-    return {"inbox_dir": str(dest), "files_written": files_written}
+    result: dict[str, Any] = {"inbox_dir": str(dest), "files_written": files_written}
+    if consumer is not None and state is not None:
+        tracked = dict(state.get("items") or {})
+        for receipt in receipts:
+            ukey = compute_upstream_key(receipt["origin"])
+            prev_entry = tracked.get(ukey) if isinstance(tracked.get(ukey), dict) else {}
+            merged = dict(prev_entry)
+            merged.update(
+                {
+                    "receipt_id": receipt["receipt_id"],
+                    "upstream_version": receipt["origin"]["upstream_version"],
+                }
+            )
+            tracked[ukey] = merged
+        if snapshot_max_seq > state["acked_seq"]:
+            state["acked_seq"] = snapshot_max_seq
+        state["items"] = tracked
+        save_consumer_state(bucket, consumer, state)
+        result["consumer"] = consumer
+        result["acked_seq"] = state["acked_seq"]
+    return result
+
+
+def _stage_single_ticket_bundle(
+    bucket: CollectorBucket,
+    receipt: dict[str, Any],
+    dest: Path,
+    *,
+    previous_receipt_id: str | None = None,
+) -> dict[str, Any]:
+    rendition = next((r for r in receipt["renditions"] if r["role"] == "normalized-ticket"), None)
+    if rendition is None:
+        raise BucketError(f"Receipt {receipt['receipt_id']} has no normalized-ticket rendition")
+    dest.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(dest, 0o700)
+    ticket_path = dest / "ticket.json"
+    receipt_out = dest / "collector-receipt.json"
+    prev_out = dest / "previous-receipt.json"
+    write_private_bytes(ticket_path, bucket.read_blob(rendition))
+    write_private_bytes(receipt_out, canonical_json_bytes(receipt))
+    out: dict[str, Any] = {
+        "receipt_id": receipt["receipt_id"],
+        "upstream_id": receipt["origin"]["upstream_id"],
+        "ticket_json": str(ticket_path),
+        "receipt_json": str(receipt_out),
+    }
+    if previous_receipt_id and previous_receipt_id != receipt["receipt_id"]:
+        prev_receipt = bucket.get_receipt(previous_receipt_id)
+        write_private_bytes(prev_out, canonical_json_bytes(prev_receipt))
+        out["previous_receipt_id"] = previous_receipt_id
+        out["previous_receipt_json"] = str(prev_out)
+    elif prev_out.exists() or prev_out.is_symlink():
+        if prev_out.is_symlink():
+            raise BucketError(f"Refusing symlinked previous receipt path: {prev_out}")
+        prev_out.unlink(missing_ok=True)
+    return out
+
+
+def _predecessor_from_history(history: list[dict[str, Any]], target_receipt_id: str) -> str | None:
+    for hist in history:
+        if hist.get("receipt_id") == target_receipt_id:
+            return hist.get("previous_receipt_id")
+    return None
 
 
 def export_jira_ticket(
     bucket: CollectorBucket,
-    receipt_id: str,
+    receipt_id: str | None,
     out_dir: Path | str,
     *,
+    material_only: bool = False,
+    consumer: str | None = None,
+    since_seq: int | None = None,
     enforce_private: bool = True,
-) -> dict[str, str]:
-    """Export a retained Jira receipt's normalized-ticket JSON and provenance receipt for Engineer."""
-    receipt = bucket.get_receipt(receipt_id)
-    rendition = next((r for r in receipt["renditions"] if r["role"] == "normalized-ticket"), None)
-    if rendition is None:
-        raise BucketError(f"Receipt {receipt_id} has no normalized-ticket rendition")
+) -> dict[str, Any]:
+    """Export retained Jira normalized-ticket JSON and provenance receipt(s) for Engineer."""
     dest = _prepare_export_dir(out_dir, enforce_private=enforce_private)
 
-    ticket_path = dest / "ticket.json"
-    receipt_out = dest / "collector-receipt.json"
-    write_private_bytes(ticket_path, bucket.read_blob(rendition))
-    write_private_bytes(receipt_out, canonical_json_bytes(receipt))
-    return {"ticket_json": str(ticket_path), "receipt_json": str(receipt_out)}
+    if receipt_id is not None:
+        receipt = bucket.get_receipt(receipt_id)
+        upstream_key = compute_upstream_key(receipt["origin"])
+        idx_path = bucket.upstream_index_dir / f"{upstream_key}.json"
+        previous_receipt_id: str | None = None
+        if idx_path.is_file():
+            entry = json.loads(idx_path.read_text(encoding="utf-8"))
+            history = list(entry.get("history") or ())
+            previous_receipt_id = _predecessor_from_history(history, receipt["receipt_id"])
+            if material_only:
+                hist_cls: str | None = None
+                for hist in history:
+                    if hist.get("receipt_id") == receipt["receipt_id"]:
+                        hist_cls = hist.get("classification")
+                        break
+                diff_info = normalize_diff_info(
+                    receipt,
+                    previous_receipt_id=previous_receipt_id,
+                    diff={"classification": hist_cls} if hist_cls else None,
+                )
+                if not is_material_classification(diff_info["classification"]):
+                    mat_id = entry.get("latest_material_receipt_id")
+                    if mat_id and mat_id != receipt["receipt_id"]:
+                        receipt = bucket.get_receipt(mat_id)
+                        previous_receipt_id = _predecessor_from_history(history, receipt["receipt_id"])
+        bundle = _stage_single_ticket_bundle(
+            bucket,
+            receipt,
+            dest,
+            previous_receipt_id=previous_receipt_id,
+        )
+        return bundle
+
+    if consumer is None and since_seq is None:
+        raise BucketError("Specify --receipt <id>, --consumer <name>, or --since-seq <n> for jira-ticket export")
+
+    state = load_consumer_state(bucket, consumer) if consumer is not None else None
+    tracked = dict(state.get("items") or {}) if state is not None else {}
+
+    all_events = list_changes(
+        bucket,
+        since_seq=since_seq,
+        consumer=consumer,
+        material_only=False,
+    )
+    snapshot_max_seq = all_events[-1]["seq"] if all_events else (state["acked_seq"] if state else 0)
+    events = (
+        [ev for ev in all_events if is_material_classification(ev["classification"])]
+        if material_only
+        else all_events
+    )
+
+    latest_event_by_key: dict[str, dict[str, Any]] = {}
+    for ev in events:
+        latest_event_by_key[ev["upstream_key"]] = ev
+
+    exported_bundles: list[dict[str, Any]] = []
+    for ukey, ev in latest_event_by_key.items():
+        candidate = bucket.get_receipt(ev["receipt_id"])
+        if not any(r["role"] == "normalized-ticket" for r in candidate["renditions"]):
+            continue
+        prev_tracked = tracked.get(ukey) if isinstance(tracked.get(ukey), dict) else None
+        prev_receipt_id = (
+            prev_tracked.get("receipt_id")
+            if prev_tracked and prev_tracked.get("receipt_id")
+            else ev.get("previous_receipt_id")
+        )
+        if prev_receipt_id == candidate["receipt_id"]:
+            continue
+        id_tag = ukey[:12]
+        item_dir = dest / f"{_safe_segment(candidate['origin']['upstream_id'])}--{id_tag}"
+        bundle = _stage_single_ticket_bundle(
+            bucket,
+            candidate,
+            item_dir,
+            previous_receipt_id=prev_receipt_id,
+        )
+        exported_bundles.append(bundle)
+        merged_tracked = dict(prev_tracked or {})
+        merged_tracked.update(
+            {
+                "receipt_id": candidate["receipt_id"],
+                "upstream_version": candidate["origin"]["upstream_version"],
+            }
+        )
+        tracked[ukey] = merged_tracked
+
+    if consumer is not None and state is not None:
+        if snapshot_max_seq > state["acked_seq"]:
+            state["acked_seq"] = snapshot_max_seq
+        state["items"] = tracked
+        save_consumer_state(bucket, consumer, state)
+
+    result: dict[str, Any] = {
+        "tickets_dir": str(dest),
+        "exported_tickets": len(exported_bundles),
+        "tickets": exported_bundles,
+    }
+    if consumer is not None and state is not None:
+        result["consumer"] = consumer
+        result["acked_seq"] = state["acked_seq"]
+    return result

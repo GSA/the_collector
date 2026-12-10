@@ -122,7 +122,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(bucket_status["scopes"][0]["connector"], "jira")
 
             # Verify parser accepts --incremental, --full-rescan, --overlap-seconds, --profile, --cursor-state
-            from collector.cli import build_parser
+            from collector.cli import _effective_profile_name, build_parser
 
             parser = build_parser()
             jira_args = parser.parse_args(
@@ -143,7 +143,7 @@ class CliTests(unittest.TestCase):
             self.assertTrue(jira_args.incremental)
             self.assertFalse(jira_args.full_rescan)
             self.assertEqual(jira_args.overlap_seconds, 180)
-            self.assertEqual(jira_args.profile, "ops")
+            self.assertEqual(_effective_profile_name(jira_args), "ops")
 
             conf_args = parser.parse_args(
                 [
@@ -157,6 +157,70 @@ class CliTests(unittest.TestCase):
                 ]
             )
             self.assertTrue(conf_args.full_rescan)
+
+    def test_cli_changes_list_ack_and_material_only_exports(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bucket_dir = root / "bucket"
+            inbox_dir = root / "inbox"
+            drop_dir = root / "drop"
+            inbox_dir.mkdir()
+
+            (inbox_dir / "spec.md").write_text("# Spec v1\n", encoding="utf-8")
+            self._run_json(["dropbox", "scan", str(inbox_dir), "--bucket", str(bucket_dir)])
+
+            (inbox_dir / "spec.md").write_text("# Spec v2\n", encoding="utf-8")
+            self._run_json(["dropbox", "scan", str(inbox_dir), "--bucket", str(bucket_dir)])
+
+            changes_all = self._run_json(["changes", "list", "--bucket", str(bucket_dir), "--json"])
+            assert isinstance(changes_all, list)
+            self.assertEqual([c["seq"] for c in changes_all], [1, 2])
+            self.assertEqual([c["classification"] for c in changes_all], ["initial", "material"])
+
+            # Text output without --json
+            text_out = io.StringIO()
+            with contextlib.redirect_stdout(text_out):
+                rc = run(["changes", "list", "--bucket", str(bucket_dir), "--since-seq", "1"])
+            self.assertEqual(rc, 0)
+            self.assertIn("seq=2", text_out.getvalue())
+
+            ack_res = self._run_json(
+                ["changes", "ack", "--bucket", str(bucket_dir), "--consumer", "falcon-librarian", "--seq", "1"]
+            )
+            assert isinstance(ack_res, dict)
+            self.assertEqual(ack_res["acked_seq"], 1)
+
+            since_cursor = self._run_json(
+                [
+                    "changes",
+                    "list",
+                    "--bucket",
+                    str(bucket_dir),
+                    "--consumer",
+                    "falcon-librarian",
+                    "--material-only",
+                    "--json",
+                ]
+            )
+            assert isinstance(since_cursor, list)
+            self.assertEqual([c["seq"] for c in since_cursor], [2])
+
+            drop_res = self._run_json(
+                [
+                    "export",
+                    "librarian-drop",
+                    "--bucket",
+                    str(bucket_dir),
+                    "--out",
+                    str(drop_dir),
+                    "--consumer",
+                    "falcon-librarian",
+                    "--material-only",
+                ]
+            )
+            assert isinstance(drop_res, dict)
+            self.assertEqual(drop_res["exported_submissions"], 1)
+            self.assertEqual(drop_res["acked_seq"], 2)
 
 
 if __name__ == "__main__":

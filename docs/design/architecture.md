@@ -31,7 +31,52 @@ own authority boundaries:
   - A `collector.receipt/v1` receipt proves **retained bytes and observed
     origin** only; it never asserts Librarian qualification or review.
 
-## 2. Content-Addressed Bucket Layout
+## 2. Dual Product/Instance Structure and Multi-Project Profiles
+
+`GSA/the_collector` separates public product code (`~/the_collector`) from
+private operator instances (for example `~/alpha-collector`). A single upstream
+credential (such as an Atlassian API token) can often read multiple Jira
+projects and Confluence spaces with different audiences and handling rules.
+Multi-project profiles prevent corpus cross-contamination and keep `git status`
+clean in both the product repo and instance clones:
+
+```text
+<instance_root>/
+  config/
+    profiles.example.json                   # Tracked synthetic template (collector.profiles/v1)
+    profiles.local.json                     # Gitignored 0600 live profile definitions
+  .local/
+    instance.json                           # Gitignored 0600 binding (collector.instance/v1)
+    runbook/                                # Gitignored 0700 operator notes & schedules
+    bucket/<profile>/                       # Isolated 0700 CollectorBucket per profile
+    state/<profile>/                        # Isolated 0700 sync/cursor state per profile
+    outbox/<profile>/                       # Isolated 0700 downstream export staging per profile
+```
+
+### Profile Enforcement Guarantees (`collector.profiles/v1`)
+
+1. **Fail-closed audience and handling floor**: Every profile in
+   `config/profiles.local.json` must declare a non-empty `audience` and
+   `handling` object (`source_scope`, `cui` boolean, and `markings` list).
+   Items collected under `--profile <name>` inherit the stricter of the
+   profile's `source_scope` (`restricted > internal > public`) and any CLI
+   flags, plus the union of profile and CLI markings.
+2. **Disjoint storage**: Validation rejects any configuration where two
+   profiles share or nest `bucket`, `state_dir`, `outbox_dir`, or consumer
+   `out_dir` paths, or where any storage path is tracked by Git.
+3. **Fail-closed upstream allowlists**:
+   - **Jira**: `jira.allow_projects` restricts `jira search`, `jira get`,
+     `jira collect`, and `jira collect-xml` under `--profile <name>`. JQL
+     queries are rejected if they reference disallowed project or issue keys
+     and are wrapped with `project IN (...)`; fetched and XML-parsed issues are
+     verified against `allow_projects` before bucket recording.
+   - **Confluence**: `confluence.allow_spaces` restricts `confluence spaces`,
+     `confluence search`, `confluence get`, and `confluence collect` under
+     `--profile <name>`. CQL queries are rejected if they reference disallowed
+     spaces and are wrapped with `space IN (...)`; fetched pages are verified
+     against `allow_spaces` by `page.space.key` before bucket recording.
+
+## 3. Content-Addressed Bucket Layout
 
 Every bucket root is private (`0700` directories, `0600` files) and refuses
 locations tracked by Git:
@@ -46,8 +91,10 @@ locations tracked by Git:
     rcpt-<24-hex>.json                      # Canonical UTF-8 collector.receipt/v1 JSON
   index/
     by-upstream/<24-hex>.json               # Upstream identity -> latest receipt + version history
+    changes.jsonl                           # Append-only collector.change/v1 change feed
   state/
     cursors.json                            # Per-(profile, connector, scope_key) watermarks & sync cursors
+    consumers/<consumer>.json               # Per-consumer cursor & exported submission state
 ```
 
 ### Idempotency, Version History, and Incremental Cursors
@@ -69,7 +116,7 @@ locations tracked by Git:
    redundant page bodies, and advance watermarks only after all items in the
    batch are durably recorded with `scan_completeness == "complete"`.
 
-## 3. Provenance Contract (`collector.receipt/v1`)
+## 4. Provenance Contract (`collector.receipt/v1`)
 
 Defined formally in [`schemas/collector-receipt-v1.schema.json`](../../schemas/collector-receipt-v1.schema.json):
 
@@ -91,7 +138,7 @@ Defined formally in [`schemas/collector-receipt-v1.schema.json`](../../schemas/c
 | `attachments` | Content-addressed upstream attachments (`attachment_id`, `filename`, `mime`, `sha256`, `byte_length`, `blob_path`). |
 | `handling` | `cui` boolean, explicit/detected `markings` list, `detected_banner`, and `source_scope` (`"restricted"` default, `"internal"`, or `"public"`). |
 
-## 4. Connector Contracts
+## 5. Connector Contracts
 
 1. **Local Dropbox (`collector dropbox`, `kx32`)**:
    - Recursively scans a local directory without following symlinks (`O_NOFOLLOW`
@@ -123,17 +170,29 @@ Defined formally in [`schemas/collector-receipt-v1.schema.json`](../../schemas/c
      `storage-xhtml` + `markdown` renditions + child attachments with explicit
      `"partial"` reporting if any attachment download fails.
 
-## 5. Handoff Bridges to The Librarian and The Engineer
+## 6. Handoff Bridges to The Librarian and The Engineer
 
-- **`collector export librarian-drop --bucket B --out DIR`**: Materializes a
-  Librarian marked drop directory (`.librarian-drop` + `<name>.submission.json`
-  version 1 descriptors conforming to `tools.intake.upload:validate_descriptor`)
-  mapping supported file extensions to Librarian format classes (`pdf`, `image`,
-  `odt`, `text`, `mhtml`, `docx`, `xlsx`, `pptx`, `rtf`) and preserving exact
-  `origin` (`kind`, `system`, `locator`, `version`) and `expected_sha256`.
-- **`collector export cohort-inbox --bucket B --out DIR`**: Materializes a
-  deterministic `<system>/<upstream_id>/<filename>` tree for
-  `python -m tools.intake.cohort classify|ingest|qualify --inbox DIR`.
-- **`collector export jira-ticket --bucket B --receipt ID --out DIR`**: Exports
-  the retained `normalized-ticket` JSON + provenance summary for Engineer's
-  Jira-to-Kata decomposition workflow.
+- **`collector changes list` / `collector changes ack`**: Reads the append-only
+  `index/changes.jsonl` stream (`collector.change/v1` events with monotonic
+  `seq`, `previous_receipt_id`, `receipt_id`, `classification`,
+  `changed_fields`, and `changed_sections`) and advances per-consumer cursors
+  in `state/consumers/<consumer>.json`. Receipts without an explicit diff
+  `classification` default to `initial` (first observation) or `material`
+  (subsequent revisions).
+- **`collector export librarian-drop --bucket B --out DIR [--material-only] [--consumer NAME]`**:
+  Materializes a Librarian marked drop directory (`.librarian-drop` +
+  `<name>.submission.json` version 1 descriptors conforming to
+  `tools.intake.upload:validate_descriptor`) mapping supported file extensions
+  to Librarian format classes (`pdf`, `image`, `odt`, `text`, `mhtml`, `docx`,
+  `xlsx`, `pptx`, `rtf`), preserving exact `origin` (`kind`, `system`,
+  `locator`, `version`) and `expected_sha256`, and chaining
+  `correction_of: <previous_submission_id>` across updated revisions while
+  skipping `trivial` churn when `--material-only` is set.
+- **`collector export cohort-inbox --bucket B --out DIR [--material-only] [--consumer NAME]`**:
+  Materializes a deterministic `<system>/<upstream_id>/<filename>` tree for
+  `python -m tools.intake.cohort classify|ingest|qualify --inbox DIR`, keeping
+  the latest material revision staged when `--material-only` is enabled.
+- **`collector export jira-ticket --bucket B (--receipt ID | --consumer NAME | --since-seq N) --out DIR [--material-only]`**:
+  Exports retained `normalized-ticket` JSON + provenance receipt (and
+  `previous-receipt.json` when superseding a prior revision) for Engineer's
+  Jira-to-Kata decomposition and staleness workflows.

@@ -24,7 +24,12 @@ from collector.bucket import (
     utc_now_iso,
     write_private_bytes,
 )
-from collector.constants import CURSOR_SCHEMA, CURSOR_STATE_FILENAME, DEFAULT_OVERLAP_SECONDS
+from collector.constants import (
+    CURSOR_SCHEMA,
+    CURSOR_STATE_FILENAME,
+    DEFAULT_OVERLAP_SECONDS,
+    SOURCE_SCOPE_RANK,
+)
 
 
 class CursorError(BucketError):
@@ -563,6 +568,7 @@ def preflight_upstream_version(
     require_attachments_collected: bool = False,
     explicit_cui: bool = False,
     explicit_markings: Iterable[str] = (),
+    source_scope: str | None = None,
 ) -> StoredReceipt | None:
     """Check index/by-upstream/<key>.json for an existing complete receipt matching upstream_version.
 
@@ -622,6 +628,10 @@ def preflight_upstream_version(
             continue
         if req_markings and not req_markings.issubset(set(receipt["handling"].get("markings") or [])):
             continue
+        if source_scope is not None:
+            stored_scope = str(receipt["handling"].get("source_scope") or "restricted")
+            if SOURCE_SCOPE_RANK.get(stored_scope, 0) < SOURCE_SCOPE_RANK.get(source_scope, 0):
+                continue
         if expected_att_sorted is not None:
             actual_att_sorted = sorted(str(a.get("attachment_id") or "") for a in receipt.get("attachments") or [])
             if actual_att_sorted != expected_att_sorted:
@@ -650,6 +660,7 @@ def preflight_drive_item(
     upstream_version: str | None = None,
     explicit_cui: bool = False,
     explicit_markings: Iterable[str] = (),
+    source_scope: str | None = None,
 ) -> StoredReceipt | None:
     """Preflight a Google Drive item using upstream_version or metadata (modifiedTime + md5Checksum/version)."""
     candidate = preflight_upstream_version(
@@ -662,6 +673,7 @@ def preflight_drive_item(
         allow_unversioned_immutable=True,
         explicit_cui=explicit_cui,
         explicit_markings=explicit_markings,
+        source_scope=source_scope,
     )
     if candidate is None:
         return None
