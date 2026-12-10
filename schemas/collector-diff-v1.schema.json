@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/GSA/the_collector/schemas/collector-diff-v1.schema.json",
+  "title": "collector.diff/v1",
+  "description": "Source-aware revision diff and materiality classification between consecutive collector.receipt/v1 observations.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "previous_receipt_id",
+    "receipt_id",
+    "previous_upstream_version",
+    "upstream_version",
+    "classification",
+    "reasons",
+    "changed_fields",
+    "changed_sections",
+    "added_comments_count",
+    "attachments_delta"
+  ],
+  "properties": {
+    "schema": {
+      "const": "collector.diff/v1"
+    },
+    "previous_receipt_id": {
+      "type": ["string", "null"],
+      "pattern": "^rcpt-[0-9a-f]{24}$"
+    },
+    "receipt_id": {
+      "type": "string",
+      "pattern": "^rcpt-[0-9a-f]{24}$"
+    },
+    "previous_upstream_version": {
+      "type": ["string", "null"],
+      "maxLength": 200
+    },
+    "upstream_version": {
+      "type": ["string", "null"],
+      "maxLength": 200
+    },
+    "classification": {
+      "type": "string",
+      "enum": ["initial", "identical", "trivial", "material"]
+    },
+    "reasons": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 200
+      }
+    },
+    "changed_fields": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 200
+      }
+    },
+    "changed_sections": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 200
+      }
+    },
+    "added_comments_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "attachments_delta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["added", "removed", "modified"],
+      "properties": {
+        "added": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "removed": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "modified": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        }
+      }
+    }
+  }
+}

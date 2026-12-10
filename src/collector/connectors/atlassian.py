@@ -212,6 +212,28 @@ def jira_issue_to_normalized(issue: dict[str, Any], base_url: str) -> dict[str, 
                 "body_text": _adf_to_text(item.get("body")).strip(),
             }
         )
+    resolution_obj = fields.get("resolution")
+    resolution_name = (
+        str(resolution_obj.get("name") or "")
+        if isinstance(resolution_obj, dict)
+        else str(resolution_obj or "")
+    ).strip() or None
+    security_obj = fields.get("security")
+    security_name = (
+        str(security_obj.get("name") or "")
+        if isinstance(security_obj, dict)
+        else str(security_obj or "")
+    ).strip() or None
+    fix_versions = [
+        str(v.get("name"))
+        for v in (fields.get("fixVersions") or [])
+        if isinstance(v, dict) and v.get("name")
+    ]
+    components = [
+        str(c.get("name"))
+        for c in (fields.get("components") or [])
+        if isinstance(c, dict) and c.get("name")
+    ]
     return {
         "key": key,
         "id": str(issue.get("id") or ""),
@@ -219,6 +241,7 @@ def jira_issue_to_normalized(issue: dict[str, Any], base_url: str) -> dict[str, 
         "summary": str(fields.get("summary") or ""),
         "type": str((fields.get("issuetype") or {}).get("name") or ""),
         "status": str((fields.get("status") or {}).get("name") or ""),
+        "resolution": resolution_name,
         "priority": str((fields.get("priority") or {}).get("name") or "-"),
         "assignee": _user_display_name(fields.get("assignee")),
         "reporter": _user_display_name(fields.get("reporter")),
@@ -228,6 +251,9 @@ def jira_issue_to_normalized(issue: dict[str, Any], base_url: str) -> dict[str, 
             "name": project_obj.get("name"),
         },
         "labels": list(fields.get("labels") or []),
+        "fix_versions": fix_versions,
+        "components": components,
+        "security_level": security_name,
         "created": str(fields.get("created") or ""),
         "updated": str(fields.get("updated") or ""),
         "site": base_url.rstrip("/"),
@@ -396,7 +422,7 @@ class AtlassianClient:
         issue = self._get_json(
             self.base_url,
             f"/rest/api/2/issue/{urllib.parse.quote(key)}",
-            {"fields": JIRA_DETAIL_FIELDS},
+            {"fields": f"{JIRA_DETAIL_FIELDS},resolution,fixVersions,security", "expand": "changelog"},
         )
         self._verify_jira_issue_allowed(issue, allow_projects)
         return issue
@@ -592,7 +618,7 @@ class AtlassianClient:
         page = self._get_json(
             self.confluence_base,
             f"/rest/api/content/{cleaned}",
-            {"expand": "body.storage,version,space,ancestors"},
+            {"expand": "body.storage,version,space,ancestors,metadata.labels"},
         )
         self._verify_confluence_page_allowed(page, allow_spaces)
         return page
