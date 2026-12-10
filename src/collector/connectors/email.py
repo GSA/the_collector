@@ -253,10 +253,14 @@ class GmailWebAppClient:
                     explicit_markings=explicit_markings,
                     source_scope=source_scope,
                 )
-                if hit is not None and "labels" in item:
+                if hit is not None:
                     try:
                         stored_msg = json.loads(bucket.read_blob(hit.receipt["artifact"]).decode("utf-8"))
-                        if stored_msg.get("labels") != item.get("labels"):
+                        if "labels" in item:
+                            if stored_msg.get("labels") != item.get("labels"):
+                                hit = None
+                        elif "labels" in stored_msg:
+                            # Older web-app search response without labels: cannot certify mutable labels unchanged
                             hit = None
                     except Exception:
                         hit = None
@@ -316,6 +320,7 @@ class GmailWebAppClient:
             instance=instance or self.webapp_url,
             query=query,
             message_ids=mid_list,
+            include_attachments=include_attachments,
         )
 
         target_ids = list(mid_list)
@@ -496,7 +501,7 @@ class GmailWebAppClient:
                 )
             )
 
-        if use_incremental:
+        if use_incremental and (mid_list or (query and max_results > 0)):
             store.commit_batch(
                 "gmail",
                 scope_key,

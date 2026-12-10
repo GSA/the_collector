@@ -277,7 +277,9 @@ class EmailConnectorTests(unittest.TestCase):
                 all_ids = ["m1", "m2", "m3"]
                 batch = all_ids[page : page + req_max]
                 next_idx = page + len(batch)
-                payload: dict[str, object] = {"messages": [{"id": mid} for mid in batch]}
+                payload: dict[str, object] = {
+                    "messages": [{"id": mid, "labels": labels_by_id[mid]} for mid in batch]
+                }
                 if next_idx < len(all_ids):
                     payload["next"] = str(next_idx)
                 return json.dumps(payload).encode()
@@ -325,6 +327,31 @@ class EmailConnectorTests(unittest.TestCase):
         retained1 = {r["origin"]["upstream_id"] for r in self.bucket.iter_receipts(connector="gmail", latest_only=True)}
         self.assertEqual(retained1, {"m1", "m2", "m3"})
         self.assertTrue(any(r.receipt["origin"]["upstream_id"] == "m3" and r.created for r in inc1))
+
+        # Incremental query relabeling (even when search omits labels) and A -> B -> A revert
+        # must update the latest receipt pointer in by-upstream without re-downloading attachments!
+        att_calls.clear()
+        labels_by_id["m2"] = ["INBOX", "IMPORTANT"]
+        relabel_inc = client.collect_messages(self.bucket, query="label:inbox", max_results=3, incremental=True)
+        m2_relabel = next(r for r in relabel_inc if r.receipt["origin"]["upstream_id"] == "m2")
+        self.assertTrue(m2_relabel.created)
+        self.assertEqual(att_calls, [])
+
+        # Revert m2 labels back to ["INBOX"] (A -> B -> A)
+        labels_by_id["m2"] = ["INBOX"]
+        revert_inc = client.collect_messages(self.bucket, query="label:inbox", max_results=3, incremental=True)
+        m2_revert = next(r for r in revert_inc if r.receipt["origin"]["upstream_id"] == "m2")
+        self.assertFalse(m2_revert.created)
+        self.assertEqual(att_calls, [])
+
+        latest_m2 = next(
+            r
+            for r in self.bucket.iter_receipts(connector="gmail", latest_only=True)
+            if r["origin"]["upstream_id"] == "m2"
+        )
+        self.assertEqual(latest_m2["receipt_id"], m2_revert.receipt["receipt_id"])
+        latest_m2_json = json.loads(self.bucket.read_blob(latest_m2["artifact"]).decode("utf-8"))
+        self.assertEqual(latest_m2_json["labels"], ["INBOX"])
 
 
 if __name__ == "__main__":

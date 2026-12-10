@@ -295,6 +295,7 @@ def build_scope_key(
     query: str | None = None,
     message_ids: Iterable[str] = (),
     drive_scope: str | None = None,
+    include_attachments: bool = True,
 ) -> str:
     """Derive a stable human-readable scope_key for a connector invocation."""
     parts: list[str] = []
@@ -319,6 +320,8 @@ def build_scope_key(
         parts.append(f"messages:{','.join(mid_list)}")
     if drive_scope and drive_scope.strip():
         parts.append(f"drive:{drive_scope.strip()}")
+    if not include_attachments:
+        parts.append("attachments:false")
     return "|".join(parts) if parts else f"{connector}:default"
 
 
@@ -452,7 +455,7 @@ class CursorStore:
             if candidate_timestamps:
                 new_watermark = max(candidate_timestamps).strftime("%Y-%m-%dT%H:%M:%SZ")
             else:
-                new_watermark = existing.watermark_updated_at if existing else run_ts
+                new_watermark = existing.watermark_updated_at if existing else None
             new_page_cursor = page_cursor if page_cursor is not None else (existing.page_cursor if existing else None)
             new_history_id = history_id if history_id is not None else (existing.history_id if existing else None)
             new_page_token = page_token if page_token is not None else (existing.page_token if existing else None)
@@ -641,6 +644,8 @@ def preflight_upstream_version(
             if actual_comm_list is None or actual_comm_list != expected_comm_list:
                 continue
 
+        if rid != latest_id:
+            bucket._update_upstream_index(receipt)
         receipt_path = bucket.receipts_dir / f"{rid}.json"
         return StoredReceipt(receipt=receipt, receipt_path=receipt_path, created=False)
 

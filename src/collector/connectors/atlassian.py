@@ -535,14 +535,20 @@ class AtlassianClient:
         use_incremental = bool(incremental and not full_rescan)
         use_preflight = not full_rescan
         store = cursor_store or CursorStore(bucket)
-        scope_key = build_scope_key("jira", instance=self.base_url, jql=jql, keys=key_list)
+        scope_key = build_scope_key(
+            "jira",
+            instance=self.base_url,
+            jql=jql,
+            keys=key_list,
+            include_attachments=include_attachments,
+        )
         prior_cursor = store.get_cursor("jira", scope_key, profile=profile) if use_incremental else None
 
         target_keys = list(key_list)
         search_versions: dict[str, str | None] = {}
         preflight_hits: dict[str, StoredReceipt] = {}
         jql_keys: set[str] = set()
-        if jql:
+        if jql and limit > 0:
             if use_incremental:
                 effective_jql = build_incremental_jql(
                     jql,
@@ -686,7 +692,7 @@ class AtlassianClient:
                 )
             )
 
-        if use_incremental:
+        if use_incremental and (key_list or (jql and limit > 0)):
             store.commit_batch(
                 "jira",
                 scope_key,
@@ -914,6 +920,7 @@ class AtlassianClient:
             space_key=space_key,
             cql=cql,
             page_ids=pid_list,
+            include_attachments=include_attachments,
         )
         prior_cursor = store.get_cursor("confluence", scope_key, profile=profile) if use_incremental else None
 
@@ -930,7 +937,7 @@ class AtlassianClient:
             elif not re.fullmatch(r"[A-Za-z0-9_~-]+", space_key):
                 raise AtlassianError(f"Invalid Confluence space key: {space_key!r}")
             query_cql = f'space = "{space_key}" AND type = page ORDER BY id ASC'
-        if query_cql:
+        if query_cql and limit > 0:
             if use_incremental:
                 effective_cql = build_incremental_cql(
                     query_cql,
@@ -1096,7 +1103,7 @@ class AtlassianClient:
                 )
             )
 
-        if use_incremental:
+        if use_incremental and (pid_list or (query_cql and limit > 0)):
             store.commit_batch(
                 "confluence",
                 scope_key,

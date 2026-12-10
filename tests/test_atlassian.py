@@ -728,6 +728,103 @@ class AtlassianConnectorTests(unittest.TestCase):
         self.assertEqual(retained_after_inc2, {"PROJ-1", "PROJ-2", "PROJ-3", "PROJ-4"})
         self.assertTrue(any(r.receipt["origin"]["upstream_id"] == "PROJ-4" and r.created for r in inc2))
 
+    def test_zero_limit_and_attachment_policy_change_do_not_hide_older_items(self) -> None:
+        att_downloads: list[str] = []
+
+        def fake_opener(req: urllib.request.Request, timeout: int) -> bytes:
+            parsed = urllib.parse.urlparse(req.full_url)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if parsed.path == "/rest/api/3/search/jql":
+                jql = qs["jql"][0]
+                issues = [
+                    {
+                        "key": "PROJ-10",
+                        "fields": {
+                            "summary": "Older issue",
+                            "status": {"name": "Open"},
+                            "updated": "2026-12-09T08:00:00.000+0000",
+                        },
+                    },
+                    {
+                        "key": "PROJ-11",
+                        "fields": {
+                            "summary": "Newer issue",
+                            "status": {"name": "Open"},
+                            "updated": "2026-12-09T12:00:00.000+0000",
+                        },
+                    },
+                ]
+                if 'updated >= "' in jql:
+                    wm = jql.split('updated >= "', 1)[1].split('"', 1)[0]
+                    if wm > "2026-12-09 08:00":
+                        issues = [issues[1]]
+                return json.dumps({"issues": issues, "isLast": True}).encode()
+            if parsed.path.startswith("/rest/api/2/issue/"):
+                key = parsed.path.rsplit("/", 1)[-1]
+                ts = "2026-12-09T08:00:00.000+0000" if key == "PROJ-10" else "2026-12-09T12:00:00.000+0000"
+                return json.dumps(
+                    {
+                        "id": f"id-{key}",
+                        "key": key,
+                        "fields": {
+                            "summary": f"Summary {key}",
+                            "status": {"name": "Open"},
+                            "issuetype": {"name": "Task"},
+                            "priority": {"name": "Medium"},
+                            "created": "2026-12-09T07:00:00.000+0000",
+                            "updated": ts,
+                            "description": f"Body {key}",
+                            "comment": {"comments": []},
+                            "attachment": [
+                                {
+                                    "id": f"att-{key}",
+                                    "filename": f"{key}.txt",
+                                    "mimeType": "text/plain",
+                                    "content": f"https://example.atlassian.net/secure/attachment/{key}.txt",
+                                }
+                            ],
+                        },
+                    }
+                ).encode()
+            if parsed.path.startswith("/secure/attachment/"):
+                att_downloads.append(parsed.path.rsplit("/", 1)[-1])
+                return b"att-bytes"
+            raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+        client = AtlassianClient(
+            base_url="https://example.atlassian.net",
+            email="bot@example.org",
+            token="synth-token",
+            opener=fake_opener,
+        )
+
+        # 1. Initial incremental run with limit=0 performs no search and must NOT set watermark to now
+        zero_run = client.collect_jira_issues(self.bucket, jql="project = PROJ", limit=0, incremental=True)
+        self.assertEqual(zero_run, [])
+
+        # 2. Incremental run with include_attachments=False collects both older (08:00) and newer (12:00) issues
+        no_att_run = client.collect_jira_issues(
+            self.bucket,
+            jql="project = PROJ",
+            limit=10,
+            include_attachments=False,
+            incremental=True,
+        )
+        self.assertEqual([r.receipt["origin"]["upstream_id"] for r in no_att_run], ["PROJ-10", "PROJ-11"])
+        self.assertEqual(att_downloads, [])
+
+        # 3. Switching to include_attachments=True must not reuse the no-attachments watermark (12:00)
+        # that would skip PROJ-10 (08:00); both PROJ-10 and PROJ-11 must acquire their attachments!
+        with_att_run = client.collect_jira_issues(
+            self.bucket,
+            jql="project = PROJ",
+            limit=10,
+            include_attachments=True,
+            incremental=True,
+        )
+        self.assertEqual([r.receipt["origin"]["upstream_id"] for r in with_att_run], ["PROJ-10", "PROJ-11"])
+        self.assertEqual(sorted(att_downloads), ["PROJ-10.txt", "PROJ-11.txt"])
+
 
 if __name__ == "__main__":
     unittest.main()
