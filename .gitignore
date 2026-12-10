@@ -8,4 +8,10 @@ build/
 dist/
 out/
 bucket/
+config/*.local.json
+.env
+.env.*
+/.roborev/
+/.roborev.toml
+/AGENTS.override.md
 *:Zone.Identifier

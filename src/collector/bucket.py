@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import datetime as dt
+import fcntl
 import json
 import os
 import stat
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -89,6 +91,13 @@ def ensure_private_directory(directory: Path) -> None:
             stderr=subprocess.DEVNULL,
             check=False,
         )
+        if proc.returncode == 1 and not safe_dir.is_file():
+            proc = subprocess.run(
+                ["git", "-C", str(probe), "check-ignore", "-q", "--no-index", f"{safe_dir}/"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
     except FileNotFoundError:
         return
     # git check-ignore exits 0 when ignored, 1 when inside a Git repo and NOT ignored, 128 outside Git.
@@ -362,6 +371,45 @@ class CollectorBucket:
     def upstream_index_dir(self) -> Path:
         return self.root / "index" / "by-upstream"
 
+    @property
+    def changes_path(self) -> Path:
+        return self.root / "index" / "changes.jsonl"
+
+    @property
+    def consumers_dir(self) -> Path:
+        return self.root / "state" / "consumers"
+
+    @property
+    def lock_path(self) -> Path:
+        return self.root / "state" / ".bucket.lock"
+
+    @contextmanager
+    def lock(self) -> Iterator[None]:
+        assert_safe_storage_path(self.root)
+        depth = getattr(self, "_lock_depth", 0)
+        if depth > 0:
+            self._lock_depth = depth + 1
+            try:
+                yield
+            finally:
+                self._lock_depth = depth
+            return
+        lock_file = self._safe_subpath("state", ".bucket.lock")
+        lock_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(lock_file.parent, 0o700)
+        if lock_file.is_symlink():
+            raise BucketError(f"Refusing symlinked lock file: {lock_file}")
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(lock_file, flags, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self._lock_depth = 1
+            yield
+        finally:
+            self._lock_depth = 0
+            os.close(fd)
+
     def initialize(self) -> Path:
         assert_safe_storage_path(self.root)
         if self.enforce_private:
@@ -373,6 +421,8 @@ class CollectorBucket:
             self.receipts_dir,
             self.root / "index",
             self.upstream_index_dir,
+            self.root / "state",
+            self.consumers_dir,
         ):
             assert_safe_storage_path(directory)
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -511,50 +561,111 @@ class CollectorBucket:
         *,
         policy: DiffPolicy | None = None,
     ) -> dict[str, Any]:
-        key = compute_upstream_key(receipt["origin"])
-        index_path = self._safe_subpath("index", "by-upstream", f"{key}.json")
-        if index_path.exists():
-            entry = json.loads(index_path.read_text(encoding="utf-8"))
-        else:
-            entry = {
-                "origin": {
-                    "connector": receipt["origin"]["connector"],
-                    "system": receipt["origin"]["system"],
-                    "instance": receipt["origin"]["instance"],
-                    "upstream_id": receipt["origin"]["upstream_id"],
-                },
-                "latest_receipt_id": None,
-                "latest_material_receipt_id": None,
-                "latest_diff": None,
-                "history": [],
-            }
-        prev_latest_id = entry.get("latest_receipt_id")
-        prev_receipt = self.get_receipt(prev_latest_id) if prev_latest_id else None
-        diff = classify_receipt_diff(
-            prev_receipt,
-            receipt,
-            bucket=self,
-            policy=policy or self.diff_policy,
+        from collector.changes import (
+            append_change_event,
+            is_material_classification,
+            normalize_diff_info,
+            read_all_changes,
         )
-        summary = {
-            "receipt_id": receipt["receipt_id"],
-            "observed_at": receipt["observed_at"],
-            "upstream_version": receipt["origin"]["upstream_version"],
-            "artifact_sha256": receipt["artifact"]["sha256"],
-            "scan_completeness": receipt["scan_completeness"],
-            "diff": diff,
-        }
-        if not any(h["receipt_id"] == receipt["receipt_id"] for h in entry["history"]):
-            entry["history"].append(summary)
-            entry["latest_diff"] = diff
-        elif prev_latest_id != receipt["receipt_id"]:
-            entry["latest_diff"] = diff
 
-        if is_material_diff(diff) or not entry.get("latest_material_receipt_id"):
-            entry["latest_material_receipt_id"] = receipt["receipt_id"]
-        entry["latest_receipt_id"] = receipt["receipt_id"]
-        write_private_bytes(index_path, canonical_json_bytes(entry))
-        return diff
+        active_policy = policy or self.diff_policy
+        with self.lock():
+            key = compute_upstream_key(receipt["origin"])
+            index_path = self._safe_subpath("index", "by-upstream", f"{key}.json")
+            if index_path.exists():
+                entry = json.loads(index_path.read_text(encoding="utf-8"))
+            else:
+                entry = {
+                    "origin": {
+                        "connector": receipt["origin"]["connector"],
+                        "system": receipt["origin"]["system"],
+                        "instance": receipt["origin"]["instance"],
+                        "upstream_id": receipt["origin"]["upstream_id"],
+                    },
+                    "latest_receipt_id": None,
+                    "latest_material_receipt_id": None,
+                    "latest_diff": None,
+                    "last_change_seq": None,
+                    "history": [],
+                }
+            prev_latest = entry.get("latest_receipt_id")
+            if prev_latest == receipt["receipt_id"]:
+                identical_diff = classify_receipt_diff(
+                    receipt,
+                    receipt,
+                    bucket=self,
+                    policy=active_policy,
+                )
+                # Verify that the transition to this latest_receipt_id was durably recorded in changes.jsonl.
+                events = read_all_changes(self)
+                last_for_key = next((ev for ev in reversed(events) if ev["upstream_key"] == key), None)
+                if last_for_key is not None and last_for_key["receipt_id"] == receipt["receipt_id"]:
+                    if entry.get("last_change_seq") != last_for_key["seq"]:
+                        entry["last_change_seq"] = last_for_key["seq"]
+                        write_private_bytes(index_path, canonical_json_bytes(entry))
+                    return identical_diff
+                # Interrupted transition recovery: determine predecessor from the last recorded history entry.
+                prev_latest = None
+                for hist in reversed(entry.get("history") or ()):
+                    if hist.get("receipt_id") == receipt["receipt_id"]:
+                        prev_latest = hist.get("previous_receipt_id")
+                        break
+
+            prev_receipt = self.get_receipt(prev_latest) if prev_latest else None
+            diff = classify_receipt_diff(
+                prev_receipt,
+                receipt,
+                bucket=self,
+                policy=active_policy,
+            )
+            # Allow explicit metadata["diff"] overrides on receipts when supplied by callers/tests.
+            meta_diff = (receipt.get("metadata") or {}).get("diff")
+            if isinstance(meta_diff, Mapping):
+                norm_override = normalize_diff_info(
+                    receipt,
+                    previous_receipt_id=prev_latest,
+                    diff=meta_diff,
+                )
+                diff = {
+                    **diff,
+                    "classification": norm_override["classification"],
+                    "changed_fields": norm_override["changed_fields"] or diff["changed_fields"],
+                    "changed_sections": norm_override["changed_sections"] or diff["changed_sections"],
+                }
+            diff_info = {
+                "classification": diff["classification"],
+                "changed_fields": diff["changed_fields"],
+                "changed_sections": diff["changed_sections"],
+            }
+            event = append_change_event(self, receipt=receipt, previous_receipt_id=prev_latest, diff_info=diff_info)
+            summary = {
+                "receipt_id": receipt["receipt_id"],
+                "previous_receipt_id": prev_latest,
+                "observed_at": receipt["observed_at"],
+                "upstream_version": receipt["origin"]["upstream_version"],
+                "artifact_sha256": receipt["artifact"]["sha256"],
+                "scan_completeness": receipt["scan_completeness"],
+                "classification": diff["classification"],
+                "changed_fields": diff["changed_fields"],
+                "changed_sections": diff["changed_sections"],
+                "diff": diff,
+            }
+            if not any(h["receipt_id"] == receipt["receipt_id"] for h in entry["history"]):
+                entry["history"].append(summary)
+                entry["latest_diff"] = diff
+            elif prev_latest != receipt["receipt_id"]:
+                entry["latest_diff"] = diff
+
+            entry["latest_receipt_id"] = receipt["receipt_id"]
+            entry["last_change_seq"] = event["seq"]
+            if receipt["scan_completeness"] == "complete" and (
+                is_material_classification(diff["classification"])
+                or is_material_diff(diff)
+                or not entry.get("latest_material_receipt_id")
+            ):
+                entry["latest_material_receipt_id"] = receipt["receipt_id"]
+            write_private_bytes(index_path, canonical_json_bytes(entry))
+            return diff
 
     def get_upstream_index(self, origin_or_key: Mapping[str, Any] | str) -> dict[str, Any] | None:
         key = origin_or_key if isinstance(origin_or_key, str) else compute_upstream_key(dict(origin_or_key))

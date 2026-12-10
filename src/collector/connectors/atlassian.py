@@ -6,7 +6,7 @@ import base64
 import re
 import urllib.parse
 import xml.etree.ElementTree as ET
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -22,8 +22,16 @@ from collector.bucket import (
 from collector.connectors import HttpOpener, http_get_bytes, http_get_json
 from collector.constants import JIRA_KEY_RE
 from collector.handling import detect_handling, guess_mime, html_to_text, sanitize_filename
+from collector.instance import (
+    assert_confluence_space_allowed,
+    assert_jira_key_allowed,
+    scope_confluence_cql,
+    scope_jira_jql,
+)
 
-JIRA_SEARCH_FIELDS = "summary,status,priority,assignee,reporter,issuetype,updated,created,labels,components,parent"
+JIRA_SEARCH_FIELDS = (
+    "project,summary,status,priority,assignee,reporter,issuetype,updated,created,labels,components,parent"
+)
 JIRA_DETAIL_FIELDS = JIRA_SEARCH_FIELDS + ",description,comment,issuelinks,attachment"
 
 
@@ -363,14 +371,34 @@ class AtlassianClient:
     def jira_whoami(self) -> dict[str, Any]:
         return self._get_json(self.base_url, "/rest/api/3/myself")
 
-    def search_jira(self, jql: str, *, limit: int = 50) -> list[dict[str, Any]]:
+    def _verify_jira_issue_allowed(self, issue: dict[str, Any], allow_projects: Sequence[str] | None) -> None:
+        if allow_projects is None:
+            return
+        issue_key = str(issue.get("key") or "")
+        assert_jira_key_allowed(issue_key, allow_projects, error_cls=AtlassianError)
+        proj_key = str(((issue.get("fields") or {}).get("project") or {}).get("key") or "").strip()
+        if proj_key:
+            assert_jira_key_allowed(f"{proj_key}-1", allow_projects, error_cls=AtlassianError)
+
+    def search_jira(
+        self,
+        jql: str,
+        *,
+        limit: int = 50,
+        allow_projects: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        effective_jql = (
+            scope_jira_jql(jql, allow_projects, error_cls=AtlassianError)
+            if allow_projects is not None
+            else jql
+        )
         if limit <= 0:
             return []
         issues: list[dict[str, Any]] = []
         next_token: str | None = None
         while len(issues) < limit:
             params: dict[str, Any] = {
-                "jql": jql,
+                "jql": effective_jql,
                 "fields": JIRA_SEARCH_FIELDS,
                 "maxResults": min(100, limit - len(issues)),
             }
@@ -378,20 +406,26 @@ class AtlassianClient:
                 params["nextPageToken"] = next_token
             page = self._get_json(self.base_url, "/rest/api/3/search/jql", params)
             batch = page.get("issues") or []
+            for item in batch:
+                self._verify_jira_issue_allowed(item, allow_projects)
             issues.extend(batch)
             next_token = page.get("nextPageToken")
             if not next_token or page.get("isLast", True) or not batch:
                 break
         return issues[:limit]
 
-    def get_jira_issue(self, key: str) -> dict[str, Any]:
+    def get_jira_issue(self, key: str, *, allow_projects: Sequence[str] | None = None) -> dict[str, Any]:
+        if allow_projects is not None:
+            assert_jira_key_allowed(key, allow_projects, error_cls=AtlassianError)
         if not JIRA_KEY_RE.fullmatch(key):
             raise AtlassianError(f"Invalid Jira issue key: {key!r}")
-        return self._get_json(
+        issue = self._get_json(
             self.base_url,
             f"/rest/api/2/issue/{urllib.parse.quote(key)}",
             {"fields": f"{JIRA_DETAIL_FIELDS},resolution,fixVersions,security", "expand": "changelog"},
         )
+        self._verify_jira_issue_allowed(issue, allow_projects)
+        return issue
 
     def collect_jira_issues(
         self,
@@ -403,16 +437,21 @@ class AtlassianClient:
         include_attachments: bool = True,
         explicit_cui: bool = False,
         explicit_markings: Iterable[str] = (),
+        source_scope: str = "restricted",
+        allow_projects: Sequence[str] | None = None,
     ) -> list[StoredReceipt]:
         target_keys = list(dict.fromkeys(keys))
+        if allow_projects is not None:
+            for key in target_keys:
+                assert_jira_key_allowed(key, allow_projects, error_cls=AtlassianError)
         if jql:
-            for item in self.search_jira(jql, limit=limit):
+            for item in self.search_jira(jql, limit=limit, allow_projects=allow_projects):
                 if item["key"] not in target_keys:
                     target_keys.append(item["key"])
 
         stored: list[StoredReceipt] = []
         for key in target_keys:
-            issue = self.get_jira_issue(key)
+            issue = self.get_jira_issue(key, allow_projects=allow_projects)
             fields = issue.get("fields") or {}
             raw_json = canonical_json_bytes(issue)
             md_bytes = jira_issue_to_markdown(issue, self.base_url).encode("utf-8")
@@ -450,6 +489,7 @@ class AtlassianClient:
                 mime="text/markdown",
                 explicit_cui=explicit_cui,
                 explicit_markings=explicit_markings,
+                source_scope=source_scope,
             )
             completeness = "partial" if errors else "complete"
             metadata: dict[str, Any] = {
@@ -519,26 +559,69 @@ class AtlassianClient:
             start += len(batch)
         return items[:limit] if limit is not None else items
 
-    def list_confluence_spaces(self, *, limit: int = 50, page_limit: int = 100) -> list[dict[str, Any]]:
-        return self._paginate_confluence("/rest/api/space", limit=limit, page_limit=page_limit)
+    def _verify_confluence_page_allowed(
+        self, page: dict[str, Any], allow_spaces: Sequence[str] | None
+    ) -> None:
+        if allow_spaces is None:
+            return
+        space_key = str((page.get("space") or {}).get("key") or "")
+        assert_confluence_space_allowed(space_key, allow_spaces, error_cls=AtlassianError)
 
-    def search_confluence_pages(self, cql: str, *, limit: int = 50) -> list[dict[str, Any]]:
-        return self._paginate_confluence(
+    def list_confluence_spaces(
+        self,
+        *,
+        limit: int = 50,
+        page_limit: int = 100,
+        allow_spaces: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        if allow_spaces is not None and not tuple(s.strip() for s in allow_spaces if s.strip()):
+            raise AtlassianError("Profile does not allow any Confluence spaces (fail-closed)")
+        spaces = self._paginate_confluence("/rest/api/space", limit=limit, page_limit=page_limit)
+        if allow_spaces is None:
+            return spaces
+        allowed_upper = {s.strip().upper() for s in allow_spaces if s.strip()}
+        return [sp for sp in spaces if str(sp.get("key") or "").strip().upper() in allowed_upper]
+
+    def search_confluence_pages(
+        self,
+        cql: str,
+        *,
+        limit: int = 50,
+        allow_spaces: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        effective_cql = (
+            scope_confluence_cql(cql, allow_spaces, error_cls=AtlassianError)
+            if allow_spaces is not None
+            else cql
+        )
+        pages = self._paginate_confluence(
             "/rest/api/content/search",
-            params={"cql": cql, "expand": "version,space"},
+            params={"cql": effective_cql, "expand": "version,space"},
             limit=limit,
             page_limit=50,
         )
+        for page in pages:
+            self._verify_confluence_page_allowed(page, allow_spaces)
+        return pages
 
-    def get_confluence_page(self, page_id: str) -> dict[str, Any]:
+    def get_confluence_page(
+        self,
+        page_id: str,
+        *,
+        allow_spaces: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        if allow_spaces is not None and not tuple(s.strip() for s in allow_spaces if s.strip()):
+            raise AtlassianError("Profile does not allow any Confluence spaces (fail-closed)")
         cleaned = str(page_id).strip()
         if not cleaned.isdigit():
             raise AtlassianError(f"Confluence page_id must be numeric: {page_id!r}")
-        return self._get_json(
+        page = self._get_json(
             self.confluence_base,
             f"/rest/api/content/{cleaned}",
             {"expand": "body.storage,version,space,ancestors,metadata.labels"},
         )
+        self._verify_confluence_page_allowed(page, allow_spaces)
+        return page
 
     def list_confluence_page_attachments(self, page_id: str, *, page_limit: int = 100) -> list[dict[str, Any]]:
         return self._paginate_confluence(
@@ -558,22 +641,32 @@ class AtlassianClient:
         attachment_page_limit: int = 100,
         explicit_cui: bool = False,
         explicit_markings: Iterable[str] = (),
+        source_scope: str = "restricted",
+        allow_spaces: Sequence[str] | None = None,
     ) -> list[StoredReceipt]:
+        if allow_spaces is not None and not tuple(s.strip() for s in allow_spaces if s.strip()):
+            raise AtlassianError("Profile does not allow any Confluence spaces (fail-closed)")
         target_ids = list(dict.fromkeys(str(pid).strip() for pid in page_ids if str(pid).strip()))
         query_cql = cql
         if space_key and not query_cql:
-            if not re.fullmatch(r"[A-Za-z0-9_~-]+", space_key):
+            if allow_spaces is not None:
+                space_key = assert_confluence_space_allowed(
+                    space_key, allow_spaces, error_cls=AtlassianError
+                )
+            elif not re.fullmatch(r"[A-Za-z0-9_~-]+", space_key):
                 raise AtlassianError(f"Invalid Confluence space key: {space_key!r}")
             query_cql = f'space = "{space_key}" AND type = page ORDER BY id ASC'
         if query_cql:
-            for item in self.search_confluence_pages(query_cql, limit=limit):
+            for item in self.search_confluence_pages(
+                query_cql, limit=limit, allow_spaces=allow_spaces
+            ):
                 pid = str(item["id"])
                 if pid not in target_ids:
                     target_ids.append(pid)
 
         stored: list[StoredReceipt] = []
         for pid in target_ids:
-            page = self.get_confluence_page(pid)
+            page = self.get_confluence_page(pid, allow_spaces=allow_spaces)
             canonical_id = str(page["id"])
             version_num = (page.get("version") or {}).get("number")
             upstream_version = str(version_num) if version_num is not None else None
@@ -642,6 +735,7 @@ class AtlassianClient:
                 mime="text/markdown",
                 explicit_cui=explicit_cui,
                 explicit_markings=explicit_markings,
+                source_scope=source_scope,
             )
             completeness = "partial" if errors else "complete"
             metadata: dict[str, Any] = {
@@ -680,6 +774,8 @@ def collect_jira_xml(
     *,
     explicit_cui: bool = False,
     explicit_markings: Iterable[str] = (),
+    source_scope: str = "restricted",
+    allow_projects: Sequence[str] | None = None,
 ) -> list[StoredReceipt]:
     """Ingest a local Jira RSS/XML file or directory of .xml files into the bucket."""
     target = assert_safe_storage_path(source_path, error_cls=AtlassianError)
@@ -693,12 +789,18 @@ def collect_jira_xml(
         raw_bytes = read_regular_file_bytes(xml_file, error_cls=AtlassianError)
         parsed = parse_jira_xml_export(raw_bytes)
         key = parsed["key"]
+        if allow_projects is not None:
+            assert_jira_key_allowed(key, allow_projects, error_cls=AtlassianError)
+            xml_proj = str(parsed.get("project_key") or "").strip()
+            if xml_proj:
+                assert_jira_key_allowed(f"{xml_proj}-1", allow_projects, error_cls=AtlassianError)
         renditions = build_jira_ticket_renditions(key, normalized_ticket=parsed)
         handling = detect_handling(
             raw_bytes,
             mime="application/xml",
             explicit_cui=explicit_cui,
             explicit_markings=explicit_markings,
+            source_scope=source_scope,
         )
         site = parsed.get("site") or None
         locator = parsed.get("url") or xml_file.name

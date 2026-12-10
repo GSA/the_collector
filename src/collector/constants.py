@@ -10,12 +10,25 @@ BUCKET_SCHEMA = "collector.bucket/v1"
 BUCKET_MANIFEST = "collector-bucket.json"
 RECEIPT_SCHEMA = "collector.receipt/v1"
 DIFF_SCHEMA = "collector.diff/v1"
+CHANGE_SCHEMA = "collector.change/v1"
+CONSUMER_SCHEMA = "collector.consumer/v1"
+INSTANCE_SCHEMA = "collector.instance/v1"
+INSTANCE_MANIFEST = "instance.json"
+PROFILES_SCHEMA = "collector.profiles/v1"
+
+PROFILES_LOCAL_RELATIVE = "config/profiles.local.json"
+PROFILES_EXAMPLE_RELATIVE = "config/profiles.example.json"
+
 DIFF_CLASSIFICATIONS = frozenset({"initial", "identical", "trivial", "material"})
+MATERIAL_CLASSIFICATIONS = frozenset({"initial", "material"})
 
 # Environment variable names (centralized here; modules never hard-code env names).
 ENV_CONFIG_DIR = "COLLECTOR_CONFIG_DIR"
 ENV_LEGACY_CONFIG_DIRS = "COLLECTOR_LEGACY_CONFIG_DIRS"
 ENV_DEFAULT_BUCKET = "COLLECTOR_BUCKET_DIR"
+ENV_INSTANCE_ROOT = "COLLECTOR_INSTANCE_ROOT"
+ENV_PROFILE = "COLLECTOR_PROFILE"
+ENV_PROFILES_CONFIG = "COLLECTOR_PROFILES_CONFIG"
 
 ENV_MAIL_WEBAPP_URL = ("COLLECTOR_MAIL_WEBAPP_URL", "MAIL_WEBAPP_URL")
 ENV_MAIL_BEARER_TOKEN = ("COLLECTOR_MAIL_BEARER_TOKEN",)
@@ -33,12 +46,17 @@ CONNECTORS = frozenset({"human-dropbox", "gmail", "eml", "jira", "confluence"})
 ORIGIN_KINDS = frozenset({"declared-remote", "local-path", "operator-supplied"})
 RENDITION_ROLES = frozenset({"markdown", "storage-xhtml", "normalized-ticket", "plain-text"})
 SOURCE_SCOPES = frozenset({"restricted", "internal", "public"})
+SOURCE_SCOPE_RANK: dict[str, int] = {"public": 0, "internal": 1, "restricted": 2}
 SCAN_COMPLETENESS = frozenset({"complete", "partial"})
+CONSUMER_KINDS = frozenset({"librarian-drop", "cohort-inbox"})
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 RECEIPT_ID_RE = re.compile(r"^rcpt-[0-9a-f]{24}$")
 UTC_ISO_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
+PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+JIRA_PROJECT_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+CONFLUENCE_SPACE_KEY_RE = re.compile(r"^[A-Za-z0-9_~-]+$")
 JIRA_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]+-[0-9]+$")
 
 # Local dropbox ignore patterns (OS/browser sidecars, incomplete transfers, Librarian markers).

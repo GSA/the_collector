@@ -30,7 +30,56 @@ python3 -m venv .venv
 .venv/bin/collector --help
 ```
 
-## Quick Start
+## Product vs. Instance Operating Model
+
+Keep `~/the_collector` as a clean product checkout with zero retained data.
+For live collection, create a separate **instance clone** (for example
+`~/alpha-collector`) whose state, retained buckets, outboxes, and multi-project
+routing live entirely inside gitignored `.local/` and `config/*.local.json`:
+
+```bash
+git clone https://github.com/GSA/the_collector.git ~/alpha-collector
+cd ~/alpha-collector
+python3 -m venv .venv
+.venv/bin/pip install -e .
+
+# Initialize .local/instance.json, config/profiles.local.json (0600),
+# and per-profile .local/bucket/<profile>/, .local/state/<profile>/,
+# .local/outbox/<profile>/, and .local/runbook/ (0700):
+.venv/bin/collector init-instance --instance-name alpha-collector
+.venv/bin/collector profile list
+.venv/bin/collector profile validate
+```
+
+Edit `config/profiles.local.json` (mode `0600`, seeded from
+[`config/profiles.example.json`](config/profiles.example.json)) to declare each
+profile's `audience`, `handling` floor (`source_scope`, `cui`, `markings`),
+allowlisted `jira.allow_projects` and `confluence.allow_spaces`, and target
+consumer outboxes:
+
+```bash
+# Run profile-scoped collection and stage consumer outboxes:
+collector sync --profile alpha-program --export
+
+# Or run individual commands scoped to a profile's allowlist, bucket, and outbox:
+collector --profile alpha-program jira collect --key ALPHA-101
+collector --profile alpha-program confluence collect --space ALPHA --max 50
+collector --profile alpha-program export librarian-drop
+collector --profile alpha-program bucket verify
+```
+
+### Upgrading an Instance
+
+```bash
+cd ~/alpha-collector
+git pull --ff-only
+.venv/bin/pip install -e .
+.venv/bin/collector init-instance
+.venv/bin/collector profile validate
+.venv/bin/collector --profile alpha-program bucket verify
+```
+
+## Quick Start (Standalone Bucket)
 
 ### 1. Initialize and verify a private bucket
 
@@ -94,17 +143,22 @@ collector confluence search 'space = "ENG" AND type = page'
 collector confluence collect --space ENG --max 50
 ```
 
-### 5. Stage local exports for The Librarian and The Engineer
+### 5. Inspect change feed and stage local exports for The Librarian and The Engineer
 
 ```bash
-# Marked .librarian-drop directory with v1 .submission.json descriptors:
-collector export librarian-drop --out ~/.local/share/the_collector/drop
+# Inspect append-only change events and acknowledge consumer cursors:
+collector changes list --consumer falcon-librarian --material-only --json
+collector changes ack --consumer falcon-librarian --seq 12
+
+# Marked .librarian-drop directory with v1 .submission.json descriptors and correction_of chaining:
+collector export librarian-drop --out ~/.local/share/the_collector/drop --consumer falcon-librarian --material-only
 
 # Cohort --inbox tree for `python -m tools.intake.cohort`:
-collector export cohort-inbox --out ~/.local/share/the_collector/cohort-inbox
+collector export cohort-inbox --out ~/.local/share/the_collector/cohort-inbox --consumer falcon-librarian --material-only
 
-# Normalized Jira ticket JSON + receipt for The Engineer:
+# Normalized Jira ticket JSON + receipt (single receipt or incremental consumer batch) for The Engineer:
 collector export jira-ticket --receipt rcpt-0123456789abcdef01234567 --out ~/.local/share/the_collector/ticket
+collector export jira-ticket --consumer engineer --material-only --out ~/.local/share/the_collector/tickets
 ```
 
 ## Architecture and Schema
