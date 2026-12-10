@@ -37,7 +37,8 @@ from collector.connectors.email import (
     resolve_rclone_bearer_token,
     save_mail_setup,
 )
-from collector.constants import APP_VERSION, ENV_DEFAULT_BUCKET, ENV_PROFILE
+from collector.constants import APP_VERSION, DEFAULT_OVERLAP_SECONDS, ENV_DEFAULT_BUCKET, ENV_PROFILE
+from collector.cursors import CursorStore
 from collector.export import export_cohort_inbox, export_jira_ticket, export_librarian_drop
 from collector.instance import (
     ProfileConfig,
@@ -203,12 +204,65 @@ def _add_handling_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _add_collection_args(parser: argparse.ArgumentParser, *, with_no_attachments: bool = True) -> None:
+def _add_collection_args(
+    parser: argparse.ArgumentParser,
+    *,
+    with_no_attachments: bool = True,
+    with_incremental: bool = False,
+) -> None:
     _add_bucket_arg(parser)
     _add_profile_args(parser)
     if with_no_attachments:
         parser.add_argument("--no-attachments", action="store_true", help="Skip attachment downloads")
     _add_handling_args(parser)
+    if with_incremental:
+        parser.add_argument(
+            "--incremental",
+            action="store_true",
+            help="Use persisted per-scope cursor watermark and lightweight upstream version preflight",
+        )
+        parser.add_argument(
+            "--full-rescan",
+            action="store_true",
+            help="Ignore persisted watermarks and version preflight to force a full rescan",
+        )
+        parser.add_argument(
+            "--overlap-seconds",
+            type=int,
+            default=DEFAULT_OVERLAP_SECONDS,
+            help=f"Clock-skew safety overlap window in seconds (default: {DEFAULT_OVERLAP_SECONDS})",
+        )
+        parser.add_argument(
+            "--cursor-state",
+            dest="cursor_state",
+            help="Optional path to cursors.json (defaults to <bucket>/state/cursors.json)",
+        )
+
+
+def _add_status_args(parser: argparse.ArgumentParser) -> None:
+    _add_bucket_arg(parser)
+    _add_profile_args(parser)
+    parser.add_argument("--connector", help="Filter by connector name")
+    parser.add_argument(
+        "--cursor-state",
+        dest="cursor_state",
+        help="Optional path to cursors.json (defaults to <bucket>/state/cursors.json)",
+    )
+
+
+def _resolve_cursor_store(
+    bucket: CollectorBucket | None,
+    cursor_state: str | None,
+    *,
+    profile: ProfileConfig | None = None,
+) -> CursorStore:
+    if cursor_state:
+        return CursorStore(bucket, state_path=Path(cursor_state))
+    if bucket is None and profile is not None:
+        bucket = CollectorBucket(profile.bucket_dir)
+    if bucket is None:
+        raise BucketError(f"Specify --bucket PATH, --profile NAME, --cursor-state PATH, or set {ENV_DEFAULT_BUCKET}")
+    return CursorStore(bucket)
 
 
 def _build_gmail_client(config_file: str | None, rclone_remote_override: str | None) -> GmailWebAppClient:
@@ -294,6 +348,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--rclone-remote", help="Override rclone OAuth remote name for Gmail")
     p_sync.add_argument("--max", type=int, default=50, dest="limit", help="Maximum items per remote scope")
     p_sync.add_argument("--no-attachments", action="store_true", help="Skip attachment downloads")
+    p_sync.add_argument(
+        "--full-rescan",
+        action="store_true",
+        help="Force full rescan instead of incremental cursor sync",
+    )
+    p_sync.add_argument(
+        "--overlap-seconds",
+        type=int,
+        default=DEFAULT_OVERLAP_SECONDS,
+        help=f"Clock-skew safety overlap window in seconds (default: {DEFAULT_OVERLAP_SECONDS})",
+    )
     p_sync.add_argument("--export", action="store_true", help="Stage configured consumer exports after collection")
 
     # --- bucket ---
@@ -320,6 +385,13 @@ def build_parser() -> argparse.ArgumentParser:
     b_verify = b_sub.add_parser("verify", help="Verify all receipts and SHA-256 blobs in a bucket")
     _add_bucket_arg(b_verify)
     _add_profile_args(b_verify)
+
+    b_status = b_sub.add_parser("status", help="Report per-scope watch watermarks and sync lag")
+    _add_status_args(b_status)
+
+    # --- status ---
+    p_status = sub.add_parser("status", help="Report per-scope watch watermarks and sync lag")
+    _add_status_args(p_status)
 
     # --- dropbox ---
     p_drop = sub.add_parser("dropbox", help="Local file dropbox (human-dropbox) intake")
@@ -363,7 +435,7 @@ def build_parser() -> argparse.ArgumentParser:
     e_collect.add_argument("--id", action="append", default=[], dest="message_ids", help="Message ID (repeatable)")
     e_collect.add_argument("--query", help="Gmail query to collect")
     e_collect.add_argument("--max", type=int, default=25, dest="max_results")
-    _add_collection_args(e_collect)
+    _add_collection_args(e_collect, with_incremental=True)
 
     for remote_parser in (e_setup, e_whoami, e_search, e_get, e_thread, e_collect):
         remote_parser.add_argument(
@@ -410,7 +482,7 @@ def build_parser() -> argparse.ArgumentParser:
     j_collect.add_argument("--key", action="append", default=[], dest="keys", help="Issue key (repeatable)")
     j_collect.add_argument("--jql", help="JQL query to collect")
     j_collect.add_argument("--max", type=int, default=50, dest="limit")
-    _add_collection_args(j_collect)
+    _add_collection_args(j_collect, with_incremental=True)
 
     j_xml = j_sub.add_parser("collect-xml", help="Collect local Jira single-issue RSS/XML export(s)")
     j_xml.add_argument("source_path", help="XML file or directory")
@@ -442,7 +514,7 @@ def build_parser() -> argparse.ArgumentParser:
     c_collect.add_argument("--space", dest="space_key", help="Collect pages in a Confluence space key")
     c_collect.add_argument("--cql", help="Collect pages matching CQL")
     c_collect.add_argument("--max", type=int, default=50, dest="limit")
-    _add_collection_args(c_collect)
+    _add_collection_args(c_collect, with_incremental=True)
 
     # --- changes ---
     p_changes = sub.add_parser("changes", help="Inspect append-only change feed and manage consumer cursors")
@@ -569,6 +641,10 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
                     explicit_cui=cui,
                     explicit_markings=markings,
                     source_scope=source_scope,
+                    incremental=True,
+                    full_rescan=args.full_rescan,
+                    overlap_seconds=args.overlap_seconds,
+                    profile=profile.name,
                 )
                 summary["email"].extend(_stored_receipt_rows(stored_gmail))
 
@@ -585,6 +661,10 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
                 explicit_markings=markings,
                 source_scope=source_scope,
                 allow_projects=profile.jira_allow_projects,
+                incremental=True,
+                full_rescan=args.full_rescan,
+                overlap_seconds=args.overlap_seconds,
+                profile=profile.name,
             )
             summary["jira"].extend(_stored_receipt_rows(stored_jira, id_field="key"))
 
@@ -601,6 +681,10 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
                 explicit_markings=markings,
                 source_scope=source_scope,
                 allow_spaces=profile.confluence_allow_spaces,
+                incremental=True,
+                full_rescan=args.full_rescan,
+                overlap_seconds=args.overlap_seconds,
+                profile=profile.name,
             )
             summary["confluence"].extend(
                 _stored_receipt_rows(stored_conf, id_field="page_id", include_version=True)
@@ -687,8 +771,34 @@ def run(argv: list[str] | None = None) -> int:
             _print_json(_run_profile_sync(args))
             return 0
 
-        active_profile = _resolve_active_profile(args)
+        explicit_profile_name = (_effective_profile_name(args) or os.environ.get(ENV_PROFILE, "")).strip() or None
+        if args.domain == "status" or (args.domain == "bucket" and args.action == "status"):
+            active_profile: ProfileConfig | None = None
+            if explicit_profile_name and not args.bucket and not args.cursor_state:
+                try:
+                    active_profile = _resolve_active_profile(args)
+                except ConfigError:
+                    active_profile = None
+            raw_bucket = (args.bucket or os.environ.get(ENV_DEFAULT_BUCKET, "")).strip()
+            bucket = (
+                CollectorBucket(Path(raw_bucket))
+                if raw_bucket
+                else (CollectorBucket(active_profile.bucket_dir) if active_profile else None)
+            )
+            store = _resolve_cursor_store(bucket, args.cursor_state, profile=active_profile)
+            _print_json(store.status_report(profile=explicit_profile_name, connector=args.connector))
+            return 0
 
+        active_profile = None
+        if explicit_profile_name is not None:
+            try:
+                active_profile = _resolve_active_profile(args)
+            except ConfigError:
+                if not getattr(args, "bucket", None):
+                    raise
+        cursor_profile_name = (
+            active_profile.name if active_profile is not None else (explicit_profile_name or "default")
+        )
         if args.domain == "bucket":
             bucket = _resolve_bucket(args.bucket, profile=active_profile)
             if args.action == "init":
@@ -798,6 +908,7 @@ def run(argv: list[str] | None = None) -> int:
                 if not args.message_ids and not args.query:
                     raise EmailConnectorError("Specify --id <ID> or --query <QUERY> for email collect")
                 bucket = _resolve_bucket(args.bucket, profile=active_profile)
+                store = _resolve_cursor_store(bucket, args.cursor_state, profile=active_profile)
                 cui, markings, source_scope = merge_handling_floor(
                     active_profile,
                     explicit_cui=args.cui,
@@ -812,6 +923,11 @@ def run(argv: list[str] | None = None) -> int:
                     explicit_cui=cui,
                     explicit_markings=markings,
                     source_scope=source_scope,
+                    incremental=args.incremental,
+                    full_rescan=args.full_rescan,
+                    overlap_seconds=args.overlap_seconds,
+                    profile=cursor_profile_name,
+                    cursor_store=store,
                 )
                 _print_stored_receipts(stored)
             return 0
@@ -858,6 +974,7 @@ def run(argv: list[str] | None = None) -> int:
                 if not args.keys and not args.jql:
                     raise AtlassianError("Specify --key <KEY> or --jql <JQL> for jira collect")
                 bucket = _resolve_bucket(args.bucket, profile=active_profile)
+                store = _resolve_cursor_store(bucket, args.cursor_state, profile=active_profile)
                 cui, markings, source_scope = merge_handling_floor(
                     active_profile,
                     explicit_cui=args.cui,
@@ -873,6 +990,11 @@ def run(argv: list[str] | None = None) -> int:
                     explicit_markings=markings,
                     source_scope=source_scope,
                     allow_projects=allow_projects,
+                    incremental=args.incremental,
+                    full_rescan=args.full_rescan,
+                    overlap_seconds=args.overlap_seconds,
+                    profile=cursor_profile_name,
+                    cursor_store=store,
                 )
                 _print_stored_receipts(stored, id_field="key")
             return 0
@@ -897,6 +1019,7 @@ def run(argv: list[str] | None = None) -> int:
                 if not args.page_ids and not args.space_key and not args.cql:
                     raise AtlassianError("Specify --page-id, --space, or --cql for confluence collect")
                 bucket = _resolve_bucket(args.bucket, profile=active_profile)
+                store = _resolve_cursor_store(bucket, args.cursor_state, profile=active_profile)
                 cui, markings, source_scope = merge_handling_floor(
                     active_profile,
                     explicit_cui=args.cui,
@@ -913,6 +1036,11 @@ def run(argv: list[str] | None = None) -> int:
                     explicit_markings=markings,
                     source_scope=source_scope,
                     allow_spaces=allow_spaces,
+                    incremental=args.incremental,
+                    full_rescan=args.full_rescan,
+                    overlap_seconds=args.overlap_seconds,
+                    profile=cursor_profile_name,
+                    cursor_store=store,
                 )
                 _print_stored_receipts(stored, id_field="page_id", include_version=True)
             return 0

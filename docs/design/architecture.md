@@ -93,10 +93,11 @@ locations tracked by Git:
     by-upstream/<24-hex>.json               # Upstream identity -> latest receipt + version history
     changes.jsonl                           # Append-only collector.change/v1 change feed
   state/
+    cursors.json                            # Per-(profile, connector, scope_key) watermarks & sync cursors
     consumers/<consumer>.json               # Per-consumer cursor & exported submission state
 ```
 
-### Idempotency and Version History
+### Idempotency, Version History, and Incremental Cursors
 
 1. `receipt_id` (`rcpt-<24-hex>`) is derived deterministically from canonical
    origin fields (`connector`, `system`, `instance`, `upstream_id`,
@@ -111,6 +112,13 @@ locations tracked by Git:
    and appends to `index/by-upstream/<key>.json` (`history[*].diff`,
    `latest_diff`, and `latest_material_receipt_id`) without overwriting prior
    versions.
+4. `state/cursors.json` (`collector.cursors/v1`) persists atomic per-`(profile,
+   connector, scope_key)` watermarks (`watermark_updated_at`, `last_run_at`,
+   `overlap_seconds`, `page_cursor`, `history_id`, `page_token`). Incremental
+   syncs subtract a clock-skew safety overlap window (`300` seconds by default),
+   check `index/by-upstream/<key>.json` before downloading attachments or
+   redundant page bodies, and advance watermarks only after all items in the
+   batch are durably recorded with `scan_completeness == "complete"`.
 
 ### Source-Aware Diffing and Materiality (`collector.diff/v1`)
 

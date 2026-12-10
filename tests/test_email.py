@@ -205,6 +205,154 @@ class EmailConnectorTests(unittest.TestCase):
         # Explicit m1 + 3 distinct query results (m2, m3, m4) across pages 1 and 2.
         self.assertEqual([s.receipt["origin"]["upstream_id"] for s in stored], ["m1", "m2", "m3", "m4"])
 
+    def test_gmail_incremental_sync_skips_already_retained_messages_and_attachments(self) -> None:
+        get_calls: list[str] = []
+        att_calls: list[str] = []
+        att_b64 = base64.urlsafe_b64encode(b"report-bytes").decode("ascii").rstrip("=")
+        search_ids = ["m1"]
+
+        def fake_opener(req: urllib.request.Request, timeout: int) -> bytes:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(req.full_url).query)
+            action = qs["action"][0]
+            if action == "whoami":
+                return json.dumps({"emailAddress": "operator@example.org"}).encode()
+            if action == "search":
+                return json.dumps({"messages": [{"id": mid} for mid in search_ids]}).encode()
+            if action == "get":
+                mid = qs["id"][0]
+                get_calls.append(mid)
+                return json.dumps(
+                    {
+                        "id": mid,
+                        "thread": f"t-{mid}",
+                        "historyId": f"h-{mid}",
+                        "internalDate": "1733745600000" if mid == "m1" else "1733749200000",
+                        "subject": f"Subject {mid}",
+                        "body": f"Body {mid}",
+                        "attachments": [{"name": "report.txt", "mime": "text/plain", "att": "a1"}],
+                    }
+                ).encode()
+            if action == "attachment":
+                att_calls.append(f"{qs['id'][0]}:{qs['att'][0]}")
+                return json.dumps({"data": att_b64}).encode()
+            raise AssertionError(f"Unexpected action: {qs}")
+
+        client = GmailWebAppClient(
+            webapp_url="https://script.google.com/macros/s/synth/exec",
+            token_provider=lambda: "test-bearer",
+            opener=fake_opener,
+        )
+
+        r1 = client.collect_messages(self.bucket, query="label:inbox", incremental=True)
+        self.assertEqual([x.created for x in r1], [True])
+        self.assertEqual(get_calls, ["m1"])
+        self.assertEqual(att_calls, ["m1:a1"])
+
+        # Second incremental run with m1 (unchanged) + m2 (new): m1 is skipped before get/attachment!
+        search_ids.append("m2")
+        get_calls.clear()
+        att_calls.clear()
+        r2 = client.collect_messages(self.bucket, query="label:inbox", incremental=True)
+        self.assertEqual([(x.receipt["origin"]["upstream_id"], x.created) for x in r2], [("m1", False), ("m2", True)])
+        self.assertEqual(get_calls, ["m2"])
+        self.assertEqual(att_calls, ["m2:a1"])
+
+    def test_gmail_bounded_incremental_progress_label_updates_and_generator_ids(self) -> None:
+        att_calls: list[str] = []
+        att_b64 = base64.urlsafe_b64encode(b"immutable-att-bytes").decode("ascii").rstrip("=")
+        labels_by_id: dict[str, list[str]] = {
+            "m1": ["INBOX"],
+            "m2": ["INBOX"],
+            "m3": ["INBOX"],
+        }
+
+        def fake_opener(req: urllib.request.Request, timeout: int) -> bytes:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(req.full_url).query)
+            action = qs["action"][0]
+            if action == "whoami":
+                return json.dumps({"emailAddress": "operator@example.org"}).encode()
+            if action == "search":
+                page = int(qs.get("page", ["0"])[0])
+                req_max = int(qs.get("max", ["25"])[0])
+                all_ids = ["m1", "m2", "m3"]
+                batch = all_ids[page : page + req_max]
+                next_idx = page + len(batch)
+                payload: dict[str, object] = {
+                    "messages": [{"id": mid, "labels": labels_by_id[mid]} for mid in batch]
+                }
+                if next_idx < len(all_ids):
+                    payload["next"] = str(next_idx)
+                return json.dumps(payload).encode()
+            if action == "get":
+                mid = qs["id"][0]
+                return json.dumps(
+                    {
+                        "id": mid,
+                        "thread": f"t-{mid}",
+                        "internalDate": "1733745600000",
+                        "labels": labels_by_id[mid],
+                        "subject": f"Subject {mid}",
+                        "body": f"Body {mid}",
+                        "attachments": [{"name": "report.txt", "mime": "text/plain", "att": "a1"}],
+                    }
+                ).encode()
+            if action == "attachment":
+                att_calls.append(f"{qs['id'][0]}:{qs['att'][0]}")
+                return json.dumps({"data": att_b64}).encode()
+            raise AssertionError(f"Unexpected action: {qs}")
+
+        client = GmailWebAppClient(
+            webapp_url="https://script.google.com/macros/s/synth/exec",
+            token_provider=lambda: "test-bearer",
+            opener=fake_opener,
+        )
+
+        # Single-use generator input for message_ids must work
+        gen_res = client.collect_messages(self.bucket, message_ids=(m for m in ["m1"]))
+        self.assertEqual(len(gen_res), 1)
+        self.assertEqual(att_calls, ["m1:a1"])
+
+        # Relabeling m1 in ordinary (non-incremental) collection creates a new receipt with updated labels
+        # while reusing the already-retained attachment blob without re-downloading it over HTTP!
+        att_calls.clear()
+        labels_by_id["m1"] = ["INBOX", "STARRED"]
+        relabel_res = client.collect_messages(self.bucket, message_ids=["m1"])
+        self.assertTrue(relabel_res[0].created)
+        self.assertEqual(att_calls, [])
+        artifact_json = json.loads(self.bucket.read_blob(relabel_res[0].receipt["artifact"]).decode("utf-8"))
+        self.assertEqual(artifact_json["labels"], ["INBOX", "STARRED"])
+
+        # Bounded incremental sync with max_results=2 across 3 messages eventually retains all 3
+        inc1 = client.collect_messages(self.bucket, query="label:inbox", max_results=2, incremental=True)
+        retained1 = {r["origin"]["upstream_id"] for r in self.bucket.iter_receipts(connector="gmail", latest_only=True)}
+        self.assertEqual(retained1, {"m1", "m2", "m3"})
+        self.assertTrue(any(r.receipt["origin"]["upstream_id"] == "m3" and r.created for r in inc1))
+
+        # Incremental query relabeling (even when search omits labels) and A -> B -> A revert
+        # must update the latest receipt pointer in by-upstream without re-downloading attachments!
+        att_calls.clear()
+        labels_by_id["m2"] = ["INBOX", "IMPORTANT"]
+        relabel_inc = client.collect_messages(self.bucket, query="label:inbox", max_results=3, incremental=True)
+        m2_relabel = next(r for r in relabel_inc if r.receipt["origin"]["upstream_id"] == "m2")
+        self.assertTrue(m2_relabel.created)
+        self.assertEqual(att_calls, [])
+
+        # Revert m2 labels back to ["INBOX"] (A -> B -> A)
+        labels_by_id["m2"] = ["INBOX"]
+        revert_inc = client.collect_messages(self.bucket, query="label:inbox", max_results=3, incremental=True)
+        m2_revert = next(r for r in revert_inc if r.receipt["origin"]["upstream_id"] == "m2")
+        self.assertFalse(m2_revert.created)
+        self.assertEqual(att_calls, [])
+
+        latest_m2 = next(
+            r
+            for r in self.bucket.iter_receipts(connector="gmail", latest_only=True)
+            if r["origin"]["upstream_id"] == "m2"
+        )
+        self.assertEqual(latest_m2["receipt_id"], m2_revert.receipt["receipt_id"])
+        latest_m2_json = json.loads(self.bucket.read_blob(latest_m2["artifact"]).decode("utf-8"))
+        self.assertEqual(latest_m2_json["labels"], ["INBOX"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,7 +20,14 @@ from collector.bucket import (
     read_regular_file_bytes,
 )
 from collector.connectors import HttpOpener, http_get_bytes, http_get_json
-from collector.constants import JIRA_KEY_RE
+from collector.constants import DEFAULT_OVERLAP_SECONDS, JIRA_KEY_RE
+from collector.cursors import (
+    CursorStore,
+    build_incremental_cql,
+    build_incremental_jql,
+    build_scope_key,
+    preflight_upstream_version,
+)
 from collector.handling import detect_handling, guess_mime, html_to_text, sanitize_filename
 from collector.instance import (
     assert_confluence_space_allowed,
@@ -427,6 +434,107 @@ class AtlassianClient:
         self._verify_jira_issue_allowed(issue, allow_projects)
         return issue
 
+    def _search_jira_incremental(
+        self,
+        bucket: CollectorBucket,
+        jql: str,
+        *,
+        limit: int,
+        include_attachments: bool,
+        explicit_cui: bool,
+        explicit_markings: list[str],
+        source_scope: str,
+        seen_keys: set[str],
+        allow_projects: Sequence[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, StoredReceipt], bool]:
+        """Paginate Jira search until `limit` unretained issues are found or results are exhausted."""
+        effective_jql = (
+            scope_jira_jql(jql, allow_projects, error_cls=AtlassianError)
+            if allow_projects is not None
+            else jql
+        )
+        if limit <= 0:
+            return [], {}, True
+        issues: list[dict[str, Any]] = []
+        preflight_hits: dict[str, StoredReceipt] = {}
+        unretained_count = 0
+        next_token: str | None = None
+        seen_tokens: set[str] = set()
+        exhausted = True
+
+        while unretained_count < limit:
+            req_size = min(100, max(limit - unretained_count, limit))
+            params: dict[str, Any] = {
+                "jql": effective_jql,
+                "fields": JIRA_SEARCH_FIELDS,
+                "maxResults": req_size,
+            }
+            if next_token:
+                params["nextPageToken"] = next_token
+            page = self._get_json(self.base_url, "/rest/api/3/search/jql", params)
+            batch = page.get("issues") or []
+            for idx, item in enumerate(batch):
+                self._verify_jira_issue_allowed(item, allow_projects)
+                k = str(item["key"])
+                if k in seen_keys:
+                    continue
+                item_fields = item.get("fields") or {}
+                search_ver = str(item_fields.get("updated") or "").strip() or None
+                hit: StoredReceipt | None = None
+                if search_ver:
+                    has_att_list = (
+                        include_attachments
+                        and "attachment" in item_fields
+                        and isinstance(item_fields["attachment"], list)
+                    )
+                    exp_atts = (
+                        [
+                            str(a.get("id") or sanitize_filename(str(a.get("filename") or "attachment")))
+                            for a in item_fields["attachment"]
+                        ]
+                        if has_att_list
+                        else None
+                    )
+                    exp_comms = (
+                        [str(c.get("id") or "") for c in (item_fields.get("comment") or {}).get("comments") or []]
+                        if ("comment" in item_fields and isinstance(item_fields.get("comment"), dict))
+                        else None
+                    )
+                    hit = preflight_upstream_version(
+                        bucket,
+                        connector="jira",
+                        system="jira",
+                        instance=self.base_url,
+                        upstream_id=k,
+                        upstream_version=search_ver,
+                        expected_attachment_ids=exp_atts,
+                        expected_comment_ids=exp_comms,
+                        require_attachments_collected=include_attachments,
+                        explicit_cui=explicit_cui,
+                        explicit_markings=explicit_markings,
+                        source_scope=source_scope,
+                    )
+                seen_keys.add(k)
+                issues.append(item)
+                if hit is not None:
+                    preflight_hits[k] = hit
+                else:
+                    unretained_count += 1
+                    if unretained_count >= limit:
+                        if idx + 1 < len(batch) or (page.get("nextPageToken") and not page.get("isLast", True)):
+                            exhausted = False
+                        break
+
+            if unretained_count >= limit:
+                break
+            raw_next = page.get("nextPageToken")
+            next_token = str(raw_next) if raw_next else None
+            if not next_token or page.get("isLast", True) or not batch or next_token in seen_tokens:
+                break
+            seen_tokens.add(next_token)
+
+        return issues, preflight_hits, exhausted
+
     def collect_jira_issues(
         self,
         bucket: CollectorBucket,
@@ -439,20 +547,108 @@ class AtlassianClient:
         explicit_markings: Iterable[str] = (),
         source_scope: str = "restricted",
         allow_projects: Sequence[str] | None = None,
+        incremental: bool = False,
+        full_rescan: bool = False,
+        overlap_seconds: int = DEFAULT_OVERLAP_SECONDS,
+        profile: str = "default",
+        cursor_store: CursorStore | None = None,
     ) -> list[StoredReceipt]:
-        target_keys = list(dict.fromkeys(keys))
+        key_list = list(dict.fromkeys(str(k).strip() for k in keys if str(k).strip()))
         if allow_projects is not None:
-            for key in target_keys:
+            for key in key_list:
                 assert_jira_key_allowed(key, allow_projects, error_cls=AtlassianError)
-        if jql:
-            for item in self.search_jira(jql, limit=limit, allow_projects=allow_projects):
-                if item["key"] not in target_keys:
-                    target_keys.append(item["key"])
+        markings_list = list(explicit_markings)
+        use_incremental = bool(incremental and not full_rescan)
+        use_preflight = not full_rescan
+        store = cursor_store or CursorStore(bucket)
+        scope_key = build_scope_key(
+            "jira",
+            instance=self.base_url,
+            jql=jql,
+            keys=key_list,
+            include_attachments=include_attachments,
+        )
+        prior_cursor = store.get_cursor("jira", scope_key, profile=profile) if use_incremental else None
+
+        target_keys = list(key_list)
+        search_versions: dict[str, str | None] = {}
+        preflight_hits: dict[str, StoredReceipt] = {}
+        jql_keys: set[str] = set()
+        if jql and limit > 0:
+            if use_incremental:
+                effective_jql = build_incremental_jql(
+                    jql,
+                    prior_cursor.watermark_updated_at if prior_cursor else None,
+                    overlap_seconds=overlap_seconds,
+                )
+                search_items, preflight_hits, _ = self._search_jira_incremental(
+                    bucket,
+                    effective_jql,
+                    limit=limit,
+                    include_attachments=include_attachments,
+                    explicit_cui=explicit_cui,
+                    explicit_markings=markings_list,
+                    source_scope=source_scope,
+                    seen_keys=set(target_keys),
+                    allow_projects=allow_projects,
+                )
+            else:
+                search_items = self.search_jira(jql, limit=limit, allow_projects=allow_projects)
+            for item in search_items:
+                k = str(item["key"])
+                item_fields = item.get("fields") or {}
+                search_versions[k] = str(item_fields.get("updated") or "").strip() or None
+                jql_keys.add(k)
+                if k not in target_keys:
+                    target_keys.append(k)
 
         stored: list[StoredReceipt] = []
+        observed_versions: list[str | None] = []
+        skipped_count = 0
         for key in target_keys:
+            if use_preflight and key in preflight_hits:
+                stored.append(preflight_hits[key])
+                if key in jql_keys:
+                    observed_versions.append(search_versions.get(key))
+                skipped_count += 1
+                continue
+
             issue = self.get_jira_issue(key, allow_projects=allow_projects)
             fields = issue.get("fields") or {}
+            updated = str(fields.get("updated") or "").strip() or None
+            if key in jql_keys:
+                # Advance query watermark only to the search-time frontier, never post-search detail timestamp
+                observed_versions.append(search_versions.get(key) or updated)
+
+            if use_preflight and updated is not None:
+                exp_atts = (
+                    [
+                        str(a.get("id") or sanitize_filename(str(a.get("filename") or "attachment")))
+                        for a in (fields.get("attachment") or [])
+                    ]
+                    if include_attachments
+                    else []
+                )
+                exp_comms = [str(c.get("id") or "") for c in ((fields.get("comment") or {}).get("comments") or [])]
+                hit = preflight_upstream_version(
+                    bucket,
+                    connector="jira",
+                    system="jira",
+                    instance=self.base_url,
+                    upstream_id=key,
+                    upstream_version=updated,
+                    expected_attachment_ids=exp_atts,
+                    expected_comment_ids=exp_comms,
+                    require_attachments_collected=include_attachments,
+                    explicit_cui=explicit_cui,
+                    explicit_markings=markings_list,
+                    source_scope=source_scope,
+                )
+                if hit is not None:
+                    stored.append(hit)
+                    skipped_count += 1
+                    continue
+
             raw_json = canonical_json_bytes(issue)
             md_bytes = jira_issue_to_markdown(issue, self.base_url).encode("utf-8")
             renditions = build_jira_ticket_renditions(
@@ -488,7 +684,7 @@ class AtlassianClient:
                 md_bytes,
                 mime="text/markdown",
                 explicit_cui=explicit_cui,
-                explicit_markings=explicit_markings,
+                explicit_markings=markings_list,
                 source_scope=source_scope,
             )
             completeness = "partial" if errors else "complete"
@@ -497,10 +693,11 @@ class AtlassianClient:
                 "issue_key": key,
                 "status": str((fields.get("status") or {}).get("name") or ""),
             }
+            if not include_attachments:
+                metadata["attachments_skipped"] = True
             if errors:
                 metadata["errors"] = errors
 
-            updated = str(fields.get("updated") or "").strip() or None
             stored.append(
                 bucket.record(
                     connector="jira",
@@ -519,6 +716,17 @@ class AtlassianClient:
                     metadata=metadata,
                     scan_completeness=completeness,
                 )
+            )
+
+        if use_incremental and (key_list or (jql and limit > 0)):
+            store.commit_batch(
+                "jira",
+                scope_key,
+                profile=profile,
+                observed_versions=observed_versions,
+                stored_receipts=stored,
+                skipped_count=skipped_count,
+                overlap_seconds=overlap_seconds,
             )
         return stored
 
@@ -629,6 +837,82 @@ class AtlassianClient:
             page_limit=page_limit,
         )
 
+    def _search_confluence_incremental(
+        self,
+        bucket: CollectorBucket,
+        cql: str,
+        *,
+        limit: int,
+        include_attachments: bool,
+        explicit_cui: bool,
+        explicit_markings: list[str],
+        source_scope: str,
+        seen_ids: set[str],
+        allow_spaces: Sequence[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, StoredReceipt]]:
+        """Paginate Confluence CQL search until `limit` unretained pages are found or results end."""
+        effective_cql = (
+            scope_confluence_cql(cql, allow_spaces, error_cls=AtlassianError)
+            if allow_spaces is not None
+            else cql
+        )
+        if limit <= 0:
+            return [], {}
+        items: list[dict[str, Any]] = []
+        preflight_hits: dict[str, StoredReceipt] = {}
+        unretained_count = 0
+        start = 0
+        req_cap = min(50, max(1, limit))
+
+        while unretained_count < limit:
+            req_size = min(50, max(req_cap, limit - unretained_count))
+            data = self._get_json(
+                self.confluence_base,
+                "/rest/api/content/search",
+                {"cql": effective_cql, "expand": "version,space", "limit": req_size, "start": start},
+            )
+            batch = list(data.get("results") or [])
+            if not batch:
+                break
+            for item in batch:
+                self._verify_confluence_page_allowed(item, allow_spaces)
+                pid = str(item["id"])
+                if pid in seen_ids:
+                    continue
+                ver_obj = item.get("version") or {}
+                ver_num = ver_obj.get("number")
+                ver_str = str(ver_num) if ver_num is not None else None
+                hit: StoredReceipt | None = None
+                if ver_str is not None:
+                    hit = preflight_upstream_version(
+                        bucket,
+                        connector="confluence",
+                        system="confluence",
+                        instance=self.confluence_base,
+                        upstream_id=pid,
+                        upstream_version=ver_str,
+                        require_attachments_collected=include_attachments,
+                        explicit_cui=explicit_cui,
+                        explicit_markings=explicit_markings,
+                        source_scope=source_scope,
+                    )
+                seen_ids.add(pid)
+                items.append(item)
+                if hit is not None:
+                    preflight_hits[pid] = hit
+                else:
+                    unretained_count += 1
+                    if unretained_count >= limit:
+                        break
+            if unretained_count >= limit:
+                break
+            has_next = bool((data.get("_links") or {}).get("next"))
+            if not has_next and len(batch) < req_size:
+                break
+            start += len(batch)
+
+        return items, preflight_hits
+
     def collect_confluence(
         self,
         bucket: CollectorBucket,
@@ -643,10 +927,33 @@ class AtlassianClient:
         explicit_markings: Iterable[str] = (),
         source_scope: str = "restricted",
         allow_spaces: Sequence[str] | None = None,
+        incremental: bool = False,
+        full_rescan: bool = False,
+        overlap_seconds: int = DEFAULT_OVERLAP_SECONDS,
+        profile: str = "default",
+        cursor_store: CursorStore | None = None,
     ) -> list[StoredReceipt]:
         if allow_spaces is not None and not tuple(s.strip() for s in allow_spaces if s.strip()):
             raise AtlassianError("Profile does not allow any Confluence spaces (fail-closed)")
-        target_ids = list(dict.fromkeys(str(pid).strip() for pid in page_ids if str(pid).strip()))
+        pid_list = list(dict.fromkeys(str(pid).strip() for pid in page_ids if str(pid).strip()))
+        markings_list = list(explicit_markings)
+        use_incremental = bool(incremental and not full_rescan)
+        use_preflight = not full_rescan
+        store = cursor_store or CursorStore(bucket)
+        scope_key = build_scope_key(
+            "confluence",
+            instance=self.confluence_base,
+            space_key=space_key,
+            cql=cql,
+            page_ids=pid_list,
+            include_attachments=include_attachments,
+        )
+        prior_cursor = store.get_cursor("confluence", scope_key, profile=profile) if use_incremental else None
+
+        target_ids = list(pid_list)
+        search_timestamps: dict[str, str | None] = {}
+        preflight_hits: dict[str, StoredReceipt] = {}
+        cql_ids: set[str] = set()
         query_cql = cql
         if space_key and not query_cql:
             if allow_spaces is not None:
@@ -656,20 +963,74 @@ class AtlassianClient:
             elif not re.fullmatch(r"[A-Za-z0-9_~-]+", space_key):
                 raise AtlassianError(f"Invalid Confluence space key: {space_key!r}")
             query_cql = f'space = "{space_key}" AND type = page ORDER BY id ASC'
-        if query_cql:
-            for item in self.search_confluence_pages(
-                query_cql, limit=limit, allow_spaces=allow_spaces
-            ):
+        if query_cql and limit > 0:
+            if use_incremental:
+                effective_cql = build_incremental_cql(
+                    query_cql,
+                    prior_cursor.watermark_updated_at if prior_cursor else None,
+                    overlap_seconds=overlap_seconds,
+                )
+                search_items, preflight_hits = self._search_confluence_incremental(
+                    bucket,
+                    effective_cql,
+                    limit=limit,
+                    include_attachments=include_attachments,
+                    explicit_cui=explicit_cui,
+                    explicit_markings=markings_list,
+                    source_scope=source_scope,
+                    seen_ids=set(target_ids),
+                    allow_spaces=allow_spaces,
+                )
+            else:
+                search_items = self.search_confluence_pages(
+                    query_cql, limit=limit, allow_spaces=allow_spaces
+                )
+            for item in search_items:
                 pid = str(item["id"])
+                ver_obj = item.get("version") or {}
+                search_timestamps[pid] = str(ver_obj.get("when") or ver_obj.get("createdAt") or "").strip() or None
+                cql_ids.add(pid)
                 if pid not in target_ids:
                     target_ids.append(pid)
 
         stored: list[StoredReceipt] = []
+        observed_versions: list[str | None] = []
+        skipped_count = 0
         for pid in target_ids:
+            if use_preflight and pid in preflight_hits:
+                stored.append(preflight_hits[pid])
+                if pid in cql_ids:
+                    observed_versions.append(search_timestamps.get(pid))
+                skipped_count += 1
+                continue
+
             page = self.get_confluence_page(pid, allow_spaces=allow_spaces)
             canonical_id = str(page["id"])
-            version_num = (page.get("version") or {}).get("number")
+            ver_obj = page.get("version") or {}
+            version_num = ver_obj.get("number")
             upstream_version = str(version_num) if version_num is not None else None
+            version_when = str(ver_obj.get("when") or ver_obj.get("createdAt") or "").strip() or None
+            if pid in cql_ids:
+                observed_versions.append(search_timestamps.get(pid) or version_when)
+
+            if use_preflight and upstream_version is not None:
+                hit = preflight_upstream_version(
+                    bucket,
+                    connector="confluence",
+                    system="confluence",
+                    instance=self.confluence_base,
+                    upstream_id=canonical_id,
+                    upstream_version=upstream_version,
+                    require_attachments_collected=include_attachments,
+                    explicit_cui=explicit_cui,
+                    explicit_markings=markings_list,
+                    source_scope=source_scope,
+                )
+                if hit is not None:
+                    stored.append(hit)
+                    skipped_count += 1
+                    continue
+
             webui = ((page.get("_links") or {}).get("webui") or f"/pages/{canonical_id}").lstrip("/")
             locator = f"{self.confluence_base}/{webui}"
 
@@ -734,7 +1095,7 @@ class AtlassianClient:
                 md_bytes,
                 mime="text/markdown",
                 explicit_cui=explicit_cui,
-                explicit_markings=explicit_markings,
+                explicit_markings=markings_list,
                 source_scope=source_scope,
             )
             completeness = "partial" if errors else "complete"
@@ -743,6 +1104,8 @@ class AtlassianClient:
                 "title": str(page.get("title") or ""),
                 "space_key": str((page.get("space") or {}).get("key") or ""),
             }
+            if not include_attachments:
+                metadata["attachments_skipped"] = True
             if errors:
                 metadata["errors"] = errors
 
@@ -764,6 +1127,17 @@ class AtlassianClient:
                     metadata=metadata,
                     scan_completeness=completeness,
                 )
+            )
+
+        if use_incremental and (pid_list or (query_cql and limit > 0)):
+            store.commit_batch(
+                "confluence",
+                scope_key,
+                profile=profile,
+                observed_versions=observed_versions,
+                stored_receipts=stored,
+                skipped_count=skipped_count,
+                overlap_seconds=overlap_seconds,
             )
         return stored
 

@@ -63,6 +63,7 @@ function search_(q, max, page) {
       id: m.id,
       thread: m.threadId,
       internalDate: m.internalDate || null,
+      labels: m.labelIds || [],
       date: h.date || '',
       from: h.from || '',
       to: h.to || '',
