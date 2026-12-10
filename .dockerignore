@@ -1,0 +1,21 @@
+# Keep the build context free of state, secrets, and VCS metadata.
+.git
+.github
+.local
+.venv
+.env
+.env.*
+**/__pycache__
+**/*.py[cod]
+*.egg-info
+build
+dist
+out
+bucket
+config/*.local.json
+tests
+deploy
+docs
+AGENTS.md
+AGENTS.override.md
+.roborev.toml

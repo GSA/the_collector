@@ -1,0 +1,48 @@
+# Local Docker Compose: one Collector profile writing a cohort inbox that a Librarian intake
+# container mounts read-only. Replace the image names and create the secrets file first:
+#   install -m 0600 /dev/null secrets/atlassian.env   # COLLECTOR_ATLASSIAN_* values
+# Both images must run with the same numeric UID/GID (build arg COLLECTOR_UID/COLLECTOR_GID).
+name: collector
+
+services:
+  collector:
+    image: the-collector:local
+    build:
+      context: ../..
+      dockerfile: Containerfile
+      args:
+        COLLECTOR_UID: "10001"
+        COLLECTOR_GID: "10001"
+    command: ["loop"]
+    environment:
+      COLLECTOR_PROFILE: example
+      COLLECTOR_SYNC_INTERVAL_SECONDS: "3600"
+    env_file:
+      - path: ./secrets/atlassian.env
+        required: false
+    volumes:
+      - collector-instance:/var/lib/collector
+      - intake-handoff:/mnt/intake-handoff
+      - ../../config/profiles.container.example.json:/etc/collector/profiles.json:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "collector-container", "verify"]
+      interval: 1h
+      timeout: 60s
+      retries: 1
+
+  # Illustrative consumer: the Librarian intake container mounts the handoff read-only.
+  # librarian-intake:
+  #   image: the-librarian:local
+  #   user: "10001:10001"
+  #   volumes:
+  #     - intake-handoff:/mnt/intake-handoff:ro
+
+volumes:
+  collector-instance:
+  intake-handoff:

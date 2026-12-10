@@ -1,0 +1,66 @@
+{
+  "family": "collector-example",
+  "requiresCompatibilities": ["FARGATE"],
+  "networkMode": "awsvpc",
+  "cpu": "512",
+  "memory": "1024",
+  "executionRoleArn": "arn:aws:iam::111111111111:role/example-collector-execution",
+  "taskRoleArn": "arn:aws:iam::111111111111:role/example-collector-task",
+  "containerDefinitions": [
+    {
+      "name": "collector",
+      "image": "111111111111.dkr.ecr.us-east-1.amazonaws.com/the-collector:example",
+      "essential": true,
+      "user": "10001:10001",
+      "readonlyRootFilesystem": true,
+      "command": ["once"],
+      "environment": [
+        {"name": "COLLECTOR_PROFILE", "value": "example"}
+      ],
+      "secrets": [
+        {
+          "name": "COLLECTOR_ATLASSIAN_BASE",
+          "valueFrom": "arn:aws:ssm:us-east-1:111111111111:parameter/example/collector/atlassian-base"
+        },
+        {
+          "name": "COLLECTOR_ATLASSIAN_EMAIL",
+          "valueFrom": "arn:aws:secretsmanager:us-east-1:111111111111:secret:example/collector/atlassian:email::"
+        },
+        {
+          "name": "COLLECTOR_ATLASSIAN_TOKEN",
+          "valueFrom": "arn:aws:secretsmanager:us-east-1:111111111111:secret:example/collector/atlassian:token::"
+        }
+      ],
+      "mountPoints": [
+        {"sourceVolume": "instance", "containerPath": "/var/lib/collector", "readOnly": false},
+        {"sourceVolume": "handoff", "containerPath": "/mnt/intake-handoff", "readOnly": false}
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/collector-example",
+          "awslogs-region": "us-east-1",
+          "awslogs-stream-prefix": "collector"
+        }
+      }
+    }
+  ],
+  "volumes": [
+    {
+      "name": "instance",
+      "efsVolumeConfiguration": {
+        "fileSystemId": "fs-0123456789abcdef0",
+        "transitEncryption": "ENABLED",
+        "authorizationConfig": {"accessPointId": "fsap-0123456789abcdef0", "iam": "ENABLED"}
+      }
+    },
+    {
+      "name": "handoff",
+      "efsVolumeConfiguration": {
+        "fileSystemId": "fs-0123456789abcdef0",
+        "transitEncryption": "ENABLED",
+        "authorizationConfig": {"accessPointId": "fsap-0fedcba9876543210", "iam": "ENABLED"}
+      }
+    }
+  ]
+}

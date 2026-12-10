@@ -360,6 +360,11 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Clock-skew safety overlap window in seconds (default: {DEFAULT_OVERLAP_SECONDS})",
     )
     p_sync.add_argument("--export", action="store_true", help="Stage configured consumer exports after collection")
+    p_sync.add_argument(
+        "--material-only",
+        action="store_true",
+        help="With --export, stage only initial/material revisions and skip trivial churn",
+    )
 
     # --- bucket ---
     p_bucket = sub.add_parser("bucket", help="Initialize, inspect, and verify a collector bucket")
@@ -699,12 +704,14 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
                     actor=consumer.actor,
                     reason=consumer.reason,
                     include_attachments=consumer.include_attachments and include_attachments,
+                    material_only=args.material_only,
                 )
             else:
                 exp_res = export_cohort_inbox(
                     bucket,
                     consumer.out_dir,
                     include_attachments=consumer.include_attachments and include_attachments,
+                    material_only=args.material_only,
                 )
             summary["exports"].append({"consumer": consumer.name, "kind": consumer.kind, **exp_res})
 
