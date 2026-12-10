@@ -18,6 +18,10 @@ CONSUMER_SCHEMA = "collector.consumer/v1"
 INSTANCE_SCHEMA = "collector.instance/v1"
 INSTANCE_MANIFEST = "instance.json"
 PROFILES_SCHEMA = "collector.profiles/v1"
+BACKUP_SCHEMA = "collector.backup/v1"
+BACKUP_MARKER_SCHEMA = "collector.backup-remote/v1"
+BACKUP_MARKER = "collector-backup.json"
+BACKUP_SNAPSHOT_ID_RE = re.compile(r"^snap-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$")
 
 PROFILES_LOCAL_RELATIVE = "config/profiles.local.json"
 PROFILES_EXAMPLE_RELATIVE = "config/profiles.example.json"
