@@ -192,6 +192,53 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(self.catalog.status()["state"], "invalid")
         self.assertEqual(len(self.catalog.query()), 5)
 
+    def test_bucket_path_with_uri_delimiters_is_queryable(self) -> None:
+        bucket = CollectorBucket(self.root / "odd#name?x" / "bucket")
+        catalog = Catalog(bucket)
+        stored = bucket.record(
+            connector="human-dropbox",
+            origin_kind="local-path",
+            system="human-dropbox",
+            instance=None,
+            upstream_id="a.md",
+            upstream_version=None,
+            locator="a.md",
+            artifact_bytes=b"a",
+            artifact_filename="a.md",
+            handling={"cui": False, "markings": [], "detected_banner": None, "source_scope": "restricted"},
+        )
+        catalog.reindex()
+        self.assertEqual(self._ids(catalog.query()), [stored.receipt["receipt_id"]])
+        self.assertEqual(catalog.status()["state"], "current")
+        self.assertEqual(catalog.check()["status"], "ok")
+
+    def _damage_data_table(self) -> None:
+        with contextlib.closing(sqlite3.connect(self.catalog.path)) as conn, conn:
+            conn.execute("DROP TABLE markings")
+
+    def test_damaged_data_table_is_rebuilt_on_query(self) -> None:
+        self._populate()
+        self.catalog.reindex()
+        self._damage_data_table()
+        self.assertEqual(len(self.catalog.query(marking="CUI//SP-PRVCY")), 1)
+        self.assertEqual(self.catalog.check()["status"], "ok")
+
+    def test_damaged_data_table_is_refused_when_rebuild_disabled(self) -> None:
+        self._populate()
+        self.catalog.reindex()
+        self._damage_data_table()
+        with self.assertRaisesRegex(CatalogError, "invalid"):
+            self.catalog.query(rebuild=False)
+
+    def test_check_reports_damaged_data_table_without_modifying_it(self) -> None:
+        self._populate()
+        self.catalog.reindex()
+        self._damage_data_table()
+        before = self.catalog.path.read_bytes()
+        report = self.catalog.check()
+        self.assertEqual((report["status"], report["state"]), ("mismatch", "invalid"))
+        self.assertEqual(self.catalog.path.read_bytes(), before)
+
     def test_check_reports_missing_extra_and_changed_rows(self) -> None:
         self._populate()
         self.catalog.reindex()

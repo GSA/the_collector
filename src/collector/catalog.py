@@ -173,7 +173,7 @@ class Catalog:
 
     def _open_readonly(self) -> sqlite3.Connection:
         path = assert_safe_storage_path(self.path)
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -193,6 +193,8 @@ class Catalog:
         try:
             with contextlib.closing(self._open_readonly()) as conn:
                 report["catalog_seq"] = self._catalog_seq(conn)
+                for table in ("receipts", "markings"):
+                    conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchall()  # noqa: S608 - fixed names
         except (sqlite3.Error, CatalogError, KeyError, ValueError):
             return {**report, "state": "invalid"}
         report["state"] = "current" if report["catalog_seq"] == feed_seq else "stale"
@@ -297,10 +299,12 @@ class Catalog:
             if value is not None and not UTC_ISO_RE.fullmatch(value):
                 raise CatalogError(f"--{label} must be UTC ISO-8601 (YYYY-MM-DDTHH:MM:SSZ): {value!r}")
         state = self.status()["state"]
+        rebuilt = False
         if state != "current":
             if not rebuild:
                 raise CatalogError(f"Catalog is {state}; run `collector bucket reindex` or allow rebuild")
             self.reindex()
+            rebuilt = True
 
         clauses: list[str] = []
         params: list[Any] = []
@@ -331,6 +335,19 @@ class Catalog:
             clauses.append("is_latest = 1")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"SELECT * FROM receipts {where} ORDER BY observed_at, receipt_id"  # noqa: S608 - fixed column names
+        try:
+            return self._select(sql, params)
+        except sqlite3.Error as exc:
+            if not rebuild or rebuilt:
+                raise CatalogError(f"Catalog is invalid: {exc}") from exc
+        # Data tables can be damaged while meta is intact; rebuild once and retry.
+        self.reindex()
+        try:
+            return self._select(sql, params)
+        except sqlite3.Error as exc:
+            raise CatalogError(f"Catalog is invalid after rebuild: {exc}") from exc
+
+    def _select(self, sql: str, params: list[Any]) -> list[dict[str, Any]]:
         with contextlib.closing(self._open_readonly()) as conn:
             return [_result_row(row) for row in conn.execute(sql, params)]
 
