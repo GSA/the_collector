@@ -119,6 +119,7 @@ Every platform mounts the same paths:
 | `/var/lib/collector` (`COLLECTOR_INSTANCE_ROOT`) | `config/profiles.local.json` (`0600`), `bucket/<profile>`, `state/<profile>` (`0700`), optional `dropbox/<profile>` | Private persistent volume (PVC, EFS access point) |
 | `/mnt/intake-handoff` (`COLLECTOR_HANDOFF_ROOT`) | `<profile>/cohort-inbox`, written by `collector sync --export --material-only` | Shared volume; the Librarian intake container mounts it `:ro` |
 | `/etc/collector/profiles.json` (`COLLECTOR_PROFILES_SOURCE`) | Declarative profile manifest, copied to the volume as `0600` on every start | Read-only file, ConfigMap, or secret |
+| `COLLECTOR_PROFILES_JSON` | Inline manifest alternative to the file (takes precedence); suits ECS, where an SSM parameter can be injected as an environment variable | Environment |
 | `COLLECTOR_ATLASSIAN_*`, `COLLECTOR_MAIL_*` | Credentials as environment variables (Secrets Manager, SSM, Kubernetes `Secret`) | Environment; no `.env` file needed |
 | `/run/secrets/collector` (`COLLECTOR_CONFIG_DIR`) | Optional mounted `atlassian.env` / `mail.env` (must be `0600`) | Secret mount |
 
@@ -139,6 +140,14 @@ the templates in [`deploy/compose`](deploy/compose/compose.yaml),
 [`deploy/kubernetes`](deploy/kubernetes/collector.yaml), and
 [`deploy/ecs`](deploy/ecs/task-definition.json) (Fargate with two EFS access points).
 The templates use synthetic identifiers; replace them before use.
+
+Volume ownership matters because the entrypoint enforces `0700` and refuses to continue
+if it cannot. Kubernetes: the template's `volume-permissions` init container hands fresh
+PVCs to the collector UID/GID. ECS: create both EFS access points with
+`posixUser` and `creationInfo` set to the collector UID/GID and permissions `0700`, and
+store the profile manifest in an SSM parameter referenced by `COLLECTOR_PROFILES_JSON`.
+Docker named volumes inherit the image's ownership automatically; for bind mounts,
+`chown` the host directory to the collector UID/GID first.
 
 ## Connectors
 

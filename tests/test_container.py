@@ -222,12 +222,18 @@ class DeploymentTemplateTests(unittest.TestCase):
         for required in (".git", ".local", ".env", "bucket", "config/*.local.json"):
             self.assertIn(required, lines)
 
+    def test_kubernetes_template_prepares_volume_ownership_for_the_non_root_user(self) -> None:
+        text = (REPO_ROOT / "deploy" / "kubernetes" / "collector.yaml").read_text(encoding="utf-8")
+        self.assertIn("initContainers:", text)
+        self.assertIn("chown 10001:10001", text)
+
     def test_ecs_task_definition_template_is_valid_json_with_secret_references(self) -> None:
         task = json.loads((REPO_ROOT / "deploy" / "ecs" / "task-definition.json").read_text(encoding="utf-8"))
         definition = task["containerDefinitions"][0]
         for secret in definition["secrets"]:
             self.assertRegex(secret["valueFrom"], r":(secret:|parameter/)")
         self.assertEqual({v["name"] for v in task["volumes"]}, {"instance", "handoff"})
+        self.assertIn("COLLECTOR_PROFILES_JSON", {s["name"] for s in definition["secrets"]})
         mounts = {m["containerPath"] for m in definition["mountPoints"]}
         self.assertEqual(mounts, {"/var/lib/collector", "/mnt/intake-handoff"})
 

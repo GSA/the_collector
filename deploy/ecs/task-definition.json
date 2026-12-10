@@ -19,6 +19,10 @@
       ],
       "secrets": [
         {
+          "name": "COLLECTOR_PROFILES_JSON",
+          "valueFrom": "arn:aws:ssm:us-east-1:111111111111:parameter/example/collector/profiles"
+        },
+        {
           "name": "COLLECTOR_ATLASSIAN_BASE",
           "valueFrom": "arn:aws:ssm:us-east-1:111111111111:parameter/example/collector/atlassian-base"
         },

@@ -8,6 +8,8 @@ The container filesystem contract (all paths overridable through environment var
         dropbox/<profile>/                          optional manual dropbox
     $COLLECTOR_HANDOFF_ROOT (/mnt/intake-handoff)   volume shared with the Librarian intake container
         <profile>/cohort-inbox/                     written by ``collector sync --export --material-only``
+    $COLLECTOR_PROFILES_JSON                        optional inline manifest (for example an ECS ``secrets`` entry
+                                                    backed by SSM); takes precedence over $COLLECTOR_PROFILES_SOURCE
     $COLLECTOR_CONFIG_DIR (/run/secrets/collector)  optional mounted 0600 ``atlassian.env`` / ``mail.env``
 
 Secrets normally arrive as ``COLLECTOR_ATLASSIAN_*`` / ``COLLECTOR_MAIL_*`` environment variables.
@@ -36,6 +38,7 @@ from collector.constants import (
     ENV_HANDOFF_ROOT,
     ENV_INSTANCE_ROOT,
     ENV_PROFILE,
+    ENV_PROFILES_JSON,
     ENV_PROFILES_SOURCE,
     ENV_SYNC_INTERVAL,
     ENV_SYNC_MAX_ITERATIONS,
@@ -93,13 +96,24 @@ def _ensure_private_root(root: Path) -> None:
         os.chmod(root, 0o700)
     except PermissionError as exc:
         raise ConfigError(
-            f"Cannot restrict {root} to 0700; run the container as the volume owner (see COLLECTOR_UID/GID)"
+            f"Cannot restrict {root} to 0700; the volume must be owned by the container user "
+            "(see COLLECTOR_UID/COLLECTOR_GID)"
         ) from exc
 
 
 def _install_profiles_manifest(root: Path, environ: Mapping[str, str]) -> Path:
-    """Copy the declarative manifest source onto the volume as a 0600 live manifest."""
+    """Install the declarative manifest (inline JSON or source file) on the volume as a 0600 live manifest."""
     live = resolve_profiles_config_path(root, None, environ)
+    inline = environ.get(ENV_PROFILES_JSON, "").strip()
+    if inline:
+        try:
+            json.loads(inline)
+        except json.JSONDecodeError as exc:
+            raise ConfigError(f"{ENV_PROFILES_JSON} is not valid JSON: {exc}") from exc
+        data = (inline + "\n").encode("utf-8")
+        if not live.is_file() or live.is_symlink() or live.read_bytes() != data:
+            write_private_bytes(live, data)
+        return live
     configured = environ.get(ENV_PROFILES_SOURCE)
     explicit = configured is not None and configured.strip() != ""
     source_path = Path(configured.strip() if explicit and configured else DEFAULT_PROFILES_SOURCE)
@@ -132,6 +146,7 @@ def bootstrap(environ: Mapping[str, str]) -> dict[str, Any]:
     handoff = Path(environ.get(ENV_HANDOFF_ROOT, "").strip() or DEFAULT_HANDOFF_ROOT)
     handoff = assert_safe_storage_path(handoff, error_cls=ConfigError)
     handoff.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _ensure_private_root(handoff)
 
     doc = init_instance(instance_root=root, profiles_config=live, environ=environ)
     manifest = load_profiles_manifest(instance_root=root, profiles_config=live, environ=environ)

@@ -272,7 +272,9 @@ Contract rules:
 2. **Declarative manifest.** The source manifest can be group- or world-readable
    (ConfigMap, bind mount); the live copy on the volume is rewritten as `0600`
    only when its bytes differ. An empty `COLLECTOR_PROFILES_SOURCE` disables the
-   copy and uses the manifest already on the volume.
+   copy and uses the manifest already on the volume. `COLLECTOR_PROFILES_JSON`
+   supplies the manifest inline (for example an ECS `secrets` entry backed by an
+   SSM parameter) and takes precedence over the source file.
 3. **Secrets stay out of the image and volume.** Credentials resolve from
    `COLLECTOR_ATLASSIAN_*` / `COLLECTOR_MAIL_*` environment variables first;
    mounted env files must be `0600`.
@@ -280,7 +282,11 @@ Contract rules:
    handoff tree contains only initial and material revisions and is unchanged
    when upstream is unchanged. The Librarian reads it read-only and shares the
    numeric UID/GID (`COLLECTOR_UID`/`COLLECTOR_GID`).
-5. **Fail closed.** Unusable volumes, missing manifests, a missing
+5. **Volume ownership.** Both mounts must be owned by the container UID/GID:
+   Kubernetes uses a root `volume-permissions` init container with only
+   `CHOWN`/`FOWNER`; ECS uses EFS access points with `posixUser` and `creationInfo`.
+   The entrypoint itself never runs as root.
+6. **Fail closed.** Unusable volumes, missing manifests, a missing
    `COLLECTOR_PROFILE`, or invalid loop bounds exit `78` before any collection.
-6. **Bronze boundary.** The container only schedules existing read-only
+7. **Bronze boundary.** The container only schedules existing read-only
    collection and export; it adds no ETL, ontology, or upstream write behavior.

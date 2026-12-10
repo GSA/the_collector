@@ -66,6 +66,22 @@ spec:
             fsGroup: 10001
             seccompProfile:
               type: RuntimeDefault
+          # Fresh PVCs are root-owned; hand them to the collector user before it enforces 0700.
+          initContainers:
+            - name: volume-permissions
+              image: the-collector:local
+              command: ["sh", "-c", "chown 10001:10001 /var/lib/collector /mnt/intake-handoff && chmod 0700 /var/lib/collector /mnt/intake-handoff"]
+              securityContext:
+                runAsNonRoot: false
+                runAsUser: 0
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+                  add: [CHOWN, FOWNER]
+              volumeMounts:
+                - {name: instance, mountPath: /var/lib/collector}
+                - {name: handoff, mountPath: /mnt/intake-handoff}
           containers:
             - name: collector
               image: the-collector:local
