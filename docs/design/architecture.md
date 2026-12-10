@@ -171,17 +171,67 @@ Defined formally in [`schemas/collector-receipt-v1.schema.json`](../../schemas/c
 | `receipt_id` | Deterministic `rcpt-<24-hex>` identifier over origin + content digests. |
 | `observed_at` | UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SSZ`) of first observation for this receipt. |
 | `scan_completeness` | `"complete"` when primary payload and all declared attachments succeeded; `"partial"` when any attachment or child fetch failed (recorded in `metadata.errors`). |
-| `origin.connector` | `"human-dropbox"`, `"gmail"`, `"eml"`, `"jira"`, or `"confluence"`. |
+| `origin.connector` | `"human-dropbox"`, `"gmail"`, `"eml"`, `"jira"`, `"confluence"`, `"gdrive"`, or `"servicenow"`. |
 | `origin.kind` | Matches Librarian intake origin kinds: `"declared-remote"`, `"local-path"`, or `"operator-supplied"`. |
 | `origin.system` | Logical source namespace (for example `"human-dropbox"`, `"gmail"`, `"jira"`, `"confluence"`). |
 | `origin.instance` | Canonical base URL or mailbox identifier for remote sources; `null` for local files. |
 | `origin.upstream_id` | Stable upstream identifier: Jira key/ID, Confluence numeric `page_id` (stable across page renames/moves), Gmail message ID, or POSIX relative path in dropbox. |
-| `origin.upstream_version` | Authoritative remote version string (Confluence `version.number`, Jira `fields.updated`, Gmail `internalDate`), or `null` when no upstream version exists. Never guessed from filenames or mtimes. |
+| `origin.upstream_version` | Authoritative remote version string (Confluence `version.number`, Jira `fields.updated`, Gmail `internalDate`, or the Drive and ServiceNow forms in the table below), or `null` when no upstream version exists. Never guessed from filenames or mtimes. |
 | `origin.locator` | Canonical browse URL, message URI, or relative local path. |
 | `artifact` | Primary retained bytes (`sha256`, `byte_length`, `mime`, `filename`, `blob_path`). |
-| `renditions` | Optional collector-generated companion representations (`markdown`, `storage-xhtml`, `normalized-ticket`, `plain-text`), each content-addressed by `sha256`. |
+| `renditions` | Optional collector-generated companion representations (`markdown`, `storage-xhtml`, `normalized-ticket`, `plain-text`, `structured-record`), each content-addressed by `sha256`. |
 | `attachments` | Content-addressed upstream attachments (`attachment_id`, `filename`, `mime`, `sha256`, `byte_length`, `blob_path`). |
 | `handling` | `cui` boolean, explicit/detected `markings` list, `detected_banner`, and `source_scope` (`"restricted"` default, `"internal"`, or `"public"`). |
+
+### Schema Extension Policy
+
+`collector.receipt/v1` evolves additively only:
+
+1. New `origin.connector` and `renditions[*].role` values may be added to the
+   schema enum and to `CONNECTORS` / `RENDITION_ROLES` in
+   `src/collector/constants.py`. A test keeps the two lists identical.
+2. Existing values are never renamed, removed, or repurposed. Fields are never
+   added to or removed from a receipt, and the schema stays
+   `additionalProperties: false`.
+3. Readers fail closed: a reader rejects a receipt whose connector or role is
+   outside its own enum. Upgrade `the_librarian`, `the_engineer`, and peer
+   collectors before they ingest receipts from a newer collector.
+4. Anything that needs a new field or a changed meaning requires a new schema
+   identifier (`collector.receipt/v2`), not a change to v1.
+5. The package stays stdlib-only (`dependencies = []`, Python `>=3.14`).
+
+### Authoritative `upstream_version` Rules
+
+Builders in `src/collector/versions.py` produce locale-independent strings and
+raise `VersionError` instead of guessing.
+
+| Source | `upstream_version` | Notes |
+| --- | --- | --- |
+| ServiceNow record | `<sys_mod_count>@<sys_updated_on as UTC ISO-8601>`, for example `3@2026-12-09T12:00:00Z` | Uses API values only. Locale display strings are rejected. |
+| Drive binary file | `rev:<headRevisionId>[;md5:<md5Checksum>]` | At least one of the two is required. |
+| Drive native Doc/Sheet/Slide export | `v<version>;export=<export MIME>` | The export MIME is required, so a PDF export and a DOCX export of one version are distinct receipts. |
+
+### Routing: Prose Exports vs Structured Evidence
+
+- `.librarian-drop` and cohort inbox exports carry prose and file bytes only.
+  A receipt contributes its raw file (PDF, Office file, text), its `markdown`
+  rendition, or a document attachment.
+- Canonical API JSON (a ServiceNow record, or any receipt with a
+  `structured-record` rendition) is retained as evidence but is never staged as
+  prose. The `structured-record` role marks the canonical JSON for structured
+  evidence batches. A record with no Markdown rendition is skipped by prose
+  exports.
+- Structured evidence batches (`the_collector#mg0v`, consumed by
+  `the_librarian#97fv`) are a separate export and read `structured-record`
+  renditions. They are not shipped yet.
+
+### Revision and Recovery Semantics
+
+- A handling-only change (same bytes and version, stronger markings) writes a
+  new receipt that classifies as `material`.
+- A `partial` receipt is never exported. When a later run completes the item, a
+  new `complete` receipt becomes the latest and exports normally. The `partial`
+  receipt stays in history.
 
 ## 5. Connector Contracts
 

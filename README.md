@@ -192,6 +192,8 @@ collector export jira-ticket --consumer engineer --material-only --out ~/.local/
 
 - Architecture and authority boundaries: [`docs/design/architecture.md`](docs/design/architecture.md)
 - Provenance receipt schema: [`schemas/collector-receipt-v1.schema.json`](schemas/collector-receipt-v1.schema.json)
+  (additive-only extension policy, `gdrive` and `servicenow` connector values,
+  and `upstream_version` rules are in the architecture document)
 - Diff and materiality schema: [`schemas/collector-diff-v1.schema.json`](schemas/collector-diff-v1.schema.json)
 - Contributing guide: [`CONTRIBUTING.md`](CONTRIBUTING.md)
 
