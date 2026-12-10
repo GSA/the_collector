@@ -178,6 +178,19 @@ class NewConnectorReceiptTests(unittest.TestCase):
         self.assertEqual(result["skipped_items"], 1)
         self.assertEqual([p.name for p in drop.iterdir()], [".librarian-drop"])
 
+    def test_structured_receipt_with_non_markdown_json_rendition_is_not_prose(self) -> None:
+        self._record_snow(
+            renditions=[
+                RenditionInput(
+                    role="normalized-ticket", data=SNOW_JSON, filename="INC0000001.ticket.json", mime="application/json"
+                )
+            ]
+        )
+        drop = self.root / "drop-json-rendition"
+        self.assertEqual(export_librarian_drop(self.bucket, drop)["exported_submissions"], 0)
+        inbox = self.root / "inbox-json-rendition"
+        self.assertEqual(export_cohort_inbox(self.bucket, inbox)["files_written"], 0)
+
     def test_handling_only_transition_creates_new_material_receipt(self) -> None:
         first = self._record_drive_pdf()
         second = self._record_drive_pdf(

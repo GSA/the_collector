@@ -75,7 +75,7 @@ def _select_primary_for_librarian(receipt: dict[str, Any]) -> dict[str, Any] | N
 
     Structured API JSON receipts stage their Markdown rendition when present. Receipts flagged by
     `_is_structured_record_receipt` never stage their JSON as prose; they stay in the bucket for
-    structured evidence batches. `structured-record` renditions are never prose.
+    structured evidence batches. A structured receipt without a Markdown rendition yields no prose.
     """
     artifact = receipt["artifact"]
     structured = _is_structured_record_receipt(receipt)
@@ -85,8 +85,10 @@ def _select_primary_for_librarian(receipt: dict[str, Any]) -> dict[str, Any] | N
                 return rend
     if not structured and _librarian_format_for(artifact["filename"]):
         return artifact
+    if structured:
+        return None
     for rend in receipt["renditions"]:
-        if rend["role"] != "structured-record" and _librarian_format_for(rend["filename"]):
+        if _librarian_format_for(rend["filename"]):
             return rend
     return None
 

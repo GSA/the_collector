@@ -229,8 +229,8 @@ raise `VersionError` instead of guessing.
 
 - A handling-only change (same bytes and version, stronger markings) writes a
   new receipt that classifies as `material`.
-- A `partial` receipt is never exported. When a later run completes the item, a
-  new `complete` receipt becomes the latest and exports normally. The `partial`
+- `export librarian-drop` skips `partial` receipts. When a later run completes
+  the item, a new `complete` receipt becomes the latest and exports normally. The `partial`
   receipt stays in history.
 
 ## 5. Connector Contracts
