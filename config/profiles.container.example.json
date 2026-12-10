@@ -1,0 +1,42 @@
+{
+  "schema": "collector.profiles/v1",
+  "default_profile": "example",
+  "profiles": {
+    "example": {
+      "description": "Synthetic container profile using the standard volume layout",
+      "audience": "example-audience",
+      "bucket": "bucket/example",
+      "state_dir": "state/example",
+      "outbox_dir": "/mnt/intake-handoff/example",
+      "handling": {
+        "source_scope": "internal",
+        "cui": false,
+        "markings": []
+      },
+      "jira": {
+        "allow_projects": [],
+        "jql_scopes": []
+      },
+      "confluence": {
+        "allow_spaces": [],
+        "cql_scopes": []
+      },
+      "email": {
+        "queries": [],
+        "eml_paths": []
+      },
+      "dropbox": {
+        "paths": [
+          "dropbox/example"
+        ],
+        "system": "human-dropbox"
+      },
+      "consumers": {
+        "intake-cohort": {
+          "kind": "cohort-inbox",
+          "out_dir": "/mnt/intake-handoff/example/cohort-inbox"
+        }
+      }
+    }
+  }
+}

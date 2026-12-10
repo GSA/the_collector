@@ -338,3 +338,52 @@ raise `VersionError` instead of guessing.
   Exports retained `normalized-ticket` JSON + provenance receipt (and
   `previous-receipt.json` when superseding a prior revision) for Engineer's
   Jira-to-Kata decomposition and staleness workflows.
+
+## 7. Container Runtime and Filesystem Contract
+
+The `Containerfile` image is generic and non-root; the entrypoint
+(`collector-container`, `src/collector/container.py`) adapts the instance and
+profile model to mounted volumes so Docker Compose, Kubernetes (`CronJob` +
+`PersistentVolumeClaim`), and AWS ECS (Fargate + EFS access points) share one layout:
+
+```text
+/var/lib/collector/                 # COLLECTOR_INSTANCE_ROOT, private volume, 0700
+  config/profiles.local.json        # 0600 copy of the manifest source on every start
+  .local/instance.json              # 0600 collector.instance/v1 binding
+  bucket/<profile>/                 # 0700 collector.bucket/v1 store
+  state/<profile>/                  # 0700 cursors and consumer state
+  dropbox/<profile>/                # optional manual dropbox (operator or S3 sync)
+/mnt/intake-handoff/                # COLLECTOR_HANDOFF_ROOT, shared volume, 0700
+  <profile>/cohort-inbox/           # cohort-inbox consumer out_dir, mounted :ro by the Librarian
+/etc/collector/profiles.json        # COLLECTOR_PROFILES_SOURCE, read-only manifest
+/run/secrets/collector/             # COLLECTOR_CONFIG_DIR, optional 0600 *.env files
+```
+
+Contract rules:
+
+1. **Same guarantees as local instances.** The entrypoint reuses `init_instance`
+   and `load_profiles_manifest`, so symlink refusal, `0700`/`0600` enforcement,
+   disjoint profile storage, and allowlist validation apply unchanged. Profile
+   paths are relative to the instance root or absolute (`outbox_dir` and the
+   cohort `out_dir` point under the handoff root).
+2. **Declarative manifest.** The source manifest can be group- or world-readable
+   (ConfigMap, bind mount); the live copy on the volume is rewritten as `0600`
+   only when its bytes differ. An empty `COLLECTOR_PROFILES_SOURCE` disables the
+   copy and uses the manifest already on the volume. `COLLECTOR_PROFILES_JSON`
+   supplies the manifest inline (for example an ECS `secrets` entry backed by an
+   SSM parameter) and takes precedence over the source file.
+3. **Secrets stay out of the image and volume.** Credentials resolve from
+   `COLLECTOR_ATLASSIAN_*` / `COLLECTOR_MAIL_*` environment variables first;
+   mounted env files must be `0600`.
+4. **Deterministic handoff.** `once` runs `sync --export --material-only`, so the
+   handoff tree contains only initial and material revisions and is unchanged
+   when upstream is unchanged. The Librarian reads it read-only and shares the
+   numeric UID/GID (`COLLECTOR_UID`/`COLLECTOR_GID`).
+5. **Volume ownership.** Both mounts must be owned by the container UID/GID:
+   Kubernetes uses a root `volume-permissions` init container with only
+   `CHOWN`/`FOWNER`; ECS uses EFS access points with `posixUser` and `creationInfo`.
+   The entrypoint itself never runs as root.
+6. **Fail closed.** Unusable volumes, missing manifests, a missing
+   `COLLECTOR_PROFILE`, or invalid loop bounds exit `78` before any collection.
+7. **Bronze boundary.** The container only schedules existing read-only
+   collection and export; it adds no ETL, ontology, or upstream write behavior.

@@ -126,6 +126,54 @@ restore. Deleting `index/catalog.sqlite` and running `bucket reindex`
 reproduces the same results. `PYTHONPATH=src python3 scripts/bench_catalog.py`
 compares scan and catalog timing on a synthetic bucket.
 
+## Containers (Docker, Kubernetes, AWS ECS)
+
+[`Containerfile`](Containerfile) builds a generic, stdlib-only image that runs as a
+non-root numeric user (`COLLECTOR_UID`/`COLLECTOR_GID`, default `10001`). It contains
+no profiles, credentials, or customer data. Build the Librarian intake image with the
+same UID/GID so both containers own the handoff volume identically.
+
+```bash
+docker build -f Containerfile --build-arg COLLECTOR_UID=10001 --build-arg COLLECTOR_GID=10001 -t the-collector .
+```
+
+Every platform mounts the same paths:
+
+| Path in container | Purpose | Mount |
+| --- | --- | --- |
+| `/var/lib/collector` (`COLLECTOR_INSTANCE_ROOT`) | `config/profiles.local.json` (`0600`), `bucket/<profile>`, `state/<profile>` (`0700`), optional `dropbox/<profile>` | Private persistent volume (PVC, EFS access point) |
+| `/mnt/intake-handoff` (`COLLECTOR_HANDOFF_ROOT`) | `<profile>/cohort-inbox`, written by `collector sync --export --material-only` | Shared volume; the Librarian intake container mounts it `:ro` |
+| `/etc/collector/profiles.json` (`COLLECTOR_PROFILES_SOURCE`) | Declarative profile manifest, copied to the volume as `0600` on every start | Read-only file, ConfigMap, or secret |
+| `COLLECTOR_PROFILES_JSON` | Inline manifest alternative to the file (takes precedence); suits ECS, where an SSM parameter can be injected as an environment variable | Environment |
+| `COLLECTOR_ATLASSIAN_*`, `COLLECTOR_MAIL_*` | Credentials as environment variables (Secrets Manager, SSM, Kubernetes `Secret`) | Environment; no `.env` file needed |
+| `/run/secrets/collector` (`COLLECTOR_CONFIG_DIR`) | Optional mounted `atlassian.env` / `mail.env` (must be `0600`) | Secret mount |
+
+The `collector-container` entrypoint takes one mode argument. Each mode first runs an
+idempotent bootstrap (`init-instance` and profile validation) on the volume:
+
+| Mode | Behavior |
+| --- | --- |
+| `once` (default) | `collector sync --profile $COLLECTOR_PROFILE --export --material-only`; for ECS scheduled tasks and Kubernetes `CronJob`s |
+| `loop` | Repeats `once` every `COLLECTOR_SYNC_INTERVAL_SECONDS` (default `3600`); `COLLECTOR_SYNC_MAX_ITERATIONS` bounds it; stops on `SIGTERM` |
+| `verify` | `collector bucket verify` for the profile; use as a health check |
+| `bootstrap` | Initialize the volume and print the instance summary |
+| other | Any `collector` subcommand, for example `profile list` |
+
+Exit code `78` means the volume, manifest, or environment is unusable. Start from
+[`config/profiles.container.example.json`](config/profiles.container.example.json) and
+the templates in [`deploy/compose`](deploy/compose/compose.yaml),
+[`deploy/kubernetes`](deploy/kubernetes/collector.yaml), and
+[`deploy/ecs`](deploy/ecs/task-definition.json) (Fargate with two EFS access points).
+The templates use synthetic identifiers; replace them before use.
+
+Volume ownership matters because the entrypoint enforces `0700` and refuses to continue
+if it cannot. Kubernetes: the template's `volume-permissions` init container hands fresh
+PVCs to the collector UID/GID. ECS: create both EFS access points with
+`posixUser` and `creationInfo` set to the collector UID/GID and permissions `0700`, and
+store the profile manifest in an SSM parameter referenced by `COLLECTOR_PROFILES_JSON`.
+Docker named volumes inherit the image's ownership automatically; for bind mounts,
+`chown` the host directory to the collector UID/GID first.
+
 ## Off-host backup and restore drill
 
 `collector bucket backup` copies a bucket to a remote **without ever deleting
