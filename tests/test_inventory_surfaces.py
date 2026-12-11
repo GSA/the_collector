@@ -244,6 +244,47 @@ class HttpSafetyTests(HttpBase):
         self.assertEqual(validate_bind_host("::1"), "::1")
         self.assertEqual(validate_bind_host("127.0.0.2"), "127.0.0.2")
 
+    def test_any_loopback_bind_address_serves_its_own_advertised_host(self) -> None:
+        for host in ("127.0.0.2", "::1"):
+            with self.subTest(host=host):
+                try:
+                    server = InventoryHTTPServer(self.service, host=host, port=0)
+                except OSError:
+                    self.skipTest(f"{host} is not available on this machine")
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                self.addCleanup(thread.join, 5)
+                self.addCleanup(server.server_close)
+                self.addCleanup(server.shutdown)
+                port = server.server_address[1]
+                self.assertTrue(
+                    server.url.startswith(f"http://[{host}]:{port}/" if ":" in host else f"http://{host}:{port}/")
+                )
+                conn = http.client.HTTPConnection(host, port, timeout=5)
+                try:
+                    conn.request("GET", INVENTORY_HTTP_PREFIX)  # http.client sends the bracketed authority itself
+                    self.assertEqual(conn.getresponse().status, 200)
+                finally:
+                    conn.close()
+                self.assertEqual(self.request_to(server, host, "evil.example.test"), 403)
+
+    def request_to(self, server: InventoryHTTPServer, host: str, header: str) -> int:
+        conn = http.client.HTTPConnection(host, server.server_address[1], timeout=5)
+        try:
+            conn.putrequest("GET", INVENTORY_HTTP_PREFIX, skip_host=True)
+            conn.putheader("Host", header)
+            conn.endheaders()
+            return conn.getresponse().status
+        finally:
+            conn.close()
+
+    def test_malformed_integers_are_400_not_a_crash(self) -> None:
+        server = self.start()
+        for bad in ("--1", "-", "+", "1-2", "%EF%BC%91", "1.5", "abc"):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.get(server, f"{INVENTORY_HTTP_PREFIX}?limit={bad}")[0], 400)
+                self.assertEqual(self.get(server, f"{INVENTORY_HTTP_PREFIX}?offset={bad}")[0], 400)
+
     def test_only_get_is_served(self) -> None:
         server = self.start()
         for method in ("POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE"):
@@ -337,6 +378,25 @@ class McpProtocolTests(SurfaceBase):
         self.assertEqual(replies[4]["error"]["code"], -32700)
         self.assertEqual(replies[5]["error"]["code"], -32600)
         self.assertEqual(replies[6]["result"], {})
+
+    def test_malformed_integer_is_a_tool_error_and_the_server_keeps_answering(self) -> None:
+        bad, good = self.rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "inventory_list", "arguments": {"limit": "--1"}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "inventory_list", "arguments": {"limit": 1}},
+            },
+        )
+        self.assertTrue(bad["result"]["isError"])
+        self.assertFalse(good["result"]["isError"])
+        self.assertEqual(len(good["result"]["structuredContent"]["items"]), 1)
 
     def test_cli_mcp_command_speaks_the_protocol_on_stdio(self) -> None:
         import unittest.mock

@@ -161,7 +161,11 @@ class McpServer:
             except json.JSONDecodeError:
                 response: dict[str, Any] | None = self._error(None, -32700, "Parse error")
             else:
-                response = self.handle(message)
+                try:
+                    response = self.handle(message)
+                except Exception:  # noqa: BLE001 - one bad request must not end the stdio session
+                    request_id = message.get("id") if isinstance(message, dict) else None
+                    response = self._error(request_id, -32603, "Internal error") if request_id is not None else None
             if response is not None:
                 out.write(json.dumps(response, separators=(",", ":"), ensure_ascii=False) + "\n")
                 out.flush()

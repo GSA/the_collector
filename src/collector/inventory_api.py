@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import re
 import socket
 import urllib.parse
 from dataclasses import dataclass
@@ -42,6 +43,7 @@ FILTERS: dict[str, tuple[str, str]] = {
     "limit": ("integer", f"Page size, 1-{INVENTORY_MAX_LIMIT} (default {INVENTORY_DEFAULT_LIMIT})"),
     "offset": ("integer", "Page offset, 0 or more"),
 }
+INTEGER_RE = re.compile(r"^[+-]?[0-9]+$")
 _TRUE = {"true", "1", "yes"}
 _FALSE = {"false", "0", "no"}
 
@@ -64,7 +66,7 @@ def _coerce(name: str, kind: str, value: Any) -> Any:
         if type(value) is int:
             return value
         text = str(value).strip()
-        if not text.lstrip("-").isdigit():
+        if not INTEGER_RE.fullmatch(text):
             raise QueryError(f"{name} must be an integer")
         return int(text)
     text = str(value)
@@ -134,8 +136,13 @@ def validate_bind_host(host: str) -> str:
     return str(address)
 
 
-def _allowed_hosts(port: int) -> set[str]:
-    return {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+def _authority(host: str, port: int) -> str:
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+def _allowed_hosts(bound_host: str, port: int) -> set[str]:
+    """Host headers a loopback client may send: the bound address and the standard loopback names."""
+    return {_authority(bound_host, port), f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -169,8 +176,8 @@ class _Handler(BaseHTTPRequestHandler):
     do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = do_TRACE = do_CONNECT = _reject_method  # noqa: N815
 
     def do_GET(self) -> None:  # noqa: N802 - stdlib name
-        port = self.server.server_address[1]
-        if self.headers.get("Host", "") not in _allowed_hosts(port):
+        host, port = self.server.server_address[:2]
+        if self.headers.get("Host", "") not in _allowed_hosts(host, port):
             self._send(403, {"error": "unexpected Host header"})  # blocks DNS rebinding from a browser
             return
         parsed = urllib.parse.urlsplit(self.path)
@@ -227,4 +234,4 @@ class InventoryHTTPServer(HTTPServer):
     @property
     def url(self) -> str:
         host, port = self.server_address[:2]
-        return f"http://{host}:{port}{INVENTORY_HTTP_PREFIX}"
+        return f"http://{_authority(host, port)}{INVENTORY_HTTP_PREFIX}"
