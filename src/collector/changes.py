@@ -12,7 +12,7 @@ from collector.bucket import (
     BucketError,
     assert_safe_storage_path,
     canonical_json_bytes,
-    compute_upstream_key,
+    receipt_upstream_key,
     utc_now_iso,
     write_private_bytes,
 )
@@ -177,7 +177,7 @@ def append_change_event(
                 "schema": CHANGE_SCHEMA,
                 "seq": next_seq,
                 "observed_at": receipt["observed_at"],
-                "upstream_key": compute_upstream_key(origin),
+                "upstream_key": receipt_upstream_key(receipt),
                 "origin": {
                     "connector": origin["connector"],
                     "kind": origin["kind"],

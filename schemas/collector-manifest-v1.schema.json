@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/GSA/the_collector/schemas/collector-manifest-v1.schema.json",
+  "title": "collector.manifest/v1",
+  "description": "Self-description a collector publishes for its parents: identity, handling floor, declared scope, bucket statistics, change-feed position, and declared peers. It never carries bytes or credentials.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "collector_id",
+    "generated_at",
+    "profile",
+    "audience",
+    "handling",
+    "scope",
+    "bucket",
+    "change_feed",
+    "federation",
+    "peers"
+  ],
+  "properties": {
+    "schema": { "const": "collector.manifest/v1" },
+    "collector_id": { "type": "string", "pattern": "^coll-[0-9a-f]{24}$" },
+    "generated_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "profile": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "audience": { "type": "string", "minLength": 1 },
+    "handling": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_scope", "cui", "markings"],
+      "properties": {
+        "source_scope": { "enum": ["restricted", "internal", "public"] },
+        "cui": { "type": "boolean" },
+        "markings": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+      }
+    },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["systems", "instances", "jira_allow_projects", "confluence_allow_spaces"],
+      "properties": {
+        "systems": { "type": "array", "items": { "type": "string" } },
+        "instances": { "type": "array", "items": { "type": "string" } },
+        "jira_allow_projects": { "type": "array", "items": { "type": "string" } },
+        "confluence_allow_spaces": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "bucket": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["receipts", "upstream_items", "reference_receipts", "blobs"],
+      "properties": {
+        "receipts": { "type": "integer", "minimum": 0 },
+        "upstream_items": { "type": "integer", "minimum": 0 },
+        "reference_receipts": { "type": "integer", "minimum": 0 },
+        "blobs": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "change_feed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["latest_seq"],
+      "properties": { "latest_seq": { "type": "integer", "minimum": 0 } }
+    },
+    "federation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["depth", "reachable_collector_ids"],
+      "properties": {
+        "depth": { "type": "integer", "minimum": 0 },
+        "reachable_collector_ids": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^coll-[0-9a-f]{24}$" }
+        }
+      }
+    },
+    "peers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "collector_id", "mode"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "collector_id": { "type": "string", "pattern": "^coll-[0-9a-f]{24}$" },
+          "mode": { "enum": ["reference", "mirror"] },
+          "locator": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  }
+}

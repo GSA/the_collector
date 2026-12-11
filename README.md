@@ -296,6 +296,29 @@ collector email eml-list ~/mail-inbox
 collector email eml-collect ~/mail-inbox
 ```
 
+### 4. Other collectors (`collector peers`, `collector locate`)
+
+A collector can use other collectors as read-only sources, so a program-level
+collector can track everything beneath its product collectors without
+re-collecting each upstream. Declare peers in `config/peers.<profile>.local.json`
+(`0600`; template: `config/peers.example.json`):
+
+```bash
+collector manifest --profile product-a --json     # publish and print collector.manifest/v1
+collector peers validate --profile program-x      # identity, handling floor, cycles, depth
+collector sync --profile program-x --connector collector
+
+# Find an item held anywhere below this collector, then get its retained bytes:
+collector locate --profile program-x "design-notes.md"
+collector resolve --profile program-x rcpt-<24-hex>
+```
+
+`reference` mode (default) records provenance and a `via` chain without copying
+bytes; `mirror` mode copies SHA-256-verified bytes. Handling never downgrades,
+peer cycles are rejected, and peers are never written to. Reference receipts are
+skipped by exports until you resolve or mirror them. See
+[`docs/design/architecture.md`](docs/design/architecture.md#7-federation-collectors-as-read-only-sources-of-other-collectors).
+
 ## Exporting to The Librarian and Engineer
 
 Inspect the append-only change feed or stage deterministic local handoff
@@ -323,6 +346,7 @@ collector export jira-ticket --consumer engineer --material-only --out ~/.local/
 
 - Architecture and authority boundaries: [`docs/design/architecture.md`](docs/design/architecture.md)
 - Provenance receipt schema: [`schemas/collector-receipt-v1.schema.json`](schemas/collector-receipt-v1.schema.json)
+- Manifest schema: [`schemas/collector-manifest-v1.schema.json`](schemas/collector-manifest-v1.schema.json)
   (additive-only extension policy, `gdrive` and `servicenow` connector values,
   and `upstream_version` rules are in the architecture document)
 - Diff and materiality schema: [`schemas/collector-diff-v1.schema.json`](schemas/collector-diff-v1.schema.json)

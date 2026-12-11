@@ -13,8 +13,9 @@ from collector.bucket import (
     CollectorBucket,
     assert_safe_storage_path,
     canonical_json_bytes,
-    compute_upstream_key,
     ensure_private_directory,
+    receipt_is_retained,
+    receipt_upstream_key,
     write_private_bytes,
 )
 from collector.changes import (
@@ -149,15 +150,22 @@ def _select_export_receipts(
     connector: str | None,
     system: str | None,
     material_only: bool,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], int]:
+    """Select receipts to stage, skipping federated references whose bytes this bucket does not hold.
+
+    Returns (receipts, skipped_unresolved_references). Mirror receipts retain bytes and export normally.
+    """
     if material_only:
-        return resolve_upstream_receipts(
+        candidates = resolve_upstream_receipts(
             bucket,
             connector=connector,
             system=system,
             material_only=True,
         )
-    return bucket.iter_receipts(connector=connector, system=system, latest_only=True)
+    else:
+        candidates = bucket.iter_receipts(connector=connector, system=system, latest_only=True)
+    retained = [r for r in candidates if receipt_is_retained(r)]
+    return retained, len(candidates) - len(retained)
 
 
 def export_librarian_drop(
@@ -189,7 +197,7 @@ def export_librarian_drop(
     updated = 0
     skipped = 0
     skipped_unchanged = 0
-    receipts = _select_export_receipts(
+    receipts, unresolved = _select_export_receipts(
         bucket,
         connector=connector,
         system=system,
@@ -215,7 +223,7 @@ def export_librarian_drop(
             skipped += 1
             continue
 
-        upstream_key = compute_upstream_key(receipt["origin"])
+        upstream_key = receipt_upstream_key(receipt)
         prev_item_entry = tracked_items.get(upstream_key) if isinstance(tracked_items.get(upstream_key), dict) else {}
         prev_subs: dict[str, Any] = {}
         if isinstance(prev_item_entry.get("submissions"), dict):
@@ -312,6 +320,7 @@ def export_librarian_drop(
         "updated_submissions": updated,
         "skipped_items": skipped,
         "skipped_unchanged": skipped_unchanged,
+        "skipped_unresolved_references": unresolved,
     }
     if consumer is not None:
         result["consumer"] = consumer
@@ -356,14 +365,14 @@ def export_cohort_inbox(
     snapshot_events = read_all_changes(bucket) if consumer is not None else []
     snapshot_max_seq = snapshot_events[-1]["seq"] if snapshot_events else (state["acked_seq"] if state else 0)
 
-    receipts = _select_export_receipts(
+    receipts, unresolved = _select_export_receipts(
         bucket,
         connector=connector,
         system=system,
         material_only=material_only,
     )
     for receipt in receipts:
-        id_tag = compute_upstream_key(receipt["origin"])[:12]
+        id_tag = receipt_upstream_key(receipt)[:12]
         if receipt["origin"]["kind"] == "local-path":
             # Preserve safe relative paths under system root for local-path dropboxes,
             # disambiguating with the upstream identity digest on file or directory collision.
@@ -409,11 +418,15 @@ def export_cohort_inbox(
         if include_attachments:
             _stage_attachments(item_dir, receipt["attachments"])
 
-    result: dict[str, Any] = {"inbox_dir": str(dest), "files_written": files_written}
+    result: dict[str, Any] = {
+        "inbox_dir": str(dest),
+        "files_written": files_written,
+        "skipped_unresolved_references": unresolved,
+    }
     if consumer is not None and state is not None:
         tracked = dict(state.get("items") or {})
         for receipt in receipts:
-            ukey = compute_upstream_key(receipt["origin"])
+            ukey = receipt_upstream_key(receipt)
             prev_entry = tracked.get(ukey) if isinstance(tracked.get(ukey), dict) else {}
             merged = dict(prev_entry)
             merged.update(
@@ -442,6 +455,8 @@ def _stage_single_ticket_bundle(
     rendition = next((r for r in receipt["renditions"] if r["role"] == "normalized-ticket"), None)
     if rendition is None:
         raise BucketError(f"Receipt {receipt['receipt_id']} has no normalized-ticket rendition")
+    if not receipt_is_retained(receipt):
+        raise BucketError(f"Receipt {receipt['receipt_id']} is a federated reference; resolve it before exporting")
     dest.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(dest, 0o700)
     ticket_path = dest / "ticket.json"
@@ -489,7 +504,7 @@ def export_jira_ticket(
 
     if receipt_id is not None:
         receipt = bucket.get_receipt(receipt_id)
-        upstream_key = compute_upstream_key(receipt["origin"])
+        upstream_key = receipt_upstream_key(receipt)
         idx_path = bucket.upstream_index_dir / f"{upstream_key}.json"
         previous_receipt_id: str | None = None
         if idx_path.is_file():
@@ -544,9 +559,13 @@ def export_jira_ticket(
         latest_event_by_key[ev["upstream_key"]] = ev
 
     exported_bundles: list[dict[str, Any]] = []
+    unresolved = 0
     for ukey, ev in latest_event_by_key.items():
         candidate = bucket.get_receipt(ev["receipt_id"])
         if not any(r["role"] == "normalized-ticket" for r in candidate["renditions"]):
+            continue
+        if not receipt_is_retained(candidate):
+            unresolved += 1
             continue
         prev_tracked = tracked.get(ukey) if isinstance(tracked.get(ukey), dict) else None
         prev_receipt_id = (
@@ -583,6 +602,7 @@ def export_jira_ticket(
     result: dict[str, Any] = {
         "tickets_dir": str(dest),
         "exported_tickets": len(exported_bundles),
+        "skipped_unresolved_references": unresolved,
         "tickets": exported_bundles,
     }
     if consumer is not None and state is not None:

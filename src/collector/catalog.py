@@ -71,10 +71,10 @@ class CatalogError(BucketError):
     """Raised when the lookup catalog is missing, stale, or unusable."""
 
 
-def _upstream_key(origin: dict[str, Any]) -> str:
-    from collector.bucket import compute_upstream_key
+def _upstream_key(receipt: dict[str, Any]) -> str:
+    from collector.bucket import receipt_upstream_key
 
-    return compute_upstream_key(origin)
+    return receipt_upstream_key(receipt)
 
 
 def _row_for(receipt: dict[str, Any]) -> tuple[Any, ...]:
@@ -88,7 +88,7 @@ def _row_for(receipt: dict[str, Any]) -> tuple[Any, ...]:
         origin["instance"],
         origin["upstream_id"],
         origin["upstream_version"],
-        _upstream_key(origin),
+        _upstream_key(receipt),
         receipt["scan_completeness"],
         1 if handling["cui"] else 0,
         handling["source_scope"],
@@ -248,8 +248,7 @@ class Catalog:
         if not path.exists():
             return
         with self.bucket.lock():
-            origin = receipt["origin"]
-            key = _upstream_key(origin)
+            key = _upstream_key(receipt)
             index_entry = self.bucket.get_upstream_index(key) or {}
             latest_id = index_entry.get("latest_receipt_id")
             event_seq = index_entry.get("last_change_seq")

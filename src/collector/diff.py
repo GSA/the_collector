@@ -553,6 +553,14 @@ def normalize_storage_xhtml(xhtml_text: str) -> tuple[str, list[tuple[str, str]]
 # --- Source-Aware Receipt Diffing ---
 
 
+def _effective_connector(receipt: Mapping[str, Any]) -> str:
+    """Connector whose diff rules apply: federated receipts diff like their original connector."""
+    federation = receipt.get("federation")
+    if isinstance(federation, Mapping) and federation.get("origin_connector"):
+        return str(federation["origin_connector"])
+    return str(receipt["origin"]["connector"])
+
+
 def _origin_identity_tuple(origin: Mapping[str, Any]) -> tuple[str, str, str, str]:
     return (
         str(origin.get("connector") or ""),
@@ -1064,7 +1072,7 @@ def _diff_email(
     reader: BlobReader | None,
     policy: DiffPolicy,
 ) -> dict[str, Any] | None:
-    connector = str(current_receipt["origin"]["connector"])
+    connector = _effective_connector(current_receipt)
     prev_json = (
         _read_json_safe(reader, previous_receipt["artifact"])
         if previous_receipt["artifact"]["mime"] == "application/json"
@@ -1207,7 +1215,7 @@ def classify_receipt_diff(
             }
         )
 
-    connector = str(current_receipt["origin"]["connector"])
+    connector = _effective_connector(current_receipt)
     changed_fields: set[str] = set()
     material_fields: set[str] = set()
     changed_sections: set[str] = set()

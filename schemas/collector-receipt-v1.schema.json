@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/GSA/the_collector/schemas/collector-receipt-v1.schema.json",
   "title": "collector.receipt/v1",
-  "description": "Provenance and content-addressed retention receipt emitted by The Collector. Extension policy: v1 evolves additively only. New origin.connector and renditions[*].role values may be added; existing values are never renamed, removed, or repurposed, and no fields are added or removed. Readers reject values outside their own enums, so upgrade readers before ingesting receipts from newer collectors.",
+  "description": "Provenance and content-addressed retention receipt emitted by The Collector. Extension policy: v1 evolves additively only. New origin.connector and renditions[*].role values may be added; existing values are never renamed, removed, or repurposed, and no fields are added or removed. Federated receipts (origin.connector = collector) additionally carry via and federation, and reference receipts mark blob references retained=false. Readers reject values outside their own enums, so upgrade readers before ingesting receipts from newer collectors.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -31,7 +31,10 @@
     },
     "scan_completeness": {
       "type": "string",
-      "enum": ["complete", "partial"]
+      "enum": [
+        "complete",
+        "partial"
+      ]
     },
     "origin": {
       "type": "object",
@@ -48,11 +51,15 @@
       "properties": {
         "connector": {
           "type": "string",
-          "enum": ["human-dropbox", "gmail", "eml", "jira", "confluence", "gdrive", "servicenow"]
+          "enum": ["human-dropbox", "gmail", "eml", "jira", "confluence", "gdrive", "servicenow", "collector"]
         },
         "kind": {
           "type": "string",
-          "enum": ["declared-remote", "local-path", "operator-supplied"]
+          "enum": [
+            "declared-remote",
+            "local-path",
+            "operator-supplied"
+          ]
         },
         "system": {
           "type": "string",
@@ -60,7 +67,10 @@
           "maxLength": 200
         },
         "instance": {
-          "type": ["string", "null"],
+          "type": [
+            "string",
+            "null"
+          ],
           "maxLength": 500
         },
         "upstream_id": {
@@ -69,7 +79,10 @@
           "maxLength": 1000
         },
         "upstream_version": {
-          "type": ["string", "null"],
+          "type": [
+            "string",
+            "null"
+          ],
           "maxLength": 200
         },
         "locator": {
@@ -97,7 +110,12 @@
     "handling": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["cui", "markings", "detected_banner", "source_scope"],
+      "required": [
+        "cui",
+        "markings",
+        "detected_banner",
+        "source_scope"
+      ],
       "properties": {
         "cui": {
           "type": "boolean"
@@ -111,24 +129,87 @@
           }
         },
         "detected_banner": {
-          "type": ["string", "null"],
+          "type": [
+            "string",
+            "null"
+          ],
           "maxLength": 500
         },
         "source_scope": {
           "type": "string",
-          "enum": ["restricted", "internal", "public"]
+          "enum": [
+            "restricted",
+            "internal",
+            "public"
+          ]
         }
       }
     },
     "metadata": {
       "type": "object"
+    },
+    "via": {
+      "description": "Federated receipts only: hops from this collector's immediate peer (first) back to the collector that first collected the item (last).",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "collector_id",
+          "receipt_id"
+        ],
+        "properties": {
+          "collector_id": {
+            "type": "string",
+            "pattern": "^coll-[0-9a-f]{24}$"
+          },
+          "receipt_id": {
+            "type": "string",
+            "pattern": "^rcpt-[0-9a-f]{24}$"
+          }
+        }
+      }
+    },
+    "federation": {
+      "description": "Federated receipts only: how this collector holds the item and which connector originally collected it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "origin_connector"
+      ],
+      "properties": {
+        "mode": {
+          "enum": [
+            "reference",
+            "mirror"
+          ]
+        },
+        "origin_connector": {
+          "enum": [
+            "human-dropbox",
+            "gmail",
+            "eml",
+            "jira",
+            "confluence"
+          ]
+        }
+      }
     }
   },
   "$defs": {
     "blob_ref": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["sha256", "byte_length", "mime", "filename", "blob_path"],
+      "required": [
+        "sha256",
+        "byte_length",
+        "mime",
+        "filename",
+        "blob_path"
+      ],
       "properties": {
         "sha256": {
           "type": "string",
@@ -151,13 +232,24 @@
         "blob_path": {
           "type": "string",
           "pattern": "^blobs/sha256/[0-9a-f]{2}/[0-9a-f]{64}$"
+        },
+        "retained": {
+          "description": "Present only as false on reference receipts: the bytes are held by the collector named in `via`, not in this bucket.",
+          "const": false
         }
       }
     },
     "rendition_ref": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["role", "sha256", "byte_length", "mime", "filename", "blob_path"],
+      "required": [
+        "role",
+        "sha256",
+        "byte_length",
+        "mime",
+        "filename",
+        "blob_path"
+      ],
       "properties": {
         "role": {
           "type": "string",
@@ -184,13 +276,24 @@
         "blob_path": {
           "type": "string",
           "pattern": "^blobs/sha256/[0-9a-f]{2}/[0-9a-f]{64}$"
+        },
+        "retained": {
+          "description": "Present only as false on reference receipts: the bytes are held by the collector named in `via`, not in this bucket.",
+          "const": false
         }
       }
     },
     "attachment_ref": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["attachment_id", "sha256", "byte_length", "mime", "filename", "blob_path"],
+      "required": [
+        "attachment_id",
+        "sha256",
+        "byte_length",
+        "mime",
+        "filename",
+        "blob_path"
+      ],
       "properties": {
         "attachment_id": {
           "type": "string",
@@ -218,8 +321,55 @@
         "blob_path": {
           "type": "string",
           "pattern": "^blobs/sha256/[0-9a-f]{2}/[0-9a-f]{64}$"
+        },
+        "retained": {
+          "description": "Present only as false on reference receipts: the bytes are held by the collector named in `via`, not in this bucket.",
+          "const": false
         }
       }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "origin"
+        ],
+        "properties": {
+          "origin": {
+            "required": [
+              "connector"
+            ],
+            "properties": {
+              "connector": {
+                "const": "collector"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "via",
+          "federation"
+        ]
+      },
+      "else": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "via"
+              ]
+            },
+            {
+              "required": [
+                "federation"
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ]
 }

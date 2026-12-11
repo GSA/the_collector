@@ -113,6 +113,7 @@ class ProfileConfig:
     dropbox_paths: tuple[Path, ...]
     dropbox_system: str
     consumers: tuple[ConsumerConfig, ...]
+    instance_root: Path | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -251,7 +252,7 @@ def resolve_profiles_config_path(
     return assert_safe_storage_path(candidate, error_cls=ConfigError)
 
 
-def _resolve_profile_path(instance_root: Path, raw_path: Any, *, field_name: str, enforce_private: bool) -> Path:
+def resolve_profile_path(instance_root: Path, raw_path: Any, *, field_name: str, enforce_private: bool) -> Path:
     if not isinstance(raw_path, str) or not raw_path.strip():
         raise ConfigError(f"Profile field {field_name} must be a non-empty path string")
     expanded = Path(raw_path.strip()).expanduser()
@@ -267,7 +268,7 @@ def _resolve_profile_path(instance_root: Path, raw_path: Any, *, field_name: str
     return safe
 
 
-def _read_private_json_file(path: Path | str, *, require_private_mode: bool = True) -> dict[str, Any]:
+def read_private_json_file(path: Path | str, *, require_private_mode: bool = True) -> dict[str, Any]:
     file_path = assert_safe_storage_path(path, error_cls=ConfigError)
     try:
         st = file_path.stat(follow_symlinks=False)
@@ -562,19 +563,19 @@ def validate_profiles_payload(
             markings=tuple(dict.fromkeys(m.strip() for m in raw_markings)),
         )
 
-        bucket_dir = _resolve_profile_path(
+        bucket_dir = resolve_profile_path(
             root,
             spec.get("bucket", f".local/bucket/{raw_name}"),
             field_name=f"{raw_name}.bucket",
             enforce_private=enforce_private,
         )
-        state_dir = _resolve_profile_path(
+        state_dir = resolve_profile_path(
             root,
             spec.get("state_dir", f".local/state/{raw_name}"),
             field_name=f"{raw_name}.state_dir",
             enforce_private=enforce_private,
         )
-        outbox_dir = _resolve_profile_path(
+        outbox_dir = resolve_profile_path(
             root,
             spec.get("outbox_dir", f".local/outbox/{raw_name}"),
             field_name=f"{raw_name}.outbox_dir",
@@ -668,7 +669,7 @@ def validate_profiles_payload(
         if not isinstance(raw_eml_paths, list):
             raise ConfigError(f"Profile {raw_name!r} email.eml_paths must be a list")
         eml_paths = tuple(
-            _resolve_profile_path(root, p, field_name=f"{raw_name}.email.eml_paths", enforce_private=False)
+            resolve_profile_path(root, p, field_name=f"{raw_name}.email.eml_paths", enforce_private=False)
             for p in raw_eml_paths
         )
 
@@ -680,7 +681,7 @@ def validate_profiles_payload(
         if not isinstance(raw_dropbox_paths, list):
             raise ConfigError(f"Profile {raw_name!r} dropbox.paths must be a list")
         dropbox_paths = tuple(
-            _resolve_profile_path(root, p, field_name=f"{raw_name}.dropbox.paths", enforce_private=False)
+            resolve_profile_path(root, p, field_name=f"{raw_name}.dropbox.paths", enforce_private=False)
             for p in raw_dropbox_paths
         )
         dropbox_system = str(raw_dropbox.get("system") or "human-dropbox").strip()
@@ -703,7 +704,7 @@ def validate_profiles_payload(
                 raise ConfigError(
                     f"Consumer {cname!r} in profile {raw_name!r} kind must be one of {sorted(CONSUMER_KINDS)}"
                 )
-            c_out = _resolve_profile_path(
+            c_out = resolve_profile_path(
                 root,
                 cspec.get("out_dir", f".local/outbox/{raw_name}/{cname}"),
                 field_name=f"{raw_name}.consumers.{cname}.out_dir",
@@ -748,6 +749,7 @@ def validate_profiles_payload(
             dropbox_paths=dropbox_paths,
             dropbox_system=dropbox_system,
             consumers=tuple(consumers),
+            instance_root=root,
         )
 
     default_profile = payload.get("default_profile")
@@ -776,7 +778,7 @@ def load_profiles_manifest(
 ) -> ProfilesManifest:
     root = resolve_instance_root(instance_root, environ)
     cfg_path = resolve_profiles_config_path(root, profiles_config, environ)
-    payload = _read_private_json_file(cfg_path, require_private_mode=require_private_mode)
+    payload = read_private_json_file(cfg_path, require_private_mode=require_private_mode)
     return validate_profiles_payload(
         payload,
         instance_root=root,
@@ -877,7 +879,7 @@ def init_instance(
     existing_created: str | None = None
     existing_name: str | None = None
     if inst_file.exists() or inst_file.is_symlink():
-        existing = _read_private_json_file(inst_file, require_private_mode=True)
+        existing = read_private_json_file(inst_file, require_private_mode=True)
         existing_id = str(existing.get("instance_id") or "") or None
         existing_created = str(existing.get("created_at") or "") or None
         existing_name = str(existing.get("instance_name") or "") or None

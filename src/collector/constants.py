@@ -20,6 +20,8 @@ CATALOG_RELATIVE = "index/catalog.sqlite"
 INSTANCE_SCHEMA = "collector.instance/v1"
 INSTANCE_MANIFEST = "instance.json"
 PROFILES_SCHEMA = "collector.profiles/v1"
+MANIFEST_SCHEMA = "collector.manifest/v1"
+PEERS_SCHEMA = "collector.peers/v1"
 BACKUP_SCHEMA = "collector.backup/v1"
 BACKUP_MARKER_SCHEMA = "collector.backup-remote/v1"
 BACKUP_MARKER = "collector-backup.json"
@@ -27,6 +29,17 @@ BACKUP_SNAPSHOT_ID_RE = re.compile(r"^snap-[0-9]{6}-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{
 
 PROFILES_LOCAL_RELATIVE = "config/profiles.local.json"
 PROFILES_EXAMPLE_RELATIVE = "config/profiles.example.json"
+# Gitignored by the existing `config/*.local.json` rule; one registry per profile.
+# Published self-description inside the bucket (read by parents; never carries credentials or bytes).
+PUBLISHED_MANIFEST_RELATIVE = "index/manifest.json"
+PEERS_LOCAL_TEMPLATE = "config/peers.{profile}.local.json"
+
+# Federation: connector label for receipts recorded from another collector instance.
+FEDERATION_CONNECTOR = "collector"
+PEER_MODES = frozenset({"reference", "mirror"})
+DEFAULT_FEDERATION_MAX_DEPTH = 8
+MAX_FEDERATION_DEPTH_LIMIT = 32
+FEDERATION_CURSOR_SCOPE_PREFIX = "peer:"
 
 DIFF_CLASSIFICATIONS = frozenset({"initial", "identical", "trivial", "material"})
 MATERIAL_CLASSIFICATIONS = frozenset({"initial", "material"})
@@ -66,7 +79,9 @@ ATLASSIAN_ENV_FILENAMES = ("atlassian.env", "jira.env")
 # collector.receipt/v1 enum policy: values are only ever added (never renamed, removed, or repurposed).
 # Readers fail closed on values outside their own set, so upgrade readers before ingesting new connectors.
 # Keep these sets identical to the enums in schemas/collector-receipt-v1.schema.json (enforced by tests).
-CONNECTORS = frozenset({"human-dropbox", "gmail", "eml", "jira", "confluence", "gdrive", "servicenow"})
+CONNECTORS = frozenset(
+    {"human-dropbox", "gmail", "eml", "jira", "confluence", "gdrive", "servicenow", FEDERATION_CONNECTOR}
+)
 ORIGIN_KINDS = frozenset({"declared-remote", "local-path", "operator-supplied"})
 # Connectors whose canonical JSON artifact is structured evidence, never prose for .librarian-drop or cohort inboxes.
 STRUCTURED_RECORD_CONNECTORS = frozenset({"servicenow"})
@@ -78,6 +93,7 @@ CONSUMER_KINDS = frozenset({"librarian-drop", "cohort-inbox"})
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 RECEIPT_ID_RE = re.compile(r"^rcpt-[0-9a-f]{24}$")
+COLLECTOR_ID_RE = re.compile(r"^coll-[0-9a-f]{24}$")
 UTC_ISO_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
 PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
