@@ -180,13 +180,28 @@ they live, so operators and agents can see what exists before collecting it. It 
    (`gdrive.collections`, `gdrive.allow_drives`); anything else is refused. Shortcuts record
    `shortcut_target`; trashed files are kept with `trashed: true`; an unreadable parent folder leaves the
    item with `path_complete: false` instead of dropping it.
-6. **Peer-reported items**: an item reported through a peer collector keeps its original platform and
-   identity and carries `via` (reporting collector IDs, nearest first). A direct observation always
-   replaces a peer claim, and a peer claim never overwrites a direct one.
-7. **Handling**: items carry the profile's handling floor. An item is CUI when its scan or its joined
+6. **Other platforms** (`src/collector/inventory_sources.py`), all GET-only and metadata-only:
+   - **Gmail**: attachment name, MIME type, size, and message ID, keyed `<message>/<attachment>`. Message
+     IDs are immutable, so a known message is not refetched. Incremental scans add messages newer than the
+     watermark and never unobserve; a full scan can. Profiles list allowed queries (`email.queries`).
+   - **Jira**: attachments of issues in `jira.allow_projects` (keyed on attachment ID); an attachment
+     removed from a reread issue becomes unobserved. Incremental scans use an `updated` watermark.
+   - **Confluence**: pages and attachments in `confluence.allow_spaces`, keyed on content ID, with the page
+     ancestry as `path` and `version.number` as `revision`. Incremental scans use a `lastModified` watermark.
+   - **Dropbox**: relative path, size, and mtime; file bytes are never read, symlinks are skipped.
+   A failed listing makes the scan `partial`, and a partial scan never marks anything unobserved.
+7. **Peers as a preload**: `--platform collector` reads each peer's `index/inventory.sqlite` read-only
+   and loads it before live scans. The peer is validated first (identity, handling floor, audience,
+   cycles, depth) and is never written to. Items keep their original platform and identity and carry
+   `via` (reporting collector IDs, nearest first). Local-path items are qualified by their holding
+   collector. A peer whose inventory fingerprint is unchanged is skipped. A direct observation always
+   replaces a peer claim, and a peer claim never overwrites a direct one. Peers without an inventory
+   are reported, not failed. Because the owner controls every collector, a peer's inventory is the
+   best-formatted source of items this collector cannot reach itself.
+8. **Handling**: items carry the profile's handling floor. An item is CUI when its scan or its joined
    latest receipt is CUI. Queries hide CUI items unless the caller is an authorized local audience.
-8. **Receipt join**: `collected` is the latest receipt ID for the same `(system, upstream_id)` in the
-   lookup catalog, when one exists.
+9. **Receipt join**: `collected` is the latest receipt ID for the same `(system, upstream_id)` in the
+   lookup catalog, when one exists. An attachment counts as collected only when that receipt retains it.
 
 ### Source-Aware Diffing and Materiality (`collector.diff/v1`)
 

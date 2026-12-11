@@ -173,3 +173,81 @@ class InventoryCredentialTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InventoryMultiPlatformCliTests(unittest.TestCase):
+    """One profile scan covers every configured platform, peers first, and reports per platform."""
+
+    def setUp(self) -> None:
+        from fake_services import FakeAtlassian, FakeGmail
+
+        from collector.connectors.atlassian import AtlassianClient
+        from collector.connectors.email import GmailWebAppClient
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        (self.root / "drop").mkdir()
+        (self.root / "drop" / "a.pdf").write_bytes(b"12")
+        gmail, atl = FakeGmail(), FakeAtlassian()
+        gmail.add("m1", "1796000000000", ("a.pdf", "application/pdf", 10, "att1"))
+        atl.issue("ALPHA-1", "2026-12-01T10:00:00.000+0000", ("1001", "spec.pdf", "application/pdf", 100))
+        atl.page("101", "DOCS", "Home", "2026-12-01T10:00:00.000Z")
+        spec = {
+            **PROFILE,
+            "gdrive": {},
+            "email": {"queries": ["label:synthetic"], "eml_paths": []},
+            "jira": {"allow_projects": ["ALPHA"], "jql_scopes": []},
+            "confluence": {"allow_spaces": ["DOCS"], "cql_scopes": []},
+            "dropbox": {"paths": ["drop"], "system": "human-dropbox"},
+        }
+        cfg = self.root / "config" / "profiles.local.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(json.dumps({"schema": "collector.profiles/v1", "profiles": {"alpha": spec}}))
+        cfg.chmod(0o600)
+        patches = [
+            unittest.mock.patch(
+                "collector.cli._build_gmail_client",
+                return_value=GmailWebAppClient(
+                    webapp_url=FakeGmail.URL, token_provider=lambda: "t", opener=gmail.opener
+                ),
+            ),
+            unittest.mock.patch(
+                "collector.cli._build_atlassian_client",
+                return_value=AtlassianClient(
+                    base_url=FakeAtlassian.BASE, email="e@example.test", token="t", opener=atl.opener
+                ),
+            ),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def call(self, *argv: str, expect: int = 0) -> str:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = run(["--root", str(self.root), "--profile", "alpha", *argv])
+        self.assertEqual(rc, expect, err.getvalue())
+        return out.getvalue()
+
+    def test_profile_scan_covers_every_configured_platform(self) -> None:
+        report = json.loads(self.call("inventory", "scan"))
+        self.assertEqual({s["platform"] for s in report["scans"]}, {"gmail", "jira", "confluence", "dropbox"})
+        listing = json.loads(self.call("inventory", "list", "--json"))
+        self.assertEqual(
+            {(i["platform"], i["item_id"]) for i in listing["items"]},
+            {("gmail", "m1/att1"), ("jira", "1001"), ("confluence", "101"), ("dropbox", "a.pdf")},
+        )
+        only = json.loads(self.call("inventory", "list", "--json", "--platform", "jira"))
+        self.assertEqual([i["item_id"] for i in only["items"]], ["1001"])
+
+    def test_requested_platform_outside_profile_scope_is_refused(self) -> None:
+        self.call("inventory", "scan", "--platform", "jira", "--project", "OTHER", expect=1)
+        self.call("inventory", "scan", "--platform", "confluence", "--space", "OTHER", expect=1)
+        self.call("inventory", "scan", "--platform", "gmail", "--email-query", "label:other", expect=1)
+
+    def test_platform_collector_needs_a_profile(self) -> None:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = run(["inventory", "scan", "--bucket", str(self.root / "b"), "--platform", "collector"])
+        self.assertEqual(rc, 1)
