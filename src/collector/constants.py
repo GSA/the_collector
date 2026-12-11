@@ -40,6 +40,14 @@ INVENTORY_DEFAULT_LIMIT = 100
 INVENTORY_MAX_LIMIT = 1000
 INVENTORY_CURSOR_PREFIX = "inventory:"
 
+# Inventory query surfaces: localhost-only HTTP (GET only) and an MCP stdio tool, both over one query service.
+INVENTORY_HTTP_HOST = "127.0.0.1"
+INVENTORY_HTTP_PORT = 8765
+INVENTORY_HTTP_PREFIX = "/v1/inventory"
+INVENTORY_HTTP_TIMEOUT_SECONDS = 10
+MCP_SERVER_NAME = "the-collector-inventory"
+MCP_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+
 # Google Drive (read-only inventory; drive.readonly scope or an rclone read-only token).
 GDRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
 GDRIVE_INSTANCE = "https://drive.google.com"

@@ -140,6 +140,12 @@ class InventoryError(BucketError):
     """Raised when the inventory is missing, unusable, or asked for something invalid."""
 
 
+class InventoryNotReady(InventoryError):
+    """The inventory file is missing or unusable. `public` is safe to show to remote-style callers (no paths)."""
+
+    public = "inventory is not ready; run `collector inventory scan`"
+
+
 def make_item(
     *,
     platform: str,
@@ -629,9 +635,9 @@ def _open_for_query(bucket: CollectorBucket) -> Iterator[sqlite3.Connection]:
     store = InventoryStore(bucket)
     path = store._safe_path()
     if not path.exists():
-        raise InventoryError(f"No inventory at {path}; run `collector inventory scan` first")
+        raise InventoryNotReady(f"No inventory at {path}; run `collector inventory scan` first")
     if not store._usable(path):
-        raise InventoryError(f"Inventory at {path} is unusable; run `collector inventory scan --full-rescan`")
+        raise InventoryNotReady(f"Inventory at {path} is unusable; run `collector inventory scan --full-rescan`")
     catalog = Catalog(bucket)
     if catalog.status()["state"] != "current":
         catalog.reindex()

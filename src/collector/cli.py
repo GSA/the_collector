@@ -47,6 +47,8 @@ from collector.constants import (
     ENV_PROFILE,
     GDRIVE_COLLECTIONS,
     INVENTORY_DEFAULT_LIMIT,
+    INVENTORY_HTTP_HOST,
+    INVENTORY_HTTP_PORT,
     INVENTORY_PLATFORMS,
     INVENTORY_SCAN_PLATFORMS,
     INVENTORY_STATES,
@@ -72,7 +74,9 @@ from collector.instance import (
     merge_handling_floor,
     resolve_profile,
 )
-from collector.inventory import InventoryError, format_item_line, get_item, list_items
+from collector.inventory import InventoryError, format_item_line
+from collector.inventory_api import FILTERS, InventoryHTTPServer, InventoryService
+from collector.inventory_mcp import McpServer
 from collector.inventory_scan import scan_gdrive
 from collector.inventory_sources import (
     resolve_allowed,
@@ -365,20 +369,19 @@ def _add_inventory_filters(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON")
 
 
-def _inventory_filters(args: argparse.Namespace, profile: ProfileConfig | None) -> dict[str, Any]:
-    return {
-        "platform": args.platform,
-        "collection": args.collection,
-        "container": args.container,
-        "mime": args.mime,
-        "state": args.state,
-        "trashed": args.trashed,
-        "collected": args.collected,
-        "profile": profile.name if profile is not None else None,
-        "limit": args.limit,
-        "offset": args.offset,
-        "include_cui": args.include_cui,
-    }
+def _inventory_filters(args: argparse.Namespace) -> dict[str, Any]:
+    return {name: getattr(args, name) for name in FILTERS}
+
+
+def _serve_inventory(service: InventoryService, args: argparse.Namespace) -> None:
+    server = InventoryHTTPServer(service, host=args.host, port=args.port)
+    print(f"collector inventory serving {server.url} (GET only, loopback only; Ctrl-C to stop)", file=sys.stderr)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
 
 
 def _inventory_platforms(args: argparse.Namespace, profile: ProfileConfig | None) -> list[str]:
@@ -510,17 +513,21 @@ def _run_inventory(args: argparse.Namespace, profile: ProfileConfig | None) -> N
         if errors or incomplete:
             raise InventoryError("inventory scan did not complete; see the report above")
         return
-    include_cui = args.include_cui
+    service = InventoryService(bucket, profile=profile.name if profile else None, include_cui=args.include_cui)
+    if args.action == "serve":
+        _serve_inventory(service, args)
+        return
+    if args.action == "mcp":
+        McpServer(service).serve(sys.stdin, sys.stdout)
+        return
     if args.action == "get":
-        item = get_item(bucket, args.platform, args.item_id, include_cui=include_cui)
+        item = service.get(args.platform, args.item_id)
         if item is None:
             raise InventoryError(f"No inventory item {args.platform}:{args.item_id}")
         _print_json(item)
         return
-    filters = _inventory_filters(args, profile)
-    if args.action == "search":
-        filters["q"] = args.query
-    page = list_items(bucket, **filters)
+    filters = _inventory_filters(args)
+    page = service.search(args.query, filters) if args.action == "search" else service.list(filters)
     if args.as_json:
         _print_json(page)
         return
@@ -683,6 +690,20 @@ def build_parser() -> argparse.ArgumentParser:
     _add_bucket_arg(inv_search)
     _add_profile_args(inv_search)
     _add_inventory_filters(inv_search)
+
+    inv_serve = inv_sub.add_parser(
+        "serve", help="Serve the inventory over a localhost-only, GET-only HTTP API (/v1/inventory)"
+    )
+    _add_bucket_arg(inv_serve)
+    _add_profile_args(inv_serve)
+    inv_serve.add_argument("--host", default=INVENTORY_HTTP_HOST, help="Loopback IP to bind (default 127.0.0.1)")
+    inv_serve.add_argument("--port", type=int, default=INVENTORY_HTTP_PORT, help="Port (0 picks a free one)")
+    inv_serve.add_argument("--include-cui", action="store_true", help="Serve CUI items (authorized audience only)")
+
+    inv_mcp = inv_sub.add_parser("mcp", help="Run the read-only inventory MCP server on stdio")
+    _add_bucket_arg(inv_mcp)
+    _add_profile_args(inv_mcp)
+    inv_mcp.add_argument("--include-cui", action="store_true", help="Serve CUI items (authorized audience only)")
 
     inv_get = inv_sub.add_parser("get", help="Show one inventory item by platform and durable ID")
     inv_get.add_argument("platform", choices=sorted(INVENTORY_PLATFORMS))

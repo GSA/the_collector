@@ -375,6 +375,37 @@ collector inventory list   --bucket B --collected     # items that already have 
   (identity, handling floor, audience, cycles, depth), and items inherit the stricter handling.
   Run `collector inventory scan` on a peer to give it an inventory to share.
 
+### Query the inventory from a browser tool, a script, or an agent
+
+The CLI, a localhost HTTP API, and an MCP stdio tool share one query service. They return the
+same JSON for the same query.
+
+```bash
+# HTTP: GET only, bound to 127.0.0.1 (default port 8765; --port 0 picks a free port)
+collector --profile alpha-program inventory serve
+curl -s 'http://127.0.0.1:8765/v1/inventory?platform=gdrive&mime=application%2Fpdf&limit=50'
+curl -s 'http://127.0.0.1:8765/v1/inventory/search?q=budget'
+curl -s 'http://127.0.0.1:8765/v1/inventory/gdrive/<file-id>'
+
+# MCP (stdio): register this command as a server in your agent
+collector --profile alpha-program inventory mcp
+```
+
+- **Endpoints.** `GET /v1/inventory` (filters: `platform`, `collection`, `container`, `mime`,
+  `state`, `trashed`, `collected`, `limit`, `offset`), `GET /v1/inventory/search?q=` (same filters),
+  and `GET /v1/inventory/{platform}/{id}` (URL-encode IDs that contain `/`).
+  Pages report `total` and `next_offset`.
+- **Loopback only.** The server refuses any bind address except a loopback IP, answers every
+  method except `GET` with `405`, rejects requests whose `Host` header is not loopback (DNS
+  rebinding), and logs no request lines.
+- **MCP tools.** `inventory_list`, `inventory_search`, and `inventory_get`. All are annotated
+  read-only. Their input schemas match the HTTP parameters.
+- **CUI.** A server or MCP process starts with a fixed audience. `--include-cui` is an operator
+  choice at start-up; a client can never ask for CUI items. `--profile` also limits every surface
+  to that profile's items.
+- **Errors.** Bad parameters return `400`. A missing or unusable inventory returns `503` without
+  file paths. Run `collector inventory scan` first.
+
 ## Exporting to The Librarian and Engineer
 
 Inspect the append-only change feed or stage deterministic local handoff
