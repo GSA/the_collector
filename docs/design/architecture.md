@@ -198,9 +198,18 @@ they live, so operators and agents can see what exists before collecting it. It 
    replaces a peer claim, and a peer claim never overwrites a direct one. Peers without an inventory
    are reported, not failed. Because the owner controls every collector, a peer's inventory is the
    best-formatted source of items this collector cannot reach itself.
-8. **Handling**: items carry the profile's handling floor. An item is CUI when its scan or its joined
+8. **Query surfaces** (`inventory_api.py`, `inventory_mcp.py`): the CLI, the localhost HTTP API, and the MCP
+   stdio tool call one `InventoryService`, so they return identical results.
+   - HTTP serves `GET /v1/inventory`, `/v1/inventory/search?q=`, and `/v1/inventory/{platform}/{id}`.
+     It binds only a loopback IP literal (`127.0.0.1` by default), answers all other methods with `405`,
+     rejects a non-loopback `Host` header, and logs no request lines. It is single-threaded.
+   - MCP is newline-delimited JSON-RPC 2.0 on stdio with three tools annotated read-only
+     (`inventory_list`, `inventory_search`, `inventory_get`).
+   - The CUI audience and the profile binding are fixed by the operator when a process starts. A request
+     can never widen them. A missing inventory is `503` / a tool error without file paths.
+9. **Handling**: items carry the profile's handling floor. An item is CUI when its scan or its joined
    latest receipt is CUI. Queries hide CUI items unless the caller is an authorized local audience.
-9. **Receipt join**: `collected` is the latest receipt ID for the same `(system, upstream_id)` in the
+10. **Receipt join**: `collected` is the latest receipt ID for the same `(system, upstream_id)` in the
    lookup catalog, when one exists. An attachment counts as collected only when that receipt retains it.
 
 ### Source-Aware Diffing and Materiality (`collector.diff/v1`)
