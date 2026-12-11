@@ -42,6 +42,7 @@ from collector.constants import (
     BUCKET_SCHEMA,
     CATALOG_RELATIVE,
     CURSOR_STATE_FILENAME,
+    INVENTORY_RELATIVE,
     RECEIPT_ID_RE,
     SHA256_RE,
 )
@@ -280,7 +281,7 @@ def _collect_snapshot_files(bucket: CollectorBucket) -> list[tuple[str, bytes]]:
             if path.is_dir() or path.name in _SKIPPED_STATE_FILES or path.name.startswith("."):
                 continue
             rel = path.relative_to(bucket.root).as_posix()
-            if rel == CATALOG_RELATIVE:  # disposable cache; rebuilt with `bucket reindex`
+            if rel in (CATALOG_RELATIVE, INVENTORY_RELATIVE):  # disposable caches; rebuilt by reindex or rescan
                 continue
             files.append((_validate_rel_path(rel), read_regular_file_bytes(path, error_cls=BackupError)))
     return files

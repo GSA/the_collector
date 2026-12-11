@@ -54,6 +54,15 @@
           "kind": "cohort-inbox",
           "out_dir": ".local/outbox/alpha-program/cohort-inbox"
         }
+      },
+      "gdrive": {
+        "collections": [
+          "my-drive",
+          "shared-with-me"
+        ],
+        "allow_drives": [
+          "0ASyntheticDriveA1"
+        ]
       }
     },
     "service-desk": {

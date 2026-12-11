@@ -19,7 +19,7 @@ from collector.bucket import (
 )
 from collector.catalog import Catalog
 from collector.changes import ack_consumer, list_changes
-from collector.config import ConfigError, load_atlassian_config, load_mail_config
+from collector.config import ConfigError, load_atlassian_config, load_gdrive_config, load_mail_config
 from collector.connectors.atlassian import (
     AtlassianClient,
     AtlassianError,
@@ -39,11 +39,16 @@ from collector.connectors.email import (
     resolve_rclone_bearer_token,
     save_mail_setup,
 )
+from collector.connectors.gdrive import DriveClient, DriveError
 from collector.constants import (
     APP_VERSION,
     DEFAULT_OVERLAP_SECONDS,
     ENV_DEFAULT_BUCKET,
     ENV_PROFILE,
+    GDRIVE_COLLECTIONS,
+    INVENTORY_DEFAULT_LIMIT,
+    INVENTORY_PLATFORMS,
+    INVENTORY_STATES,
     SCAN_COMPLETENESS,
     SOURCE_SCOPES,
 )
@@ -66,6 +71,8 @@ from collector.instance import (
     merge_handling_floor,
     resolve_profile,
 )
+from collector.inventory import InventoryError, format_item_line, get_item, list_items
+from collector.inventory_scan import scan_gdrive
 
 
 def _print_json(payload: Any) -> None:
@@ -315,6 +322,109 @@ def _build_atlassian_client(config_file: str | None) -> AtlassianClient:
     )
 
 
+def _build_gdrive_client(config_file: str | None, rclone_remote_override: str | None) -> DriveClient:
+    cfg = load_gdrive_config(config_file=config_file)
+    direct_token = cfg.get("bearer_token")
+    remote = rclone_remote_override or cfg.get("rclone_remote")
+    if direct_token:
+        token_fn = lambda: str(direct_token)  # noqa: E731
+    elif remote:
+        token_fn = lambda: resolve_rclone_bearer_token(str(remote))  # noqa: E731
+    else:
+        raise ConfigError(
+            "No Google Drive read-only token source configured. Set COLLECTOR_GDRIVE_RCLONE_REMOTE "
+            "or COLLECTOR_GDRIVE_BEARER_TOKEN (gdrive.env, mode 0600)."
+        )
+    return DriveClient(token_provider=token_fn)
+
+
+def _add_inventory_filters(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--platform", choices=sorted(INVENTORY_PLATFORMS), help="Filter by platform")
+    parser.add_argument("--collection", help="Filter by collection (for example my-drive, shared-with-me)")
+    parser.add_argument("--container", help="Filter by container (shared-drive ID, space, project)")
+    parser.add_argument("--mime", help="Filter by MIME type")
+    parser.add_argument("--state", choices=sorted(INVENTORY_STATES), help="observed or unobserved")
+    parser.add_argument(
+        "--trashed", action=argparse.BooleanOptionalAction, default=None, help="Filter by trashed state"
+    )
+    parser.add_argument(
+        "--collected", action=argparse.BooleanOptionalAction, default=None, help="Filter by receipt presence"
+    )
+    parser.add_argument("--limit", type=int, default=INVENTORY_DEFAULT_LIMIT, help="Page size")
+    parser.add_argument("--offset", type=int, default=0, help="Page offset")
+    parser.add_argument("--include-cui", action="store_true", help="Include CUI items (authorized local audience only)")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON")
+
+
+def _inventory_filters(args: argparse.Namespace, profile: ProfileConfig | None) -> dict[str, Any]:
+    return {
+        "platform": args.platform,
+        "collection": args.collection,
+        "container": args.container,
+        "mime": args.mime,
+        "state": args.state,
+        "trashed": args.trashed,
+        "collected": args.collected,
+        "profile": profile.name if profile is not None else None,
+        "limit": args.limit,
+        "offset": args.offset,
+        "include_cui": args.include_cui,
+    }
+
+
+def _run_inventory(args: argparse.Namespace, profile: ProfileConfig | None) -> None:
+    bucket = _resolve_bucket(args.bucket, profile=profile)
+    if args.action == "scan":
+        bucket.initialize()
+        platforms = args.platforms or ["gdrive"]
+        cui, markings, source_scope = merge_handling_floor(
+            profile, explicit_cui=args.cui, explicit_markings=args.marking
+        )
+        handling = {"cui": cui, "markings": markings, "source_scope": source_scope}
+        report: list[dict[str, Any]] = []
+        errors: list[str] = []
+        if "gdrive" in platforms:
+            collections = args.collection or (list(profile.gdrive_collections) if profile else [])
+            try:
+                client = _build_gdrive_client(args.gdrive_config, args.rclone_remote)
+                report.extend(
+                    scan_gdrive(
+                        bucket,
+                        client,
+                        collections=collections,
+                        drive_ids=args.drive_id,
+                        allow_drives=list(profile.gdrive_allow_drives) if profile else None,
+                        handling=handling,
+                        profile=profile.name if profile else None,
+                        full_rescan=args.full_rescan,
+                        overlap_seconds=args.overlap_seconds,
+                    )
+                )
+            except (DriveError, InventoryError) as exc:
+                errors.append(f"gdrive: {exc}")
+        _print_json({"scans": report, "errors": errors})
+        if errors or any(r["scan_completeness"] != "complete" for r in report):
+            raise InventoryError("inventory scan did not complete; see the report above")
+        return
+    include_cui = args.include_cui
+    if args.action == "get":
+        item = get_item(bucket, args.platform, args.item_id, include_cui=include_cui)
+        if item is None:
+            raise InventoryError(f"No inventory item {args.platform}:{args.item_id}")
+        _print_json(item)
+        return
+    filters = _inventory_filters(args, profile)
+    if args.action == "search":
+        filters["q"] = args.query
+    page = list_items(bucket, **filters)
+    if args.as_json:
+        _print_json(page)
+        return
+    for item in page["items"]:
+        print(format_item_line(item))
+    print(f"total={page['total']} offset={page['offset']} next_offset={page['next_offset']}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="collector",
@@ -417,6 +527,53 @@ def build_parser() -> argparse.ArgumentParser:
     _add_profile_args(p_resolve)
     p_resolve.add_argument("receipt_id", help="Receipt ID (rcpt-...) in this collector")
     p_resolve.add_argument("--max-depth", type=int, default=None, help="Limit via-chain depth")
+
+    # --- inventory ---
+    p_inv = sub.add_parser(
+        "inventory", help="Read-only inventory of upstream files and their locations (metadata only)"
+    )
+    _add_profile_args(p_inv)
+    inv_sub = p_inv.add_subparsers(dest="action", required=True)
+
+    inv_scan = inv_sub.add_parser("scan", help="Scan upstream platforms into index/inventory.sqlite")
+    _add_bucket_arg(inv_scan)
+    _add_profile_args(inv_scan)
+    inv_scan.add_argument(
+        "--platform", action="append", choices=("gdrive",), dest="platforms", help="Platform to scan (repeatable)"
+    )
+    inv_scan.add_argument(
+        "--collection",
+        action="append",
+        choices=GDRIVE_COLLECTIONS,
+        help="Drive collection to scan (repeatable; defaults to the profile gdrive.collections)",
+    )
+    inv_scan.add_argument("--drive-id", action="append", default=[], help="Shared-drive ID (repeatable)")
+    inv_scan.add_argument("--gdrive-config", help="Optional path to gdrive.env (mode 0600)")
+    inv_scan.add_argument("--rclone-remote", help="Override the rclone read-only OAuth remote for Drive")
+    inv_scan.add_argument("--full-rescan", action="store_true", help="Ignore the changes cursor and relist everything")
+    inv_scan.add_argument(
+        "--overlap-seconds", type=int, default=DEFAULT_OVERLAP_SECONDS, help="Clock-skew overlap recorded in cursors"
+    )
+    _add_handling_args(inv_scan)
+
+    inv_list = inv_sub.add_parser("list", help="List inventory items")
+    _add_bucket_arg(inv_list)
+    _add_profile_args(inv_list)
+    _add_inventory_filters(inv_list)
+
+    inv_search = inv_sub.add_parser("search", help="Search inventory items by name, path, ID, container, or owner")
+    inv_search.add_argument("query", help="Case-insensitive text fragment")
+    _add_bucket_arg(inv_search)
+    _add_profile_args(inv_search)
+    _add_inventory_filters(inv_search)
+
+    inv_get = inv_sub.add_parser("get", help="Show one inventory item by platform and durable ID")
+    inv_get.add_argument("platform", choices=sorted(INVENTORY_PLATFORMS))
+    inv_get.add_argument("item_id", help="Durable upstream ID")
+    _add_bucket_arg(inv_get)
+    _add_profile_args(inv_get)
+    inv_get.add_argument("--include-cui", action="store_true", help="Include CUI items (authorized audience only)")
+    inv_get.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON (default)")
 
     # --- bucket ---
     p_bucket = sub.add_parser("bucket", help="Initialize, inspect, and verify a collector bucket")
@@ -1296,6 +1453,10 @@ def run(argv: list[str] | None = None) -> int:
                 _print_json(ack_consumer(bucket, args.consumer, args.seq))
             return 0
 
+        if args.domain == "inventory":
+            _run_inventory(args, active_profile)
+            return 0
+
         if args.domain == "export":
             bucket = _resolve_bucket(args.bucket, profile=active_profile)
             out_dir, default_actor, default_reason, consumer_include_att = _resolve_export_out(
@@ -1344,7 +1505,7 @@ def run(argv: list[str] | None = None) -> int:
                 )
             return 0
 
-    except (BucketError, ConfigError, DropboxError, EmailConnectorError, AtlassianError) as exc:
+    except (BucketError, ConfigError, DropboxError, EmailConnectorError, AtlassianError, DriveError) as exc:
         print(f"collector error: {exc}", file=sys.stderr)
         return 1
 

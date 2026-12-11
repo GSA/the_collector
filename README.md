@@ -319,6 +319,42 @@ peer cycles are rejected, and peers are never written to. Reference receipts are
 skipped by exports until you resolve or mirror them. See
 [`docs/design/architecture.md`](docs/design/architecture.md#7-federation-collectors-as-read-only-sources-of-other-collectors).
 
+## Inventory: what exists upstream and where (`collector inventory`)
+
+The inventory lists files and their locations without collecting content. It stores metadata only
+(name, folder path, durable upstream ID, MIME type, size, modified time, revision, owner, trashed
+state, shortcut target, handling markings) in a derived SQLite index at `index/inventory.sqlite`
+beside the lookup catalog. Delete it any time: a full scan rebuilds it, and backups skip it.
+
+```bash
+# Google Drive: My Drive, "shared with me", and named shared drives (read-only token, GET only)
+collector --profile alpha-program inventory scan --platform gdrive
+collector inventory scan --bucket B --platform gdrive --collection my-drive --collection shared-with-me
+collector inventory scan --bucket B --platform gdrive --drive-id 0ASyntheticDriveA1
+
+collector inventory list   --bucket B --mime application/pdf --json
+collector inventory search budget --bucket B
+collector inventory get gdrive <file-id> --bucket B
+collector inventory list   --bucket B --collected     # items that already have a receipt
+```
+
+- **Credentials.** `COLLECTOR_GDRIVE_RCLONE_REMOTE` (an rclone remote with a read-only `drive.readonly`
+  token) or `COLLECTOR_GDRIVE_BEARER_TOKEN`, from the environment or a `0600` `gdrive.env`.
+  Never pass a token on the command line.
+- **Identity.** Items key on the durable Drive file ID. A rename or move updates the location of the
+  same item. Revisions follow the `upstream_version` rules (`rev:<id>;md5:<md5>` for binary files,
+  `v<version>` for Docs, Sheets and Slides).
+- **Lost access is not deletion.** An item a complete full scan no longer sees, or that the changes
+  feed removes, becomes `state: unobserved`. A partial scan never changes state.
+- **Incremental scans.** After one complete full scan, later scans read the Drive changes feed through
+  the `collector.cursors/v1` cursor (`inventory:gdrive` connector). An expired token or lost scope
+  falls back to a full scan. `--full-rescan` forces one.
+- **Profile scope.** A profile's `gdrive.collections` and `gdrive.allow_drives` list what may be scanned.
+  Shared drives outside the list are refused. Items inherit the profile's handling floor.
+- **CUI.** Items are CUI when the scan or a joined receipt says so. CUI items appear only with
+  `--include-cui` (an authorized local audience).
+- **Receipt join.** `collected` holds the receipt ID when the item already has a receipt in the bucket.
+
 ## Exporting to The Librarian and Engineer
 
 Inspect the append-only change feed or stage deterministic local handoff
