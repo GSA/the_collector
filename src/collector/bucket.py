@@ -715,8 +715,10 @@ class CollectorBucket:
             existing = validate_receipt(json.loads(receipt_path.read_text(encoding="utf-8")))
             if self._peer_event_already_applied(existing, source_event):
                 return StoredReceipt(receipt=existing, receipt_path=receipt_path, created=False, diff=None)
-            diff = self._update_upstream_index(existing, policy=policy)
-            self._mark_peer_event(existing, source_event)
+            with self.lock():
+                diff = self._update_upstream_index(existing, policy=policy)
+                self._mark_peer_event(existing, source_event)
+                self._note_in_catalog(existing)
             return StoredReceipt(receipt=existing, receipt_path=receipt_path, created=False, diff=diff)
 
         payload: dict[str, Any] = {
@@ -736,9 +738,17 @@ class CollectorBucket:
             payload["federation"] = federation
         receipt = validate_receipt(payload)
         write_private_bytes(receipt_path, canonical_json_bytes(receipt))
-        diff = self._update_upstream_index(receipt, policy=policy)
-        self._mark_peer_event(receipt, source_event)
+        with self.lock():
+            diff = self._update_upstream_index(receipt, policy=policy)
+            self._mark_peer_event(receipt, source_event)
+            self._note_in_catalog(receipt)
         return StoredReceipt(receipt=receipt, receipt_path=receipt_path, created=True, diff=diff)
+
+    def _note_in_catalog(self, receipt: dict[str, Any]) -> None:
+        """Keep an existing derived lookup catalog current; never creates one."""
+        from collector.catalog import Catalog
+
+        Catalog(self).note_receipt(receipt)
 
     def _peer_event_already_applied(self, receipt: dict[str, Any], source_event: tuple[str, int] | None) -> bool:
         """True when this peer change event (collector_id, seq) was already applied to the item's history.

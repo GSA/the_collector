@@ -15,11 +15,17 @@ DEFAULT_OVERLAP_SECONDS = 300
 DIFF_SCHEMA = "collector.diff/v1"
 CHANGE_SCHEMA = "collector.change/v1"
 CONSUMER_SCHEMA = "collector.consumer/v1"
+CATALOG_SCHEMA = "collector.catalog/v1"
+CATALOG_RELATIVE = "index/catalog.sqlite"
 INSTANCE_SCHEMA = "collector.instance/v1"
 INSTANCE_MANIFEST = "instance.json"
 PROFILES_SCHEMA = "collector.profiles/v1"
 MANIFEST_SCHEMA = "collector.manifest/v1"
 PEERS_SCHEMA = "collector.peers/v1"
+BACKUP_SCHEMA = "collector.backup/v1"
+BACKUP_MARKER_SCHEMA = "collector.backup-remote/v1"
+BACKUP_MARKER = "collector-backup.json"
+BACKUP_SNAPSHOT_ID_RE = re.compile(r"^snap-[0-9]{6}-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$")
 
 PROFILES_LOCAL_RELATIVE = "config/profiles.local.json"
 PROFILES_EXAMPLE_RELATIVE = "config/profiles.example.json"
@@ -46,6 +52,18 @@ ENV_INSTANCE_ROOT = "COLLECTOR_INSTANCE_ROOT"
 ENV_PROFILE = "COLLECTOR_PROFILE"
 ENV_PROFILES_CONFIG = "COLLECTOR_PROFILES_CONFIG"
 
+# Container runtime contract (see collector.container and docs/design/architecture.md).
+ENV_PROFILES_SOURCE = "COLLECTOR_PROFILES_SOURCE"
+ENV_PROFILES_JSON = "COLLECTOR_PROFILES_JSON"
+ENV_HANDOFF_ROOT = "COLLECTOR_HANDOFF_ROOT"
+ENV_SYNC_INTERVAL = "COLLECTOR_SYNC_INTERVAL_SECONDS"
+ENV_SYNC_MAX_ITERATIONS = "COLLECTOR_SYNC_MAX_ITERATIONS"
+DEFAULT_INSTANCE_ROOT = "/var/lib/collector"
+DEFAULT_HANDOFF_ROOT = "/mnt/intake-handoff"
+DEFAULT_PROFILES_SOURCE = "/etc/collector/profiles.json"
+DEFAULT_SECRETS_DIR = "/run/secrets/collector"
+DEFAULT_SYNC_INTERVAL_SECONDS = 3600
+
 ENV_MAIL_WEBAPP_URL = ("COLLECTOR_MAIL_WEBAPP_URL", "MAIL_WEBAPP_URL")
 ENV_MAIL_BEARER_TOKEN = ("COLLECTOR_MAIL_BEARER_TOKEN",)
 ENV_MAIL_RCLONE_REMOTE = ("COLLECTOR_MAIL_RCLONE_REMOTE", "MAIL_RCLONE_REMOTE")
@@ -58,9 +76,16 @@ ENV_ATLASSIAN_TOKEN = ("COLLECTOR_ATLASSIAN_TOKEN", "JIRA_TOKEN")
 MAIL_ENV_FILENAMES = ("mail.env",)
 ATLASSIAN_ENV_FILENAMES = ("atlassian.env", "jira.env")
 
-CONNECTORS = frozenset({"human-dropbox", "gmail", "eml", "jira", "confluence", FEDERATION_CONNECTOR})
+# collector.receipt/v1 enum policy: values are only ever added (never renamed, removed, or repurposed).
+# Readers fail closed on values outside their own set, so upgrade readers before ingesting new connectors.
+# Keep these sets identical to the enums in schemas/collector-receipt-v1.schema.json (enforced by tests).
+CONNECTORS = frozenset(
+    {"human-dropbox", "gmail", "eml", "jira", "confluence", "gdrive", "servicenow", FEDERATION_CONNECTOR}
+)
 ORIGIN_KINDS = frozenset({"declared-remote", "local-path", "operator-supplied"})
-RENDITION_ROLES = frozenset({"markdown", "storage-xhtml", "normalized-ticket", "plain-text"})
+# Connectors whose canonical JSON artifact is structured evidence, never prose for .librarian-drop or cohort inboxes.
+STRUCTURED_RECORD_CONNECTORS = frozenset({"servicenow"})
+RENDITION_ROLES = frozenset({"markdown", "storage-xhtml", "normalized-ticket", "plain-text", "structured-record"})
 SOURCE_SCOPES = frozenset({"restricted", "internal", "public"})
 SOURCE_SCOPE_RANK: dict[str, int] = {"public": 0, "internal": 1, "restricted": 2}
 SCAN_COMPLETENESS = frozenset({"complete", "partial"})

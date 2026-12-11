@@ -31,6 +31,7 @@ from collector.constants import (
     LIBRARIAN_DESCRIPTOR_SUFFIX,
     LIBRARIAN_DROP_MARKER,
     LIBRARIAN_EXTENSION_FORMATS,
+    STRUCTURED_RECORD_CONNECTORS,
 )
 from collector.handling import sanitize_filename, sha256_hex
 
@@ -61,15 +62,32 @@ def _prepare_export_dir(out_dir: Path | str, *, enforce_private: bool) -> Path:
     return dest
 
 
+def _is_structured_record_receipt(receipt: dict[str, Any]) -> bool:
+    """True when the primary artifact is canonical API JSON that belongs in a structured evidence batch."""
+    if receipt["artifact"]["mime"] != "application/json":
+        return False
+    return receipt["origin"]["connector"] in STRUCTURED_RECORD_CONNECTORS or any(
+        rend["role"] == "structured-record" for rend in receipt["renditions"]
+    )
+
+
 def _select_primary_for_librarian(receipt: dict[str, Any]) -> dict[str, Any] | None:
-    """Prefer a Markdown rendition for structured API JSON receipts when available, else primary artifact."""
+    """Pick the prose artifact for prose-only exports.
+
+    Structured API JSON receipts stage their Markdown rendition when present. Receipts flagged by
+    `_is_structured_record_receipt` never stage their JSON as prose; they stay in the bucket for
+    structured evidence batches. A structured receipt without a Markdown rendition yields no prose.
+    """
     artifact = receipt["artifact"]
+    structured = _is_structured_record_receipt(receipt)
     if artifact["mime"] == "application/json":
         for rend in receipt["renditions"]:
             if rend["role"] == "markdown" and _librarian_format_for(rend["filename"]):
                 return rend
-    if _librarian_format_for(artifact["filename"]):
+    if not structured and _librarian_format_for(artifact["filename"]):
         return artifact
+    if structured:
+        return None
     for rend in receipt["renditions"]:
         if _librarian_format_for(rend["filename"]):
             return rend
@@ -392,8 +410,11 @@ def export_cohort_inbox(
         )
         claimed_dirs.add(item_dir.parent)
         claimed_dirs.add(item_dir)
-        primary = _select_primary_for_librarian(receipt) or receipt["artifact"]
-        _stage_file(item_dir / primary["filename"], primary)
+        primary = _select_primary_for_librarian(receipt)
+        if primary is None and not _is_structured_record_receipt(receipt):
+            primary = receipt["artifact"]
+        if primary is not None:
+            _stage_file(item_dir / primary["filename"], primary)
         if include_attachments:
             _stage_attachments(item_dir, receipt["attachments"])
 

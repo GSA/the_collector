@@ -1,0 +1,115 @@
+# Kubernetes CronJob + PersistentVolumeClaims for one Collector profile.
+# The handoff claim is mounted read-only by the Librarian intake workload.
+# Replace the image, storage classes, and Secret before applying; no real values are shipped.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: collector-profiles
+data:
+  profiles.json: |
+    {
+      "schema": "collector.profiles/v1",
+      "default_profile": "example",
+      "profiles": {
+        "example": {
+          "description": "Synthetic container profile using the standard volume layout",
+          "audience": "example-audience",
+          "bucket": "bucket/example",
+          "state_dir": "state/example",
+          "outbox_dir": "/mnt/intake-handoff/example",
+          "handling": {"source_scope": "internal", "cui": false, "markings": []},
+          "dropbox": {"paths": ["dropbox/example"], "system": "human-dropbox"},
+          "consumers": {
+            "intake-cohort": {"kind": "cohort-inbox", "out_dir": "/mnt/intake-handoff/example/cohort-inbox"}
+          }
+        }
+      }
+    }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: collector-instance
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: intake-handoff
+spec:
+  accessModes: [ReadWriteMany]
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: collector-example
+spec:
+  schedule: "17 * * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          # Fresh PVCs are root-owned; hand them to the collector user before it enforces 0700.
+          initContainers:
+            - name: volume-permissions
+              image: the-collector:local
+              command: ["sh", "-c", "chown 10001:10001 /var/lib/collector /mnt/intake-handoff && chmod 0700 /var/lib/collector /mnt/intake-handoff"]
+              securityContext:
+                runAsNonRoot: false
+                runAsUser: 0
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+                  add: [CHOWN, FOWNER]
+              volumeMounts:
+                - {name: instance, mountPath: /var/lib/collector}
+                - {name: handoff, mountPath: /mnt/intake-handoff}
+          containers:
+            - name: collector
+              image: the-collector:local
+              args: ["once"]
+              env:
+                - name: COLLECTOR_PROFILE
+                  value: example
+              # Provide COLLECTOR_ATLASSIAN_* / COLLECTOR_MAIL_* keys in this Secret (optional).
+              envFrom:
+                - secretRef:
+                    name: collector-credentials
+                    optional: true
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              volumeMounts:
+                - {name: instance, mountPath: /var/lib/collector}
+                - {name: handoff, mountPath: /mnt/intake-handoff}
+                - {name: profiles, mountPath: /etc/collector, readOnly: true}
+                - {name: tmp, mountPath: /tmp}
+          volumes:
+            - name: instance
+              persistentVolumeClaim: {claimName: collector-instance}
+            - name: handoff
+              persistentVolumeClaim: {claimName: intake-handoff}
+            - name: profiles
+              configMap: {name: collector-profiles}
+            - name: tmp
+              emptyDir: {}

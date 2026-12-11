@@ -104,6 +104,7 @@ locations tracked by Git:
   index/
     by-upstream/<24-hex>.json               # Upstream identity -> latest receipt + version history
     changes.jsonl                           # Append-only collector.change/v1 change feed
+    catalog.sqlite                          # Optional disposable SQLite lookup cache (rebuildable, never authoritative)
   state/
     cursors.json                            # Per-(profile, connector, scope_key) watermarks & sync cursors
     consumers/<consumer>.json               # Per-consumer cursor & exported submission state
@@ -131,6 +132,29 @@ locations tracked by Git:
    check `index/by-upstream/<key>.json` before downloading attachments or
    redundant page bodies, and advance watermarks only after all items in the
    batch are durably recorded with `scan_completeness == "complete"`.
+
+### Derived Lookup Catalog (`index/catalog.sqlite`)
+
+`src/collector/catalog.py` keeps an optional SQLite cache of receipt metadata
+(connector, system, upstream key/id/version, `observed_at`, completeness,
+`handling.cui`, `source_scope`, markings, artifact digest, and whether the
+receipt is the latest for its upstream item) for filtered queries over buckets
+with tens of thousands of receipts.
+
+1. **Non-authoritative**: `blobs/sha256/`, `receipts/`, and `index/by-upstream/`
+   remain the only source of truth. `collector bucket reindex` rebuilds the file
+   from scratch (atomic replace, `0600`); deleting it loses nothing.
+2. **Change-feed boundary**: the `meta` table records the `seq` of the last
+   `changes.jsonl` event covered. `CollectorBucket.record` updates an existing
+   catalog under the bucket lock and advances `seq` only when it covers exactly
+   the newest event; it never creates a catalog. `collector bucket query`
+   treats a `missing`, `invalid`, or `stale` catalog (seq mismatch) by
+   rebuilding, or refuses with `--no-rebuild`.
+3. **Separate from fixity**: `collector bucket verify` reads and SHA-256 hashes
+   blobs and receipts on disk and never consults the catalog; the catalog has no
+   `verified` column. `collector bucket check-index` compares catalog rows with
+   `receipts/` (missing, extra, and changed rows) without modifying either and
+   exits 1 on mismatch.
 
 ### Source-Aware Diffing and Materiality (`collector.diff/v1`)
 
@@ -161,6 +185,29 @@ locations tracked by Git:
      protected and always classify as `material` even if listed in a profile's
      trivial-field allowlist.
 
+### Off-Host Backup (`collector.backup/v1`)
+
+`src/collector/backup.py` backs up a bucket without mutating
+`collector.bucket/v1`:
+
+1. `collector bucket backup --remote <dir|s3://bucket/prefix>` reads
+   `index/`, `state/`, receipts and blobs under the bucket lock, verifies every
+   blob against its SHA-256 name, and stores objects put-if-absent
+   (`blobs/sha256/..`, `receipts/..`, `snapshot-files/sha256/..`). The remote
+   interface has no delete or overwrite operation.
+2. It then writes `snapshots/<snapshot_id>/manifest.sha256` and, last,
+   `manifest.json` (`blobs`, `receipts`, `files` with SHA-256 digests, plus
+   `profile`). Only snapshots with a manifest are restorable.
+3. `collector bucket restore-verify` rebuilds a snapshot in an empty private
+   directory, rejects any object that fails its digest, then runs
+   `CollectorBucket.verify()`, cross-checks index history and the change feed
+   against receipts, rejects cursors from other profiles, and audits `0700`/`0600`
+   modes. Failure removes the partial restore.
+
+A remote prefix records its profile in `collector-backup.json` and rejects other
+profiles. S3 retention controls (versioning, Object Lock, SSE-KMS, IAM) are
+operator-configured; see the README.
+
 ## 4. Provenance Contract (`collector.receipt/v1`)
 
 Defined formally in [`schemas/collector-receipt-v1.schema.json`](../../schemas/collector-receipt-v1.schema.json):
@@ -171,18 +218,68 @@ Defined formally in [`schemas/collector-receipt-v1.schema.json`](../../schemas/c
 | `receipt_id` | Deterministic `rcpt-<24-hex>` identifier over origin + content digests. |
 | `observed_at` | UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SSZ`) of first observation for this receipt. |
 | `scan_completeness` | `"complete"` when primary payload and all declared attachments succeeded; `"partial"` when any attachment or child fetch failed (recorded in `metadata.errors`). |
-| `origin.connector` | `"human-dropbox"`, `"gmail"`, `"eml"`, `"jira"`, `"confluence"`, or `"collector"` (federated item recorded from a peer; see section 7). |
+| `origin.connector` | `"human-dropbox"`, `"gmail"`, `"eml"`, `"jira"`, `"confluence"`, `"gdrive"`, `"servicenow"`, or `"collector"` (federated item recorded from a peer; see section 8). |
 | `origin.kind` | Matches Librarian intake origin kinds: `"declared-remote"`, `"local-path"`, or `"operator-supplied"`. |
 | `origin.system` | Logical source namespace (for example `"human-dropbox"`, `"gmail"`, `"jira"`, `"confluence"`). |
 | `origin.instance` | Canonical base URL or mailbox identifier for remote sources; `null` for local files. |
 | `origin.upstream_id` | Stable upstream identifier: Jira key/ID, Confluence numeric `page_id` (stable across page renames/moves), Gmail message ID, or POSIX relative path in dropbox. |
-| `origin.upstream_version` | Authoritative remote version string (Confluence `version.number`, Jira `fields.updated`, Gmail `internalDate`), or `null` when no upstream version exists. Never guessed from filenames or mtimes. |
+| `origin.upstream_version` | Authoritative remote version string (Confluence `version.number`, Jira `fields.updated`, Gmail `internalDate`, or the Drive and ServiceNow forms in the table below), or `null` when no upstream version exists. Never guessed from filenames or mtimes. |
 | `origin.locator` | Canonical browse URL, message URI, or relative local path. |
 | `artifact` | Primary retained bytes (`sha256`, `byte_length`, `mime`, `filename`, `blob_path`). |
-| `renditions` | Optional collector-generated companion representations (`markdown`, `storage-xhtml`, `normalized-ticket`, `plain-text`), each content-addressed by `sha256`. |
+| `renditions` | Optional collector-generated companion representations (`markdown`, `storage-xhtml`, `normalized-ticket`, `plain-text`, `structured-record`), each content-addressed by `sha256`. |
 | `attachments` | Content-addressed upstream attachments (`attachment_id`, `filename`, `mime`, `sha256`, `byte_length`, `blob_path`). |
-| `via`, `federation` | Present only when `origin.connector` is `"collector"`: the provenance chain and `{mode, origin_connector}` (section 7). |
+| `via`, `federation` | Present only when `origin.connector` is `"collector"`: the provenance chain and `{mode, origin_connector}` (section 8). |
 | `handling` | `cui` boolean, explicit/detected `markings` list, `detected_banner`, and `source_scope` (`"restricted"` default, `"internal"`, or `"public"`). |
+
+### Schema Extension Policy
+
+`collector.receipt/v1` evolves additively only:
+
+1. New `origin.connector` and `renditions[*].role` values may be added to the
+   schema enum and to `CONNECTORS` / `RENDITION_ROLES` in
+   `src/collector/constants.py`. A test keeps the two lists identical.
+2. Existing values are never renamed, removed, or repurposed. Fields are never
+   added to or removed from a receipt, and the schema stays
+   `additionalProperties: false`.
+3. Readers fail closed: a reader rejects a receipt whose connector or role is
+   outside its own enum. Upgrade `the_librarian`, `the_engineer`, and peer
+   collectors before they ingest receipts from a newer collector.
+4. Anything that needs a new field or a changed meaning requires a new schema
+   identifier (`collector.receipt/v2`), not a change to v1.
+5. The package stays stdlib-only (`dependencies = []`, Python `>=3.14`).
+
+### Authoritative `upstream_version` Rules
+
+Builders in `src/collector/versions.py` produce locale-independent strings and
+raise `VersionError` instead of guessing.
+
+| Source | `upstream_version` | Notes |
+| --- | --- | --- |
+| ServiceNow record | `<sys_mod_count>@<sys_updated_on as UTC ISO-8601>`, for example `3@2026-12-09T12:00:00Z` | Uses API values only. Locale display strings are rejected. |
+| Drive binary file | `rev:<headRevisionId>[;md5:<md5Checksum>]` | At least one of the two is required. |
+| Drive native Doc/Sheet/Slide export | `v<version>;export=<export MIME>` | The export MIME is required, so a PDF export and a DOCX export of one version are distinct receipts. |
+
+### Routing: Prose Exports vs Structured Evidence
+
+- `.librarian-drop` and cohort inbox exports carry prose and file bytes only.
+  A receipt contributes its raw file (PDF, Office file, text), its `markdown`
+  rendition, or a document attachment.
+- Canonical API JSON (a ServiceNow record, or any receipt with a
+  `structured-record` rendition) is retained as evidence but is never staged as
+  prose. The `structured-record` role marks the canonical JSON for structured
+  evidence batches. A record with no Markdown rendition is skipped by prose
+  exports.
+- Structured evidence batches (`the_collector#mg0v`, consumed by
+  `the_librarian#97fv`) are a separate export and read `structured-record`
+  renditions. They are not shipped yet.
+
+### Revision and Recovery Semantics
+
+- A handling-only change (same bytes and version, stronger markings) writes a
+  new receipt that classifies as `material`.
+- `export librarian-drop` skips `partial` receipts. When a later run completes
+  the item, a new `complete` receipt becomes the latest and exports normally. The `partial`
+  receipt stays in history.
 
 ## 5. Connector Contracts
 
@@ -243,7 +340,56 @@ Defined formally in [`schemas/collector-receipt-v1.schema.json`](../../schemas/c
   `previous-receipt.json` when superseding a prior revision) for Engineer's
   Jira-to-Kata decomposition and staleness workflows.
 
-## 7. Federation: Collectors as Read-Only Sources of Other Collectors
+## 7. Container Runtime and Filesystem Contract
+
+The `Containerfile` image is generic and non-root; the entrypoint
+(`collector-container`, `src/collector/container.py`) adapts the instance and
+profile model to mounted volumes so Docker Compose, Kubernetes (`CronJob` +
+`PersistentVolumeClaim`), and AWS ECS (Fargate + EFS access points) share one layout:
+
+```text
+/var/lib/collector/                 # COLLECTOR_INSTANCE_ROOT, private volume, 0700
+  config/profiles.local.json        # 0600 copy of the manifest source on every start
+  .local/instance.json              # 0600 collector.instance/v1 binding
+  bucket/<profile>/                 # 0700 collector.bucket/v1 store
+  state/<profile>/                  # 0700 cursors and consumer state
+  dropbox/<profile>/                # optional manual dropbox (operator or S3 sync)
+/mnt/intake-handoff/                # COLLECTOR_HANDOFF_ROOT, shared volume, 0700
+  <profile>/cohort-inbox/           # cohort-inbox consumer out_dir, mounted :ro by the Librarian
+/etc/collector/profiles.json        # COLLECTOR_PROFILES_SOURCE, read-only manifest
+/run/secrets/collector/             # COLLECTOR_CONFIG_DIR, optional 0600 *.env files
+```
+
+Contract rules:
+
+1. **Same guarantees as local instances.** The entrypoint reuses `init_instance`
+   and `load_profiles_manifest`, so symlink refusal, `0700`/`0600` enforcement,
+   disjoint profile storage, and allowlist validation apply unchanged. Profile
+   paths are relative to the instance root or absolute (`outbox_dir` and the
+   cohort `out_dir` point under the handoff root).
+2. **Declarative manifest.** The source manifest can be group- or world-readable
+   (ConfigMap, bind mount); the live copy on the volume is rewritten as `0600`
+   only when its bytes differ. An empty `COLLECTOR_PROFILES_SOURCE` disables the
+   copy and uses the manifest already on the volume. `COLLECTOR_PROFILES_JSON`
+   supplies the manifest inline (for example an ECS `secrets` entry backed by an
+   SSM parameter) and takes precedence over the source file.
+3. **Secrets stay out of the image and volume.** Credentials resolve from
+   `COLLECTOR_ATLASSIAN_*` / `COLLECTOR_MAIL_*` environment variables first;
+   mounted env files must be `0600`.
+4. **Deterministic handoff.** `once` runs `sync --export --material-only`, so the
+   handoff tree contains only initial and material revisions and is unchanged
+   when upstream is unchanged. The Librarian reads it read-only and shares the
+   numeric UID/GID (`COLLECTOR_UID`/`COLLECTOR_GID`).
+5. **Volume ownership.** Both mounts must be owned by the container UID/GID:
+   Kubernetes uses a root `volume-permissions` init container with only
+   `CHOWN`/`FOWNER`; ECS uses EFS access points with `posixUser` and `creationInfo`.
+   The entrypoint itself never runs as root.
+6. **Fail closed.** Unusable volumes, missing manifests, a missing
+   `COLLECTOR_PROFILE`, or invalid loop bounds exit `78` before any collection.
+7. **Bronze boundary.** The container only schedules existing read-only
+   collection and export; it adds no ETL, ontology, or upstream write behavior.
+
+## 8. Federation: Collectors as Read-Only Sources of Other Collectors
 
 A collector can compose from other collectors. A product-level collector holds
 its own sources; a program-level collector peers with several product

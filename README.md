@@ -101,6 +101,137 @@ collector bucket init --bucket "$COLLECTOR_BUCKET_DIR"
 collector bucket verify
 ```
 
+### Fast lookups over large buckets (optional)
+
+`collector bucket query` answers filter questions from a disposable SQLite
+catalog at `index/catalog.sqlite` (Python stdlib `sqlite3`, mode `0600`)
+instead of reading every receipt file. The catalog is a cache. `blobs/sha256/`
+and `receipts/` stay the only source of truth, and `collector bucket verify`
+still re-hashes every blob and receipt on disk and never reads the catalog.
+
+```bash
+collector bucket reindex                       # build or rebuild from receipts/
+collector bucket query --connector jira --latest-only
+collector bucket query --cui --since 2026-01-01T00:00:00Z --until 2026-02-01T00:00:00Z
+collector bucket query --upstream-id PROJ-1 --scan-completeness partial
+collector bucket query --marking "CUI//SP-PRVCY" --source-scope internal
+collector bucket check-index                   # exit 1 when catalog and receipts/ differ
+```
+
+The catalog stores the last `changes.jsonl` `seq` it covers. Recording a
+receipt updates an existing catalog; recording never creates one. `query`
+rebuilds a missing, corrupt, or stale catalog (use `--no-rebuild` to fail
+instead). Off-host backups skip the catalog; run `bucket reindex` after a
+restore. Deleting `index/catalog.sqlite` and running `bucket reindex`
+reproduces the same results. `PYTHONPATH=src python3 scripts/bench_catalog.py`
+compares scan and catalog timing on a synthetic bucket.
+
+## Containers (Docker, Kubernetes, AWS ECS)
+
+[`Containerfile`](Containerfile) builds a generic, stdlib-only image that runs as a
+non-root numeric user (`COLLECTOR_UID`/`COLLECTOR_GID`, default `10001`). It contains
+no profiles, credentials, or customer data. Build the Librarian intake image with the
+same UID/GID so both containers own the handoff volume identically.
+
+```bash
+docker build -f Containerfile --build-arg COLLECTOR_UID=10001 --build-arg COLLECTOR_GID=10001 -t the-collector .
+```
+
+Every platform mounts the same paths:
+
+| Path in container | Purpose | Mount |
+| --- | --- | --- |
+| `/var/lib/collector` (`COLLECTOR_INSTANCE_ROOT`) | `config/profiles.local.json` (`0600`), `bucket/<profile>`, `state/<profile>` (`0700`), optional `dropbox/<profile>` | Private persistent volume (PVC, EFS access point) |
+| `/mnt/intake-handoff` (`COLLECTOR_HANDOFF_ROOT`) | `<profile>/cohort-inbox`, written by `collector sync --export --material-only` | Shared volume; the Librarian intake container mounts it `:ro` |
+| `/etc/collector/profiles.json` (`COLLECTOR_PROFILES_SOURCE`) | Declarative profile manifest, copied to the volume as `0600` on every start | Read-only file, ConfigMap, or secret |
+| `COLLECTOR_PROFILES_JSON` | Inline manifest alternative to the file (takes precedence); suits ECS, where an SSM parameter can be injected as an environment variable | Environment |
+| `COLLECTOR_ATLASSIAN_*`, `COLLECTOR_MAIL_*` | Credentials as environment variables (Secrets Manager, SSM, Kubernetes `Secret`) | Environment; no `.env` file needed |
+| `/run/secrets/collector` (`COLLECTOR_CONFIG_DIR`) | Optional mounted `atlassian.env` / `mail.env` (must be `0600`) | Secret mount |
+
+The `collector-container` entrypoint takes one mode argument. Each mode first runs an
+idempotent bootstrap (`init-instance` and profile validation) on the volume:
+
+| Mode | Behavior |
+| --- | --- |
+| `once` (default) | `collector sync --profile $COLLECTOR_PROFILE --export --material-only`; for ECS scheduled tasks and Kubernetes `CronJob`s |
+| `loop` | Repeats `once` every `COLLECTOR_SYNC_INTERVAL_SECONDS` (default `3600`); `COLLECTOR_SYNC_MAX_ITERATIONS` bounds it; stops on `SIGTERM` |
+| `verify` | `collector bucket verify` for the profile; use as a health check |
+| `bootstrap` | Initialize the volume and print the instance summary |
+| other | Any `collector` subcommand, for example `profile list` |
+
+Exit code `78` means the volume, manifest, or environment is unusable. Start from
+[`config/profiles.container.example.json`](config/profiles.container.example.json) and
+the templates in [`deploy/compose`](deploy/compose/compose.yaml),
+[`deploy/kubernetes`](deploy/kubernetes/collector.yaml), and
+[`deploy/ecs`](deploy/ecs/task-definition.json) (Fargate with two EFS access points).
+The templates use synthetic identifiers; replace them before use.
+
+Volume ownership matters because the entrypoint enforces `0700` and refuses to continue
+if it cannot. Kubernetes: the template's `volume-permissions` init container hands fresh
+PVCs to the collector UID/GID. ECS: create both EFS access points with
+`posixUser` and `creationInfo` set to the collector UID/GID and permissions `0700`, and
+store the profile manifest in an SSM parameter referenced by `COLLECTOR_PROFILES_JSON`.
+Docker named volumes inherit the image's ownership automatically; for bind mounts,
+`chown` the host directory to the collector UID/GID first.
+
+## Off-host backup and restore drill
+
+`collector bucket backup` copies a bucket to a remote **without ever deleting
+or overwriting** remote objects. `collector bucket restore-verify` proves the
+copy is usable. Local deletion or corruption never propagates to the remote.
+
+```bash
+# Back up (one remote directory or S3 prefix per profile):
+collector --profile alpha-program bucket backup \
+  --remote s3://example-evidence/alpha-program --kms-key-id alias/example-collector
+
+# Restore the latest snapshot into a NEW or empty private directory and verify it:
+collector --profile alpha-program bucket restore-verify \
+  --remote s3://example-evidence/alpha-program \
+  --dest "$HOME/restore-drill" --expect-manifest-sha256 <manifest_sha256 from backup>
+```
+
+- **What is copied:** `blobs/sha256/` and `receipts/` objects (put-if-absent),
+  plus `index/`, `state/` (cursors, consumer state) and `collector-bucket.json`
+  as hash-named files named in a `collector.backup/v1` snapshot manifest. The
+  bucket is read under its lock, so no live file is copied piecemeal. The `.bucket.lock` file is never copied.
+- **Snapshot publication:** snapshot ids carry a publication ordinal (`snap-000002-...`) so the latest snapshot is unambiguous. The manifest is written last. A snapshot with no
+  manifest is invisible to restore. Pin `--expect-manifest-sha256` (store it
+  outside the remote) to detect a replaced manifest.
+- **Refusals:** backup stops if a local blob fails its SHA-256 name check, a
+  receipt or index/change-feed entry references a missing item, or an existing
+  remote object differs from the local bytes; it never publishes an unrestorable
+  snapshot. Restore stops on any remote object whose SHA-256 differs, a missing
+  object, a non-empty destination, a destination inside the live bucket or
+  the remote, or cursors from another profile. A failed restore removes what it
+  wrote.
+- **Verification:** restore runs the full byte-level `bucket verify`, checks
+  that index history and the change feed reference only restored receipts, and
+  audits that every restored directory is `0700` and every file `0600`.
+- **Remotes:** a local directory (private `0700`/`0600`) or `s3://bucket/prefix`
+  through the `aws` CLI (credentials from the normal AWS environment). S3
+  uploads use `--if-none-match "*"` and SSE-KMS (`--kms-key-id`).
+
+### Required S3 controls (CUI retention)
+
+POSIX modes do not carry over to object storage, so configure the destination
+bucket before the first backup:
+
+1. **Versioning** on, and **Object Lock** enabled at bucket creation with a
+   default retention (`COMPLIANCE` for CUI retention periods; `GOVERNANCE`
+   only for drills).
+2. **Default encryption** SSE-KMS with a customer-managed key; deny
+   `PutObject` requests that are not `aws:kms`. Block all public access and
+   require TLS (`aws:SecureTransport`).
+3. **IAM for the backup role:** allow `s3:PutObject`, `s3:GetObject` and
+   `s3:ListBucket` on the prefix plus `kms:GenerateDataKey` and `kms:Decrypt`.
+   Do **not** grant `s3:DeleteObject*`, `s3:PutBucketPolicy`,
+   `s3:PutObjectRetention` or `s3:BypassGovernanceRetention`. Use a separate
+   read-only role for restore drills.
+4. **One prefix per profile** with its own policy, so profile isolation holds
+   off-host. A remote prefix is bound to its first profile and refuses others.
+5. Run the restore drill on a schedule and after any bucket-policy change.
+
 ## Connectors
 
 Pass `--profile <name>` before the subcommand when running inside a profile
@@ -216,6 +347,8 @@ collector export jira-ticket --consumer engineer --material-only --out ~/.local/
 - Architecture and authority boundaries: [`docs/design/architecture.md`](docs/design/architecture.md)
 - Provenance receipt schema: [`schemas/collector-receipt-v1.schema.json`](schemas/collector-receipt-v1.schema.json)
 - Manifest schema: [`schemas/collector-manifest-v1.schema.json`](schemas/collector-manifest-v1.schema.json)
+  (additive-only extension policy, `gdrive` and `servicenow` connector values,
+  and `upstream_version` rules are in the architecture document)
 - Diff and materiality schema: [`schemas/collector-diff-v1.schema.json`](schemas/collector-diff-v1.schema.json)
 - Contributing guide: [`CONTRIBUTING.md`](CONTRIBUTING.md)
 

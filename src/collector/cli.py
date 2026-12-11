@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from collector.backup import backup_bucket, parse_remote, restore_verify
 from collector.bucket import (
     BucketError,
     CollectorBucket,
@@ -16,6 +17,7 @@ from collector.bucket import (
     assert_safe_storage_path,
     read_regular_file_bytes,
 )
+from collector.catalog import Catalog
 from collector.changes import ack_consumer, list_changes
 from collector.config import ConfigError, load_atlassian_config, load_mail_config
 from collector.connectors.atlassian import (
@@ -37,7 +39,14 @@ from collector.connectors.email import (
     resolve_rclone_bearer_token,
     save_mail_setup,
 )
-from collector.constants import APP_VERSION, DEFAULT_OVERLAP_SECONDS, ENV_DEFAULT_BUCKET, ENV_PROFILE
+from collector.constants import (
+    APP_VERSION,
+    DEFAULT_OVERLAP_SECONDS,
+    ENV_DEFAULT_BUCKET,
+    ENV_PROFILE,
+    SCAN_COMPLETENESS,
+    SOURCE_SCOPES,
+)
 from collector.cursors import CursorStore
 from collector.export import export_cohort_inbox, export_jira_ticket, export_librarian_drop
 from collector.federation import (
@@ -370,6 +379,11 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Clock-skew safety overlap window in seconds (default: {DEFAULT_OVERLAP_SECONDS})",
     )
     p_sync.add_argument("--export", action="store_true", help="Stage configured consumer exports after collection")
+    p_sync.add_argument(
+        "--material-only",
+        action="store_true",
+        help="With --export, stage only initial/material revisions and skip trivial churn",
+    )
 
     # --- federation ---
     p_manifest = sub.add_parser(
@@ -428,6 +442,57 @@ def build_parser() -> argparse.ArgumentParser:
     b_verify = b_sub.add_parser("verify", help="Verify all receipts and SHA-256 blobs in a bucket")
     _add_bucket_arg(b_verify)
     _add_profile_args(b_verify)
+
+    b_reindex = b_sub.add_parser(
+        "reindex", help="Rebuild the disposable SQLite lookup catalog (index/catalog.sqlite) from receipts"
+    )
+    _add_bucket_arg(b_reindex)
+    _add_profile_args(b_reindex)
+
+    b_query = b_sub.add_parser("query", help="Query receipts through the SQLite lookup catalog")
+    _add_bucket_arg(b_query)
+    _add_profile_args(b_query)
+    b_query.add_argument("--connector", help="Filter by connector name")
+    b_query.add_argument("--system", help="Filter by origin.system")
+    b_query.add_argument("--upstream-key", help="Filter by 24-hex upstream key")
+    b_query.add_argument("--upstream-id", help="Filter by origin.upstream_id")
+    b_query.add_argument("--cui", action=argparse.BooleanOptionalAction, default=None, help="Filter by handling.cui")
+    b_query.add_argument("--marking", help="Filter by one handling marking")
+    b_query.add_argument("--source-scope", choices=sorted(SOURCE_SCOPES), help="Filter by handling.source_scope")
+    b_query.add_argument("--scan-completeness", choices=sorted(SCAN_COMPLETENESS), help="Filter by completeness")
+    b_query.add_argument("--since", help="Earliest observed_at (YYYY-MM-DDTHH:MM:SSZ, inclusive)")
+    b_query.add_argument("--until", help="Latest observed_at (YYYY-MM-DDTHH:MM:SSZ, inclusive)")
+    b_query.add_argument("--latest-only", action="store_true", help="Return only the latest receipt per upstream item")
+    b_query.add_argument(
+        "--no-rebuild", action="store_true", help="Fail instead of rebuilding a missing or stale catalog"
+    )
+
+    b_check = b_sub.add_parser(
+        "check-index", help="Assert parity between receipts/ and the SQLite catalog (exit 1 on mismatch)"
+    )
+    _add_bucket_arg(b_check)
+    _add_profile_args(b_check)
+    b_backup = b_sub.add_parser(
+        "backup",
+        help="Non-destructively copy blobs, receipts, and a hashed snapshot manifest to an off-host remote",
+    )
+    _add_bucket_arg(b_backup)
+    _add_profile_args(b_backup)
+    b_backup.add_argument(
+        "--remote", required=True, help="Local directory or s3://bucket/prefix (one prefix per profile)"
+    )
+    b_backup.add_argument("--kms-key-id", help="SSE-KMS key id/ARN for s3:// uploads")
+
+    b_restore = b_sub.add_parser(
+        "restore-verify",
+        help="Restore a snapshot into an isolated private directory and verify every byte",
+    )
+    _add_bucket_arg(b_restore)
+    _add_profile_args(b_restore)
+    b_restore.add_argument("--remote", required=True, help="Local directory or s3://bucket/prefix")
+    b_restore.add_argument("--dest", required=True, help="New or empty directory to restore into (kept for inspection)")
+    b_restore.add_argument("--snapshot", help="Snapshot id (default: latest complete snapshot)")
+    b_restore.add_argument("--expect-manifest-sha256", help="Pinned manifest SHA-256 printed by 'bucket backup'")
 
     b_status = b_sub.add_parser("status", help="Report per-scope watch watermarks and sync lag")
     _add_status_args(b_status)
@@ -750,12 +815,14 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
                     actor=consumer.actor,
                     reason=consumer.reason,
                     include_attachments=consumer.include_attachments and include_attachments,
+                    material_only=args.material_only,
                 )
             else:
                 exp_res = export_cohort_inbox(
                     bucket,
                     consumer.out_dir,
                     include_attachments=consumer.include_attachments and include_attachments,
+                    material_only=args.material_only,
                 )
             summary["exports"].append({"consumer": consumer.name, "kind": consumer.kind, **exp_res})
 
@@ -911,6 +978,20 @@ def run(argv: list[str] | None = None) -> int:
         cursor_profile_name = (
             active_profile.name if active_profile is not None else (explicit_profile_name or "default")
         )
+        if args.domain == "bucket" and args.action == "restore-verify":
+            raw_live = (args.bucket or os.environ.get(ENV_DEFAULT_BUCKET, "")).strip()
+            live_root = active_profile.bucket_dir if active_profile else (Path(raw_live) if raw_live else None)
+            _print_json(
+                restore_verify(
+                    parse_remote(args.remote),
+                    args.dest,
+                    snapshot_id=args.snapshot,
+                    expected_manifest_sha256=args.expect_manifest_sha256,
+                    profile=active_profile.name if active_profile else None,
+                    live_bucket_root=live_root,
+                )
+            )
+            return 0
         if args.domain == "bucket":
             bucket = _resolve_bucket(args.bucket, profile=active_profile)
             if args.action == "init":
@@ -942,6 +1023,37 @@ def run(argv: list[str] | None = None) -> int:
                 _print_json(bucket.get_receipt(args.receipt_id))
             elif args.action == "verify":
                 _print_json(bucket.verify())
+            elif args.action == "reindex":
+                _print_json(Catalog(bucket).reindex())
+            elif args.action == "query":
+                _print_json(
+                    Catalog(bucket).query(
+                        connector=args.connector,
+                        system=args.system,
+                        upstream_key=args.upstream_key,
+                        upstream_id=args.upstream_id,
+                        cui=args.cui,
+                        marking=args.marking,
+                        source_scope=args.source_scope,
+                        scan_completeness=args.scan_completeness,
+                        since=args.since,
+                        until=args.until,
+                        latest_only=args.latest_only,
+                        rebuild=not args.no_rebuild,
+                    )
+                )
+            elif args.action == "check-index":
+                report = Catalog(bucket).check()
+                _print_json(report)
+                return 0 if report["status"] == "ok" else 1
+            elif args.action == "backup":
+                _print_json(
+                    backup_bucket(
+                        bucket,
+                        parse_remote(args.remote, kms_key_id=args.kms_key_id),
+                        profile=active_profile.name if active_profile else None,
+                    )
+                )
             return 0
 
         if args.domain == "dropbox":
