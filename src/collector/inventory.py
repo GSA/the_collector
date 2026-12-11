@@ -38,6 +38,7 @@ from collector.constants import (
     INVENTORY_STATES,
     SOURCE_SCOPES,
 )
+from collector.handling import sanitize_filename
 
 if TYPE_CHECKING:
     from collector.bucket import CollectorBucket
@@ -67,6 +68,8 @@ CREATE TABLE items (
     source_scope TEXT NOT NULL,
     join_system TEXT,
     join_id TEXT,
+    join_att TEXT,
+    parent_key TEXT,
     via TEXT NOT NULL,
     state TEXT NOT NULL,
     first_observed_at TEXT NOT NULL,
@@ -77,6 +80,7 @@ CREATE TABLE items (
 ) WITHOUT ROWID;
 CREATE INDEX items_state ON items (state, platform);
 CREATE INDEX items_join ON items (join_system, join_id);
+CREATE INDEX items_parent ON items (platform, parent_key);
 CREATE TABLE memberships (
     platform TEXT NOT NULL,
     item_id TEXT NOT NULL,
@@ -124,6 +128,8 @@ _ITEM_COLUMNS = (
     "source_scope",
     "join_system",
     "join_id",
+    "join_att",
+    "parent_key",
     "via",
 )
 _SEARCH_COLUMNS = ("name", "path", "item_id", "container", "owner")
@@ -158,9 +164,14 @@ def make_item(
     source_scope: str = "restricted",
     join_system: str | None = None,
     join_id: str | None = None,
+    join_att: str | None = None,
+    parent_key: str | None = None,
     via: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Build one validated inventory item. `join_system`/`join_id` locate its receipt, when collected.
+
+    For attachments, `join_id` names the parent's receipt and `join_att` the attachment inside it: an
+    attachment counts as collected only when that receipt retains it.
 
     `via` lists the collector IDs that reported the item, nearest peer first. It is empty for an item
     observed directly upstream. Peer-reported items keep their original platform and identity.
@@ -196,6 +207,8 @@ def make_item(
         "source_scope": source_scope,
         "join_system": join_system,
         "join_id": join_id,
+        "join_att": join_att,
+        "parent_key": parent_key,
         "via": list(dict.fromkeys(via)),
     }
 
@@ -229,6 +242,13 @@ class ScanSession:
         if item["platform"] != self.platform:
             raise InventoryError(f"Item platform {item['platform']!r} does not match scan platform {self.platform!r}")
         now = utc_now_iso()
+        known = self.conn.execute(
+            "SELECT instance FROM items WHERE platform = ? AND item_id = ?", (self.platform, item["item_id"])
+        ).fetchone()
+        if known and known[0] and item["instance"] and known[0] != item["instance"]:
+            # One bucket inventories one site per platform; never merge two sites' identical IDs.
+            self.error(f"identity collision for {item['item_id']!r}: {known[0]} vs {item['instance']}")
+            return
         if item["via"] and self._directly_observed(item["item_id"]):
             # A peer preload never overwrites fresher direct data; it only adds its own claim.
             self._claim(item["item_id"])
@@ -259,6 +279,38 @@ class ScanSession:
             (self.platform, item_id),
         ).fetchone()
         return row is not None
+
+    def reclaim_parent(self, parent_key: str) -> int:
+        """Keep a known parent's items observed in this scope without refetching it (immutable parents)."""
+        rows = self.conn.execute(
+            "SELECT item_id FROM items WHERE platform = ? AND parent_key = ? AND state = 'observed'",
+            (self.platform, parent_key),
+        ).fetchall()
+        for (item_id,) in rows:
+            self._claim(item_id)
+        self.items_seen += len(rows)
+        return len(rows)
+
+    def has_parent(self, parent_key: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM items WHERE platform = ? AND parent_key = ? AND state = 'observed' LIMIT 1",
+            (self.platform, parent_key),
+        ).fetchone()
+        return row is not None
+
+    def reconcile_parent(self, parent_key: str, keep_ids: Iterable[str]) -> int:
+        """After rereading one parent (issue, page, message), unobserve its items this scope no longer sees."""
+        keep = set(keep_ids)
+        stale = [
+            row[0]
+            for row in self.conn.execute(
+                "SELECT i.item_id FROM items i JOIN memberships m ON m.platform = i.platform AND m.item_id = i.item_id "
+                "WHERE i.platform = ? AND m.scope = ? AND i.parent_key = ?",
+                (self.platform, self.scope, parent_key),
+            )
+            if row[0] not in keep
+        ]
+        return self._drop_memberships(stale)
 
     def children(self, parent_id: str) -> list[sqlite3.Row]:
         """Items whose recorded parents include `parent_id` (used to refresh paths below a renamed folder)."""
@@ -442,6 +494,10 @@ class InventoryStore:
                     json.dumps(session.errors),
                 ),
             )
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('generation', '1') "
+                "ON CONFLICT (key) DO UPDATE SET value = CAST(value AS INTEGER) + 1"
+            )
             conn.execute("COMMIT")
             os.chmod(target, 0o600)
         except BaseException:
@@ -497,6 +553,28 @@ class InventoryStore:
                 raise
         return changed
 
+    def fingerprint(self) -> str | None:
+        """`<created_at>:<generation>`; changes with every committed scan, so peers can skip an unchanged inventory."""
+        target = self._safe_path()
+        if not target.exists() or not self._usable(target):
+            return None
+        with contextlib.closing(sqlite3.connect(f"{target.as_uri()}?mode=ro", uri=True)) as conn:
+            meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+        return f"{meta.get('created_at', '')}:{meta.get('generation', '0')}"
+
+    def last_full_scan_at(self, scope: str) -> str | None:
+        """When the last complete full scan of this scope finished (UTC ISO-8601), or None."""
+        target = self._safe_path()
+        if not target.exists() or not self._usable(target):
+            return None
+        with contextlib.closing(sqlite3.connect(f"{target.as_uri()}?mode=ro", uri=True)) as conn:
+            row = conn.execute(
+                "SELECT MAX(finished_at) FROM scans "
+                "WHERE scope = ? AND mode = 'full' AND scan_completeness = 'complete'",
+                (scope,),
+            ).fetchone()
+        return row[0] if row else None
+
     def has_baseline(self, scope: str) -> bool:
         """True when a complete full scan of this scope is recorded (required before trusting a cursor)."""
         target = self._safe_path()
@@ -515,6 +593,28 @@ class InventoryStore:
 
 def _escape_like(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def read_peer_items(bucket: CollectorBucket) -> Iterator[dict[str, Any]]:
+    """Read another collector's inventory rows read-only, without touching its catalog or any of its files.
+
+    Yields observed, metadata-only rows in stable order. An absent or unusable inventory yields nothing.
+    """
+    store = InventoryStore(bucket)
+    path = store._safe_path()
+    if not path.exists() or not store._usable(path):
+        return
+    with contextlib.closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        for row in conn.execute("SELECT * FROM items WHERE state = 'observed' ORDER BY platform, item_id"):
+            yield {
+                **{c: row[c] for c in _ITEM_COLUMNS if c not in ("location", "markings", "via", "trashed", "cui")},
+                "location": json.loads(row["location"]),
+                "markings": json.loads(row["markings"]),
+                "via": json.loads(row["via"]),
+                "trashed": bool(row["trashed"]),
+                "cui": bool(row["cui"]),
+            }
 
 
 def _validate_paging(limit: int, offset: int) -> None:
@@ -556,7 +656,7 @@ LEFT JOIN scans s ON s.scan_id = i.scan_id
 """  # noqa: S608 - fixed text, no interpolated input
 
 
-def _row_to_item(row: sqlite3.Row) -> dict[str, Any]:
+def _row_to_item(row: sqlite3.Row, collected: str | None) -> dict[str, Any]:
     cui = bool(row["cui"]) or bool(row["receipt_cui"])
     return {
         "platform": row["platform"],
@@ -586,10 +686,36 @@ def _row_to_item(row: sqlite3.Row) -> dict[str, Any]:
         "observed_at": row["observed_at"],
         "first_observed_at": row["first_observed_at"],
         "unobserved_at": row["unobserved_at"],
+        "parent_key": row["parent_key"],
         "scan_id": row["scan_id"],
         "scan_completeness": row["scan_completeness"],
-        "collected": row["collected"],
+        "collected": collected,
     }
+
+
+class _CollectedResolver:
+    """Decide which receipt covers an item; attachments count only when the parent receipt retains them."""
+
+    def __init__(self, bucket: CollectorBucket) -> None:
+        self._bucket = bucket
+        self._attachments: dict[str, list[dict[str, Any]]] = {}
+
+    def __call__(self, row: sqlite3.Row) -> str | None:
+        receipt_id = row["collected"]
+        if receipt_id is None or row["join_att"] is None:
+            return receipt_id
+        if receipt_id not in self._attachments:
+            try:
+                self._attachments[receipt_id] = self._bucket.get_receipt(receipt_id)["attachments"]
+            except BucketError:
+                self._attachments[receipt_id] = []
+        safe = sanitize_filename(row["name"])
+        for att in self._attachments[receipt_id]:
+            if att["attachment_id"] == row["join_att"]:
+                return receipt_id
+            if row["size"] is not None and att["filename"] == safe and att["byte_length"] == row["size"]:
+                return receipt_id
+        return None
 
 
 def list_items(
@@ -630,8 +756,8 @@ def list_items(
     if trashed is not None:
         clauses.append("i.trashed = ?")
         params.append(1 if trashed else 0)
-    if collected is not None:
-        clauses.append("r.receipt_id IS NOT NULL" if collected else "r.receipt_id IS NULL")
+    if collected:
+        clauses.append("r.receipt_id IS NOT NULL")
     if q is not None and q.strip():
         needle = f"%{_escape_like(q.strip())}%"
         clauses.append("(" + " OR ".join(f"i.{c} LIKE ? ESCAPE '\\'" for c in _SEARCH_COLUMNS) + ")")
@@ -640,10 +766,18 @@ def list_items(
         clauses.append("i.cui = 0 AND COALESCE(r.cui, 0) = 0")
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     order = "ORDER BY i.platform, i.name COLLATE NOCASE, i.item_id"
+    resolve = _CollectedResolver(bucket)
     with _open_for_query(bucket) as conn:
-        total = conn.execute(f"SELECT COUNT(*) FROM ({_SELECT} {where})", params).fetchone()[0]  # noqa: S608
-        rows = conn.execute(f"{_SELECT} {where} {order} LIMIT ? OFFSET ?", [*params, limit, offset]).fetchall()  # noqa: S608
-    items = [_row_to_item(r) for r in rows]
+        if collected is None:
+            total = conn.execute(f"SELECT COUNT(*) FROM ({_SELECT} {where})", params).fetchone()[0]  # noqa: S608
+            rows = conn.execute(f"{_SELECT} {where} {order} LIMIT ? OFFSET ?", [*params, limit, offset]).fetchall()  # noqa: S608
+            items = [_row_to_item(r, resolve(r)) for r in rows]
+        else:  # attachment coverage is decided per row, so filter before paging
+            everything = conn.execute(f"{_SELECT} {where} {order}", params).fetchall()  # noqa: S608
+            matched = [(r, resolve(r)) for r in everything]
+            matched = [(r, c) for r, c in matched if (c is not None) == collected]
+            total = len(matched)
+            items = [_row_to_item(r, c) for r, c in matched[offset : offset + limit]]
     return {
         "schema": INVENTORY_SCHEMA,
         "total": total,
@@ -664,7 +798,7 @@ def get_item(
         row = conn.execute(f"{_SELECT} WHERE i.platform = ? AND i.item_id = ?", (platform, item_id)).fetchone()  # noqa: S608
     if row is None:
         return None
-    item = _row_to_item(row)
+    item = _row_to_item(row, _CollectedResolver(bucket)(row))
     if item["handling"]["cui"] and not include_cui:
         return None
     return item

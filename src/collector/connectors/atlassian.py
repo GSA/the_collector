@@ -6,7 +6,7 @@ import base64
 import re
 import urllib.parse
 import xml.etree.ElementTree as ET
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -421,6 +421,26 @@ class AtlassianClient:
                 break
         return issues[:limit]
 
+    def inventory_jira_issues(
+        self, jql: str, *, fields: str, errors: list[str], page_size: int = 100
+    ) -> Iterator[dict[str, Any]]:
+        """Yield every issue matching `jql` (read-only). A failed page is appended to `errors` and ends the walk."""
+        token: str | None = None
+        while True:
+            params: dict[str, Any] = {"jql": jql, "fields": fields, "maxResults": max(1, min(page_size, 100))}
+            if token:
+                params["nextPageToken"] = token
+            try:
+                page = self._get_json(self.base_url, "/rest/api/3/search/jql", params)
+            except AtlassianError as exc:
+                errors.append(f"Jira listing failed: {exc}")
+                return
+            batch = page.get("issues") or []
+            yield from batch
+            token = page.get("nextPageToken")
+            if not token or page.get("isLast", True) or not batch:
+                return
+
     def get_jira_issue(self, key: str, *, allow_projects: Sequence[str] | None = None) -> dict[str, Any]:
         if allow_projects is not None:
             assert_jira_key_allowed(key, allow_projects, error_cls=AtlassianError)
@@ -830,6 +850,19 @@ class AtlassianClient:
         )
         self._verify_confluence_page_allowed(page, allow_spaces)
         return page
+
+    def inventory_confluence_content(
+        self, cql: str, *, expand: str, errors: list[str], page_limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """Return every content item matching `cql` (read-only). A failed page is appended to `errors`."""
+        return self._paginate_confluence(
+            "/rest/api/content/search",
+            params={"cql": cql, "expand": expand},
+            limit=None,
+            page_limit=page_limit,
+            errors=errors,
+            error_prefix="Confluence listing failed",
+        )
 
     def list_confluence_page_attachments(self, page_id: str, *, page_limit: int = 100) -> list[dict[str, Any]]:
         return self._paginate_confluence(

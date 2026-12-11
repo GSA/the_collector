@@ -33,6 +33,8 @@ INVENTORY_RELATIVE = "index/inventory.sqlite"
 # Peer-reported items keep their original platform and carry a `via` chain; "collector" is not a platform.
 INVENTORY_PLATFORMS = frozenset({"gdrive", "gmail", "confluence", "jira", "dropbox"})
 INVENTORY_PEER_SCOPE_PREFIX = "collector:"
+INVENTORY_SCAN_PLATFORMS = (*sorted(INVENTORY_PLATFORMS), "collector")
+INVENTORY_SOURCE_COLLECTION = "attachment"
 INVENTORY_STATES = frozenset({"observed", "unobserved"})
 INVENTORY_DEFAULT_LIMIT = 100
 INVENTORY_MAX_LIMIT = 1000

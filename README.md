@@ -327,10 +327,19 @@ state, shortcut target, handling markings) in a derived SQLite index at `index/i
 beside the lookup catalog. Delete it any time: a full scan rebuilds it, and backups skip it.
 
 ```bash
+# Everything a profile configures (peers first, then Drive, Gmail, Jira, Confluence, dropbox):
+collector --profile alpha-program inventory scan
+
 # Google Drive: My Drive, "shared with me", and named shared drives (read-only token, GET only)
 collector --profile alpha-program inventory scan --platform gdrive
 collector inventory scan --bucket B --platform gdrive --collection my-drive --collection shared-with-me
 collector inventory scan --bucket B --platform gdrive --drive-id 0ASyntheticDriveA1
+
+collector inventory scan --bucket B --platform jira --project ALPHA        # attachments only
+collector inventory scan --bucket B --platform confluence --space DOCS     # pages and attachments
+collector inventory scan --bucket B --platform gmail --email-query "label:intake"
+collector inventory scan --bucket B --platform dropbox --dropbox-dir ~/dropbox-inbox
+collector --profile alpha-program inventory scan --platform collector      # preload from peers
 
 collector inventory list   --bucket B --mime application/pdf --json
 collector inventory search budget --bucket B
@@ -354,6 +363,17 @@ collector inventory list   --bucket B --collected     # items that already have 
 - **CUI.** Items are CUI when the scan or a joined receipt says so. CUI items appear only with
   `--include-cui` (an authorized local audience).
 - **Receipt join.** `collected` holds the receipt ID when the item already has a receipt in the bucket.
+  For attachments it is set only when that receipt retains the attachment.
+- **Platforms.** Gmail records attachment name, type, size, and message ID (never bodies). Jira
+  records attachments of allowed projects. Confluence records pages and attachments of allowed spaces.
+  Dropbox records relative paths, sizes, and times without reading file bytes. Profile allowlists
+  (`email.queries`, `jira.allow_projects`, `confluence.allow_spaces`) bound each scan and fail closed.
+- **Peer preload.** `--platform collector` reads each declared peer's own `index/inventory.sqlite`
+  read-only (never writing to the peer) and loads it first, so a collector sees items it holds no
+  credentials for. Items keep their original platform and ID and carry `via`. A peer whose inventory is
+  unchanged is skipped. A later direct scan replaces the peer's claim. Peers are validated first
+  (identity, handling floor, audience, cycles, depth), and items inherit the stricter handling.
+  Run `collector inventory scan` on a peer to give it an inventory to share.
 
 ## Exporting to The Librarian and Engineer
 

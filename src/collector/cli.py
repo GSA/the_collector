@@ -48,6 +48,7 @@ from collector.constants import (
     GDRIVE_COLLECTIONS,
     INVENTORY_DEFAULT_LIMIT,
     INVENTORY_PLATFORMS,
+    INVENTORY_SCAN_PLATFORMS,
     INVENTORY_STATES,
     SCAN_COMPLETENESS,
     SOURCE_SCOPES,
@@ -73,6 +74,14 @@ from collector.instance import (
 )
 from collector.inventory import InventoryError, format_item_line, get_item, list_items
 from collector.inventory_scan import scan_gdrive
+from collector.inventory_sources import (
+    resolve_allowed,
+    scan_confluence,
+    scan_dropbox_inventory,
+    scan_gmail,
+    scan_jira,
+    scan_peers,
+)
 
 
 def _print_json(payload: Any) -> None:
@@ -372,38 +381,133 @@ def _inventory_filters(args: argparse.Namespace, profile: ProfileConfig | None) 
     }
 
 
+def _inventory_platforms(args: argparse.Namespace, profile: ProfileConfig | None) -> list[str]:
+    """Requested platforms, or every platform a profile configures (peers first)."""
+    if args.platforms:
+        return list(dict.fromkeys(args.platforms))
+    if profile is None:
+        raise InventoryError("Specify --platform (repeatable) or --profile NAME")
+    configured: list[str] = []
+    if load_peer_registry(profile).peers:
+        configured.append("collector")
+    for name, present in (
+        ("gdrive", bool(profile.gdrive_collections)),
+        ("gmail", bool(profile.email_queries)),
+        ("jira", bool(profile.jira_allow_projects)),
+        ("confluence", bool(profile.confluence_allow_spaces)),
+        ("dropbox", bool(profile.dropbox_paths)),
+    ):
+        if present:
+            configured.append(name)
+    if not configured:
+        raise InventoryError(f"Profile {profile.name!r} configures no inventory platform")
+    return configured
+
+
 def _run_inventory(args: argparse.Namespace, profile: ProfileConfig | None) -> None:
     bucket = _resolve_bucket(args.bucket, profile=profile)
     if args.action == "scan":
         bucket.initialize()
-        platforms = args.platforms or ["gdrive"]
+        platforms = _inventory_platforms(args, profile)
         cui, markings, source_scope = merge_handling_floor(
             profile, explicit_cui=args.cui, explicit_markings=args.marking
         )
         handling = {"cui": cui, "markings": markings, "source_scope": source_scope}
+        profile_name = profile.name if profile else None
         report: list[dict[str, Any]] = []
         errors: list[str] = []
+        common = {"handling": handling, "profile": profile_name}
+
+        def attempt(label: str, func: Any) -> None:
+            try:
+                report.extend(func())
+            except (DriveError, InventoryError, EmailConnectorError, AtlassianError, FederationError) as exc:
+                errors.append(f"{label}: {exc}")
+
+        # Peers first: they preload the inventory read-only, then live scans replace their claims.
+        if "collector" in platforms:
+            if profile is None:
+                raise InventoryError("--platform collector needs --profile (peers are declared per profile)")
+            attempt(
+                "collector",
+                lambda: scan_peers(bucket, profile, load_peer_registry(profile), full_rescan=args.full_rescan),
+            )
         if "gdrive" in platforms:
             collections = args.collection or (list(profile.gdrive_collections) if profile else [])
-            try:
-                client = _build_gdrive_client(args.gdrive_config, args.rclone_remote)
-                report.extend(
-                    scan_gdrive(
+            attempt(
+                "gdrive",
+                lambda: scan_gdrive(
+                    bucket,
+                    _build_gdrive_client(args.gdrive_config, args.rclone_remote),
+                    collections=collections,
+                    drive_ids=args.drive_id,
+                    allow_drives=list(profile.gdrive_allow_drives) if profile else None,
+                    full_rescan=args.full_rescan,
+                    overlap_seconds=args.overlap_seconds,
+                    **common,
+                ),
+            )
+        if "gmail" in platforms:
+            attempt(
+                "gmail",
+                lambda: scan_gmail(
+                    bucket,
+                    _build_gmail_client(args.mail_config, args.mail_rclone_remote),
+                    queries=args.email_query or (list(profile.email_queries) if profile else []),
+                    allowed_queries=list(profile.email_queries) if profile else None,
+                    full_rescan=args.full_rescan,
+                    max_messages=args.max_messages,
+                    overlap_seconds=args.overlap_seconds,
+                    **common,
+                ),
+            )
+        if "jira" in platforms:
+            attempt(
+                "jira",
+                lambda: scan_jira(
+                    bucket,
+                    _build_atlassian_client(args.config),
+                    projects=resolve_allowed(
+                        args.project, list(profile.jira_allow_projects) if profile else None, label="Jira project"
+                    ),
+                    full_rescan=args.full_rescan,
+                    overlap_seconds=args.overlap_seconds,
+                    **common,
+                ),
+            )
+        if "confluence" in platforms:
+            attempt(
+                "confluence",
+                lambda: scan_confluence(
+                    bucket,
+                    _build_atlassian_client(args.config),
+                    spaces=resolve_allowed(
+                        args.space, list(profile.confluence_allow_spaces) if profile else None, label="Confluence space"
+                    ),
+                    full_rescan=args.full_rescan,
+                    overlap_seconds=args.overlap_seconds,
+                    **common,
+                ),
+            )
+        if "dropbox" in platforms:
+            roots = args.dropbox_dir or ([str(p) for p in profile.dropbox_paths] if profile else [])
+            if not roots:
+                errors.append("dropbox: pass --dropbox-dir or set dropbox.paths in the profile")
+            else:
+                attempt(
+                    "dropbox",
+                    lambda: scan_dropbox_inventory(
                         bucket,
-                        client,
-                        collections=collections,
-                        drive_ids=args.drive_id,
-                        allow_drives=list(profile.gdrive_allow_drives) if profile else None,
-                        handling=handling,
-                        profile=profile.name if profile else None,
-                        full_rescan=args.full_rescan,
-                        overlap_seconds=args.overlap_seconds,
-                    )
+                        roots,
+                        system=args.dropbox_system or (profile.dropbox_system if profile else "human-dropbox"),
+                        **common,
+                    ),
                 )
-            except (DriveError, InventoryError) as exc:
-                errors.append(f"gdrive: {exc}")
         _print_json({"scans": report, "errors": errors})
-        if errors or any(r["scan_completeness"] != "complete" for r in report):
+        incomplete = any(
+            r.get("scan_completeness", "complete") != "complete" or r.get("status") == "partial" for r in report
+        )
+        if errors or incomplete:
             raise InventoryError("inventory scan did not complete; see the report above")
         return
     include_cui = args.include_cui
@@ -539,7 +643,11 @@ def build_parser() -> argparse.ArgumentParser:
     _add_bucket_arg(inv_scan)
     _add_profile_args(inv_scan)
     inv_scan.add_argument(
-        "--platform", action="append", choices=("gdrive",), dest="platforms", help="Platform to scan (repeatable)"
+        "--platform",
+        action="append",
+        choices=INVENTORY_SCAN_PLATFORMS,
+        dest="platforms",
+        help="Platform to scan (repeatable; defaults to every platform the profile configures)",
     )
     inv_scan.add_argument(
         "--collection",
@@ -549,6 +657,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     inv_scan.add_argument("--drive-id", action="append", default=[], help="Shared-drive ID (repeatable)")
     inv_scan.add_argument("--gdrive-config", help="Optional path to gdrive.env (mode 0600)")
+    inv_scan.add_argument("--config", help="Optional path to atlassian.env (mode 0600)")
+    inv_scan.add_argument("--mail-config", help="Optional path to mail.env (mode 0600)")
+    inv_scan.add_argument("--mail-rclone-remote", help="Override the rclone OAuth remote for Gmail")
+    inv_scan.add_argument("--email-query", action="append", default=[], help="Gmail search query (repeatable)")
+    inv_scan.add_argument("--max-messages", type=int, default=500, help="Maximum Gmail messages per query")
+    inv_scan.add_argument("--project", action="append", default=[], help="Jira project key (repeatable)")
+    inv_scan.add_argument("--space", action="append", default=[], help="Confluence space key (repeatable)")
+    inv_scan.add_argument("--dropbox-dir", action="append", default=[], help="Local dropbox directory (repeatable)")
+    inv_scan.add_argument("--dropbox-system", help="Dropbox system label (defaults to the profile's)")
     inv_scan.add_argument("--rclone-remote", help="Override the rclone read-only OAuth remote for Drive")
     inv_scan.add_argument("--full-rescan", action="store_true", help="Ignore the changes cursor and relist everything")
     inv_scan.add_argument(
@@ -952,9 +1069,7 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
                 overlap_seconds=args.overlap_seconds,
                 profile=profile.name,
             )
-            summary["confluence"].extend(
-                _stored_receipt_rows(stored_conf, id_field="page_id", include_version=True)
-            )
+            summary["confluence"].extend(_stored_receipt_rows(stored_conf, id_field="page_id", include_version=True))
 
     registry = load_peer_registry(profile)
     if "collector" in requested and registry.peers:
@@ -1387,9 +1502,7 @@ def run(argv: list[str] | None = None) -> int:
                 for sp in client.list_confluence_spaces(limit=args.limit, allow_spaces=allow_spaces):
                     print(f"{sp.get('key', '-')}\t{sp.get('type', '-')}\t{sp.get('name', '')}")
             elif args.action == "search":
-                for page in client.search_confluence_pages(
-                    args.cql, limit=args.limit, allow_spaces=allow_spaces
-                ):
+                for page in client.search_confluence_pages(args.cql, limit=args.limit, allow_spaces=allow_spaces):
                     ver = (page.get("version") or {}).get("number", "-")
                     sp = (page.get("space") or {}).get("key", "-")
                     print(f"{page.get('id')}\t{sp}\tv{ver}\t{page.get('title', '')}")

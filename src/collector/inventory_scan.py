@@ -300,6 +300,39 @@ def _scan_scope(
     return {**summary, "collection": collection, "drive_id": drive_id}
 
 
+def save_inventory_cursor(
+    cursors: CursorStore,
+    connector: str,
+    scope_key: str,
+    *,
+    profile: str,
+    watermark: str | None = None,
+    page_token: str | None = None,
+    overlap: int = DEFAULT_OVERLAP_SECONDS,
+    metadata: Mapping[str, Any] | None = None,
+) -> ScopeCursor:
+    """Persist an inventory cursor in collector.cursors/v1; the watermark never moves backward."""
+    prior = cursors.get_cursor(connector, scope_key, profile=profile)
+    base = prior or ScopeCursor(profile=profile, connector=connector, scope_key=scope_key)
+    run_ts = utc_now_iso()
+    old = base.watermark_updated_at
+    new = max([w for w in (old, watermark) if w], default=None)
+    return cursors.save_cursor(
+        ScopeCursor.from_dict(
+            {
+                **base.to_dict(),
+                "watermark_updated_at": new,
+                "page_token": page_token if page_token is not None else base.page_token,
+                "last_run_at": run_ts,
+                "overlap_seconds": overlap,
+                "status": "ok",
+                "metadata": {**base.metadata, **(metadata or {})},
+            }
+        ),
+        updated_at=run_ts,
+    )
+
+
 class _NeedsFullScan(Exception):
     pass
 
