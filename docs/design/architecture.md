@@ -156,6 +156,38 @@ with tens of thousands of receipts.
    `receipts/` (missing, extra, and changed rows) without modifying either and
    exits 1 on mismatch.
 
+### Derived Inventory (`index/inventory.sqlite`, `collector.inventory/v1`)
+
+`src/collector/inventory.py` keeps a read-only, metadata-only inventory of upstream files and where
+they live, so operators and agents can see what exists before collecting it. It never holds bytes.
+
+1. **Non-authoritative and rebuildable**: like the lookup catalog it is derived data. It is excluded
+   from backups, and a full scan rebuilds it. Receipts, blobs, and `index/by-upstream/` stay the only
+   source of truth.
+2. **Identity**: an item is `(platform, durable upstream ID)`: Drive `fileId`, Confluence content ID,
+   Jira attachment ID, Gmail message plus attachment ID, or dropbox relative path. A rename or move
+   updates `name`, `path`, and `location` on the same row.
+3. **Unobserved, not deleted**: each scan of a scope is a snapshot row in `scans` with
+   `scan_completeness`. Only a complete full scan marks items it did not see as `unobserved`, and an item
+   stays `observed` while any other scope still sees it. Incremental scans mark only items the upstream
+   change feed removes or moves out of scope. Items return to `observed` when seen again.
+4. **Incremental scans** reuse `collector.cursors/v1` (connector `inventory:<platform>`): Drive keeps its
+   changes `page_token`. A cursor is trusted only after a complete full scan of that scope; an expired
+   token or a lost scope triggers a full scan.
+5. **Google Drive** (`src/collector/connectors/gdrive.py`): Drive v3 over a read-only token, GET only,
+   metadata fields only (no `alt=media`, no export). Scopes are `my-drive`, `shared-with-me`, and
+   `shared-drive` per shared-drive ID. Profiles list allowed collections and drive IDs
+   (`gdrive.collections`, `gdrive.allow_drives`); anything else is refused. Shortcuts record
+   `shortcut_target`; trashed files are kept with `trashed: true`; an unreadable parent folder leaves the
+   item with `path_complete: false` instead of dropping it.
+6. **Peer-reported items**: an item reported through a peer collector keeps its original platform and
+   identity and carries `via` (reporting collector IDs, nearest first). A direct observation always
+   replaces a peer claim, and a peer claim never overwrites a direct one.
+7. **Handling**: items carry the profile's handling floor. An item is CUI when its scan or its joined
+   latest receipt is CUI. Queries hide CUI items unless the caller is an authorized local audience.
+8. **Receipt join**: `collected` is the latest receipt ID for the same `(system, upstream_id)` in the
+   lookup catalog, when one exists.
+
 ### Source-Aware Diffing and Materiality (`collector.diff/v1`)
 
 `src/collector/diff.py` classifies each revision transition (`initial`,

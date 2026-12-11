@@ -16,10 +16,13 @@ from collector.constants import (
     ENV_ATLASSIAN_TOKEN,
     ENV_CONFIG_DIR,
     ENV_CONFLUENCE_BASE,
+    ENV_GDRIVE_BEARER_TOKEN,
+    ENV_GDRIVE_RCLONE_REMOTE,
     ENV_LEGACY_CONFIG_DIRS,
     ENV_MAIL_BEARER_TOKEN,
     ENV_MAIL_RCLONE_REMOTE,
     ENV_MAIL_WEBAPP_URL,
+    GDRIVE_ENV_FILENAMES,
     MAIL_ENV_FILENAMES,
 )
 
@@ -173,5 +176,25 @@ def load_atlassian_config(
         "confluence_base": confluence_base,
         "email": email_addr,
         "token": token,
+        "config_path": str(source_path) if source_path else None,
+    }
+
+
+def load_gdrive_config(
+    *,
+    config_file: Path | str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, str | None]:
+    """Resolve the read-only Google Drive token source (bearer token or rclone remote) from env or gdrive.env."""
+    env = os.environ if environ is None else environ
+    file_vals, source_path = _load_first_matching_file(
+        GDRIVE_ENV_FILENAMES,
+        explicit_file=config_file,
+        require_private_mode=True,
+        environ=env,
+    )
+    return {
+        "bearer_token": _first_set(ENV_GDRIVE_BEARER_TOKEN, env, file_vals),
+        "rclone_remote": _first_set(ENV_GDRIVE_RCLONE_REMOTE, env, file_vals),
         "config_path": str(source_path) if source_path else None,
     }

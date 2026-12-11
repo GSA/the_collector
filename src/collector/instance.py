@@ -27,6 +27,8 @@ from collector.constants import (
     ENV_INSTANCE_ROOT,
     ENV_PROFILE,
     ENV_PROFILES_CONFIG,
+    GDRIVE_COLLECTIONS,
+    GDRIVE_ID_RE,
     INSTANCE_MANIFEST,
     INSTANCE_SCHEMA,
     JIRA_KEY_RE,
@@ -114,6 +116,8 @@ class ProfileConfig:
     dropbox_system: str
     consumers: tuple[ConsumerConfig, ...]
     instance_root: Path | None = None
+    gdrive_collections: tuple[str, ...] = ()
+    gdrive_allow_drives: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -139,6 +143,10 @@ class ProfileConfig:
             "dropbox": {
                 "paths": [str(p) for p in self.dropbox_paths],
                 "system": self.dropbox_system,
+            },
+            "gdrive": {
+                "collections": list(self.gdrive_collections),
+                "allow_drives": list(self.gdrive_allow_drives),
             },
             "consumers": {c.name: c.to_dict() for c in self.consumers},
         }
@@ -688,6 +696,25 @@ def validate_profiles_payload(
         if not dropbox_system:
             raise ConfigError(f"Profile {raw_name!r} dropbox.system must be non-empty")
 
+        # Google Drive inventory scope (fail-closed: nothing is inventoried unless listed)
+        raw_gdrive = spec.get("gdrive") or {}
+        if not isinstance(raw_gdrive, dict):
+            raise ConfigError(f"Profile {raw_name!r} gdrive section must be an object")
+        raw_collections = raw_gdrive.get("collections", [])
+        if not isinstance(raw_collections, list) or not all(c in GDRIVE_COLLECTIONS for c in raw_collections):
+            raise ConfigError(f"Profile {raw_name!r} gdrive.collections must be a list of {list(GDRIVE_COLLECTIONS)}")
+        raw_drives = raw_gdrive.get("allow_drives", [])
+        if not isinstance(raw_drives, list) or not all(
+            isinstance(d, str) and GDRIVE_ID_RE.fullmatch(d.strip()) for d in raw_drives
+        ):
+            raise ConfigError(f"Profile {raw_name!r} gdrive.allow_drives must be a list of shared-drive IDs")
+        gdrive_drives = tuple(dict.fromkeys(d.strip() for d in raw_drives))
+        gdrive_collections = tuple(dict.fromkeys(raw_collections))
+        if "shared-drive" in gdrive_collections and not gdrive_drives:
+            raise ConfigError(f"Profile {raw_name!r} gdrive.collections lists shared-drive but allow_drives is empty")
+        if gdrive_drives and "shared-drive" not in gdrive_collections:
+            gdrive_collections = (*gdrive_collections, "shared-drive")
+
         # Consumers
         raw_consumers = spec.get("consumers") or {}
         if not isinstance(raw_consumers, dict):
@@ -750,6 +777,8 @@ def validate_profiles_payload(
             dropbox_system=dropbox_system,
             consumers=tuple(consumers),
             instance_root=root,
+            gdrive_collections=gdrive_collections,
+            gdrive_allow_drives=gdrive_drives,
         )
 
     default_profile = payload.get("default_profile")

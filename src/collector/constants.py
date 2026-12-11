@@ -27,6 +27,28 @@ BACKUP_MARKER_SCHEMA = "collector.backup-remote/v1"
 BACKUP_MARKER = "collector-backup.json"
 BACKUP_SNAPSHOT_ID_RE = re.compile(r"^snap-[0-9]{6}-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$")
 
+# Derived, rebuildable metadata inventory of upstream files and locations (never content bytes).
+INVENTORY_SCHEMA = "collector.inventory/v1"
+INVENTORY_RELATIVE = "index/inventory.sqlite"
+# Peer-reported items keep their original platform and carry a `via` chain; "collector" is not a platform.
+INVENTORY_PLATFORMS = frozenset({"gdrive", "gmail", "confluence", "jira", "dropbox"})
+INVENTORY_PEER_SCOPE_PREFIX = "collector:"
+INVENTORY_STATES = frozenset({"observed", "unobserved"})
+INVENTORY_DEFAULT_LIMIT = 100
+INVENTORY_MAX_LIMIT = 1000
+INVENTORY_CURSOR_PREFIX = "inventory:"
+
+# Google Drive (read-only inventory; drive.readonly scope or an rclone read-only token).
+GDRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
+GDRIVE_INSTANCE = "https://drive.google.com"
+GDRIVE_COLLECTIONS = ("my-drive", "shared-with-me", "shared-drive")
+GDRIVE_FOLDER_MIME = "application/vnd.google-apps.folder"
+GDRIVE_SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
+GDRIVE_NATIVE_MIME_PREFIX = "application/vnd.google-apps."
+GDRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{5,128}$")
+GDRIVE_COLLECTION_USER = "user"
+GDRIVE_COLLECTION_DRIVE = "drive"
+
 PROFILES_LOCAL_RELATIVE = "config/profiles.local.json"
 PROFILES_EXAMPLE_RELATIVE = "config/profiles.example.json"
 # Gitignored by the existing `config/*.local.json` rule; one registry per profile.
@@ -73,7 +95,11 @@ ENV_CONFLUENCE_BASE = ("COLLECTOR_CONFLUENCE_BASE", "CONFLUENCE_BASE")
 ENV_ATLASSIAN_EMAIL = ("COLLECTOR_ATLASSIAN_EMAIL", "JIRA_EMAIL")
 ENV_ATLASSIAN_TOKEN = ("COLLECTOR_ATLASSIAN_TOKEN", "JIRA_TOKEN")
 
+ENV_GDRIVE_BEARER_TOKEN = ("COLLECTOR_GDRIVE_BEARER_TOKEN",)
+ENV_GDRIVE_RCLONE_REMOTE = ("COLLECTOR_GDRIVE_RCLONE_REMOTE",)
+
 MAIL_ENV_FILENAMES = ("mail.env",)
+GDRIVE_ENV_FILENAMES = ("gdrive.env",)
 ATLASSIAN_ENV_FILENAMES = ("atlassian.env", "jira.env")
 
 # collector.receipt/v1 enum policy: values are only ever added (never renamed, removed, or repurposed).
