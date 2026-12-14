@@ -1064,7 +1064,13 @@ def _run_servicenow(args: argparse.Namespace, profile: ProfileConfig | None, cur
     profile_query = profile.servicenow_query(args.table) if profile is not None else None
     client = _build_servicenow_client(args.config)
     if args.action == "get":
-        row = client.get_record(args.table, args.sys_id, allow_tables=allow_tables, include_drafts=include_drafts)
+        row = client.get_record(
+            args.table,
+            args.sys_id,
+            query=profile_query,
+            allow_tables=allow_tables,
+            include_drafts=include_drafts,
+        )
         print(record_to_markdown(args.table, row, instance=client.base_url), end="")
         return
     query = "^".join(q for q in (profile_query, args.query) if q) or None

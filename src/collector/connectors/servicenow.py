@@ -311,21 +311,20 @@ class ServiceNowClient:
         table: str,
         sys_id: str,
         *,
+        query: str | None = None,
         allow_tables: Sequence[str] | None = None,
         include_drafts: bool = False,
     ) -> dict[str, Any]:
+        """Read one record through the same scope as a scan (profile query, published-only knowledge)."""
         table = self._check_table(table, allow_tables)
         if not SERVICENOW_SYS_ID_RE.fullmatch(sys_id):
             raise ServiceNowError(f"Invalid sys_id: {sys_id!r}")
-        path = self._table_path(table, sys_id)
-        payload = self._json(self._get(path, self._base_params()), path)
-        row = payload.get("result") if isinstance(payload, dict) else None
-        if not isinstance(row, dict) or _scalar(row.get("sys_id")) != sys_id:
-            raise ServiceNowError(f"Unexpected record payload from {path}")
-        draft = _scalar(row.get("workflow_state")) != SERVICENOW_PUBLISHED_STATE
-        if table == "kb_knowledge" and draft and not include_drafts:
-            raise ServiceNowError(f"Knowledge article {sys_id} is not published and the profile excludes drafts")
-        return row
+        scope = self._scope(table, query, include_drafts)
+        state = _ScanState(SERVICENOW_MIN_PAGE_SIZE)
+        rows = self._fetch_page(table, "^".join(p for p in (scope, f"sys_id={sys_id}") if p), state)
+        if len(rows) != 1 or _scalar(rows[0].get("sys_id")) != sys_id:
+            raise ServiceNowError(f"Record {sys_id} is not visible within the configured {table} scope")
+        return rows[0]
 
     def _fetch_page(
         self, table: str, query: str, state: _ScanState
@@ -360,6 +359,7 @@ class ServiceNowClient:
         page_size: int = SERVICENOW_DEFAULT_PAGE_SIZE,
         allow_tables: Sequence[str] | None = None,
         include_drafts: bool = False,
+        is_known: Callable[[Mapping[str, Any]], bool] | None = None,
     ) -> dict[str, Any]:
         """Keyset-scan a table in `(sys_updated_on, sys_id)` order and return rows plus the visibility envelope.
 
@@ -367,6 +367,10 @@ class ServiceNowClient:
         (`sys_updated_on >= T`); rows already seen at the boundary timestamp are skipped. When a boundary
         page adds nothing new (ties wider than a page, or rows hidden by ACLs) the scan moves on with
         `sys_updated_on = T ^ sys_id > last`, then `sys_updated_on > T`, so it always makes progress.
+
+        `limit` bounds the rows the caller still has to fetch: rows for which `is_known` is true (already
+        retained at the same version) are returned but do not count, so the overlap window can never starve a
+        bounded incremental run, and a run cut off inside a tied timestamp resumes from the same watermark.
         """
         table = self._check_table(table, allow_tables)
         scope = self._scope(table, query, include_drafts)
@@ -413,16 +417,23 @@ class ServiceNowClient:
                 if sys_id > max_id_at.get(stamp, ""):
                     max_id_at[stamp] = sys_id
             cur_ts = max(_scalar(r["sys_updated_on"]) for r in new)
-            if limit is not None and len(results) >= limit:
+            if limit is not None and sum(1 for r in results.values() if not (is_known and is_known(r))) >= limit:
                 truncated = True
                 break
             if exhausted:
                 break
 
         ordered = sorted(results.values(), key=lambda r: (_scalar(r["sys_updated_on"]), _scalar(r["sys_id"])))
-        if limit is not None:
-            ordered = ordered[:limit]
         visible = len(results)
+        if limit is not None:
+            counted, cut = 0, len(ordered)
+            for index, row in enumerate(ordered):
+                if not (is_known and is_known(row)):
+                    counted += 1
+                    if counted == limit:
+                        cut = index + 1
+                        break
+            ordered = ordered[:cut]
         envelope: dict[str, Any] = {
             "acl_check": "x-total-count",
             "expected_count": state.expected_total,
@@ -432,14 +443,13 @@ class ServiceNowClient:
             "final_page_size": state.page_size,
         }
         reason: str | None = None
-        if not truncated:
-            if state.expected_total is None:
-                reason = "total_count_unavailable: cannot confirm that no rows were hidden by ACLs"
-            elif visible < state.expected_total:
-                reason = (
-                    f"acl_row_drop_suspected: {state.expected_total - visible} of {state.expected_total} "
-                    "matching rows were not visible to the account"
-                )
+        if state.expected_total is None:
+            reason = "total_count_unavailable: cannot confirm that no rows were hidden by ACLs"
+        elif not truncated and visible < state.expected_total:
+            reason = (
+                f"acl_row_drop_suspected: {state.expected_total - visible} of {state.expected_total} "
+                "matching rows were not visible to the account"
+            )
         envelope["complete"] = reason is None
         if reason is not None:
             envelope["reason"] = reason
@@ -488,8 +498,25 @@ class ServiceNowClient:
         scope_query = self._scope(table, query, include_drafts)
         scope_key = build_scope_key(SERVICENOW_CONNECTOR, instance=self.base_url, table=table, query=scope_query)
 
+        def known(row: Mapping[str, Any]) -> StoredReceipt | None:
+            """Same sys_mod_count + sys_updated_on already retained (same handling floor): no new receipt."""
+            return preflight_upstream_version(
+                bucket,
+                connector=SERVICENOW_CONNECTOR,
+                system=SERVICENOW_CONNECTOR,
+                instance=self.base_url,
+                upstream_id=f"{table}/{_scalar(row['sys_id'])}",
+                upstream_version=servicenow_upstream_version_for(row),
+                explicit_cui=explicit_cui,
+                explicit_markings=markings,
+                source_scope=source_scope,
+            )
+
         if wanted:
-            rows = [self.get_record(table, s, allow_tables=allow_tables, include_drafts=include_drafts) for s in wanted]
+            rows = [
+                self.get_record(table, s, query=query, allow_tables=allow_tables, include_drafts=include_drafts)
+                for s in wanted
+            ]
             envelope: dict[str, Any] = {"acl_check": "direct-get", "complete": True, "visible_count": len(rows)}
         else:
             prior = store.get_cursor(SERVICENOW_CONNECTOR, scope_key, profile=profile) if use_incremental else None
@@ -506,6 +533,7 @@ class ServiceNowClient:
                 page_size=page_size,
                 allow_tables=allow_tables,
                 include_drafts=include_drafts,
+                is_known=lambda row: known(row) is not None,
             )
             rows, envelope = scanned["rows"], scanned["envelope"]
 
@@ -513,18 +541,7 @@ class ServiceNowClient:
         stored: list[StoredReceipt] = []
         for row in rows:
             if completeness == "complete":
-                # Same sys_mod_count + sys_updated_on already retained (same handling floor): no new receipt.
-                hit = preflight_upstream_version(
-                    bucket,
-                    connector=SERVICENOW_CONNECTOR,
-                    system=SERVICENOW_CONNECTOR,
-                    instance=self.base_url,
-                    upstream_id=f"{table}/{_scalar(row['sys_id'])}",
-                    upstream_version=servicenow_upstream_version_for(row),
-                    explicit_cui=explicit_cui,
-                    explicit_markings=markings,
-                    source_scope=source_scope,
-                )
+                hit = known(row)
                 if hit is not None:
                     stored.append(hit)
                     continue

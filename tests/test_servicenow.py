@@ -123,7 +123,7 @@ class ServiceNowScanTests(unittest.TestCase):
         self.assertTrue(all("workflow_state=published" in q for q in fake.queries))
         with_drafts = client.scan("kb_knowledge", allow_tables=["kb_knowledge"], include_drafts=True)["rows"]
         self.assertEqual(len(with_drafts), 2)
-        with self.assertRaisesRegex(ServiceNowError, "not published"):
+        with self.assertRaisesRegex(ServiceNowError, "not visible"):
             client.get_record("kb_knowledge", sid(2), allow_tables=["kb_knowledge"])
 
     def test_non_utc_or_missing_timestamps_are_refused(self) -> None:
@@ -212,6 +212,60 @@ class ServiceNowCollectTests(unittest.TestCase):
         self.assertIn("sys_updated_on>=2026-03-01 09:55:03", fake.queries[0], "watermark minus the 300 s overlap")
         self.assertEqual(sorted(s.created for s in stored), [False, False, False, True][-len(stored) :])
         self.assertEqual(sum(1 for s in stored if s.created), 1)
+
+    def test_bounded_incremental_runs_drain_a_tie_wider_than_the_limit(self) -> None:
+        rows = [make_incident(i, "2026-03-01 10:00:00") for i in range(1, 8)]
+        fake = FakeServiceNow({"incident": rows})
+        client = _client(fake)
+        store = CursorStore(self.bucket)
+        seen: set[str] = set()
+        for _ in range(10):
+            stored = client.collect_table(
+                self.bucket,
+                "incident",
+                allow_tables=["incident"],
+                incremental=True,
+                cursor_store=store,
+                profile="p",
+                limit=3,
+                page_size=10,
+            )
+            seen.update(s.receipt["origin"]["upstream_id"] for s in stored)
+            if len(seen) == 7:
+                break
+        self.assertEqual(len(seen), 7, "every tied record is eventually collected")
+
+    def test_bounded_scan_without_total_count_is_partial_and_holds_the_cursor(self) -> None:
+        rows = [make_incident(i, f"2026-03-01 10:00:0{i}") for i in range(1, 6)]
+        fake = FakeServiceNow({"incident": rows})
+        fake.omit_total = True
+        store = CursorStore(self.bucket)
+        stored = _client(fake).collect_table(
+            self.bucket,
+            "incident",
+            allow_tables=["incident"],
+            incremental=True,
+            cursor_store=store,
+            profile="p",
+            limit=2,
+        )
+        self.assertEqual(len(stored), 2)
+        self.assertEqual({s.receipt["scan_completeness"] for s in stored}, {"partial"})
+        self.assertIsNone(next(iter(store.load().values())).watermark_updated_at)
+
+    def test_direct_reads_apply_the_profile_query_scope(self) -> None:
+        low = make_incident(1, "2026-03-01 10:00:00", priority="1")
+        high = make_incident(2, "2026-03-01 10:00:01", priority="3")
+        fake = FakeServiceNow({"incident": [low, high]})
+        client = _client(fake)
+        self.assertEqual(client.get_record("incident", sid(1), query="priority<=2")["sys_id"], sid(1))
+        with self.assertRaisesRegex(ServiceNowError, "not visible within the configured incident scope"):
+            client.get_record("incident", sid(2), query="priority<=2")
+        with self.assertRaisesRegex(ServiceNowError, "not visible"):
+            client.collect_table(
+                self.bucket, "incident", sys_ids=[sid(2)], query="priority<=2", allow_tables=["incident"]
+            )
+        self.assertEqual(client.get_record("incident", sid(2))["sys_id"], sid(2))
 
     def test_kb_article_records_version_and_clean_markdown(self) -> None:
         fake = FakeServiceNow({"kb_knowledge": [make_kb(1, "2026-03-01 10:00:00", version="2.1")]})

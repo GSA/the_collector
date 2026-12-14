@@ -157,6 +157,14 @@ class ServiceNowCliTests(unittest.TestCase):
         self.assertIn("not in allowed ServiceNow tables", err)
         self.assertEqual(self.fake.requests, [])
         self.call(["servicenow", "search", "incident", "--query", "state=2", *base])
+        # Direct reads honor the profile query too: incident 1 has priority 3, outside priority<=2 scope.
+        scoped = _payload({"allow_tables": ["incident"], "queries": {"incident": "priority<=2"}})
+        manifest.write_text(json.dumps(scoped), encoding="utf-8")
+        self.assertIn("not visible", self.call(["servicenow", "get", "incident", sid(1), *base], expect=1))
+        self.assertIn(
+            "not visible",
+            self.call(["servicenow", "collect", "incident", "--sys-id", sid(1), *base], expect=1),
+        )
         self.assertTrue(self.fake.queries[0].startswith("priority<=2^state=2^"), self.fake.queries[0])
 
     def test_sync_collects_each_allowed_table_with_profile_scope(self) -> None:
