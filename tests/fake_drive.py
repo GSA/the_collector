@@ -38,6 +38,10 @@ class FakeDrive:
         self.fail_list_after: int | None = None
         self.bad_tokens: set[str] = set()
         self.denied: set[str] = set()
+        self.contents: dict[str, bytes] = {}
+        self.exports: dict[tuple[str, str], bytes] = {}
+        self.export_denied: set[str] = set()
+        self.media_hook: Any = None
 
     # -- mutation helpers (simulate upstream activity) --
     def put(self, m: dict[str, Any]) -> None:
@@ -66,6 +70,10 @@ class FakeDrive:
         path = parsed.path.removeprefix("/drive/v3")
         if path == "/files":
             return self._list(qs)
+        if path.startswith("/files/") and path.endswith("/export"):
+            return self._export(path.split("/")[2], qs)
+        if path.startswith("/files/") and qs.get("alt") == "media":
+            return self._media(path.split("/")[2])
         if path.startswith("/files/"):
             fid = path.split("/")[2]
             if fid in self.denied or fid not in self.files:
@@ -84,10 +92,36 @@ class FakeDrive:
             return self._changes(qs)
         return self._http(404, "unknown route")
 
+    def _media(self, fid: str) -> bytes:
+        if fid in self.denied or fid not in self.files:
+            return self._http(404 if fid not in self.denied else 403, "not found")
+        if self.media_hook:
+            self.media_hook(fid)
+        return self.contents[fid]
+
+    def _export(self, fid: str, qs: dict[str, str]) -> bytes:
+        if fid in self.export_denied:
+            return self._http(403, "exportSizeLimitExceeded")
+        if fid in self.denied or fid not in self.files:
+            return self._http(404, "not found")
+        if self.media_hook:
+            self.media_hook(fid)
+        if (fid, qs["mimeType"]) not in self.exports:
+            return self._http(404, "no such export")
+        return self.exports[(fid, qs["mimeType"])]
+
     def _http(self, code: int, body: str) -> bytes:
         raise urllib.error.HTTPError("https://x", code, body, {}, __import__("io").BytesIO(body.encode()))  # type: ignore[arg-type]
 
     def _matches(self, m: dict[str, Any], qs: dict[str, str]) -> bool:
+        q = qs.get("q", "")
+        if " in parents" in q:
+            parent = q.split("'")[1]
+            if parent in self.denied:
+                self._http(403, "forbidden")
+            if parent not in (m.get("parents") or []):
+                return False
+            return not ("trashed = false" in q and m.get("trashed"))
         if qs.get("corpora") == "drive":
             return m.get("driveId") == qs["driveId"]
         if m.get("driveId"):

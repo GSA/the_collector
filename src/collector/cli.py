@@ -40,12 +40,14 @@ from collector.connectors.email import (
     save_mail_setup,
 )
 from collector.connectors.gdrive import DriveClient, DriveError
+from collector.connectors.gdrive_collect import collect_gdrive
 from collector.constants import (
     APP_VERSION,
     DEFAULT_OVERLAP_SECONDS,
     ENV_DEFAULT_BUCKET,
     ENV_PROFILE,
     GDRIVE_COLLECTIONS,
+    GDRIVE_DEFAULT_COLLECT_LIMIT,
     INVENTORY_DEFAULT_LIMIT,
     INVENTORY_PLATFORMS,
     INVENTORY_STATES,
@@ -338,6 +340,11 @@ def _build_gdrive_client(config_file: str | None, rclone_remote_override: str | 
     return DriveClient(token_provider=token_fn)
 
 
+def _gdrive_allowed_roots(profile: ProfileConfig | None) -> list[str] | None:
+    """Roots a profile may collect: exactly its `gdrive.collect_roots` (None when no profile is active)."""
+    return list(profile.gdrive_collect_roots) if profile is not None else None
+
+
 def _add_inventory_filters(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--platform", choices=sorted(INVENTORY_PLATFORMS), help="Filter by platform")
     parser.add_argument("--collection", help="Filter by collection (for example my-drive, shared-with-me)")
@@ -467,14 +474,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument(
         "--connector",
         action="append",
-        choices=("dropbox", "email", "jira", "confluence", "collector"),
+        choices=("dropbox", "email", "jira", "confluence", "gdrive", "collector"),
         default=[],
         dest="connectors",
         help="Restrict sync to specific connector(s) (repeatable)",
     )
     p_sync.add_argument("--config", help="Optional path to atlassian.env (mode 0600)")
     p_sync.add_argument("--mail-config", help="Optional path to mail.env (mode 0600)")
-    p_sync.add_argument("--rclone-remote", help="Override rclone OAuth remote name for Gmail")
+    p_sync.add_argument("--gdrive-config", help="Optional path to gdrive.env (mode 0600)")
+    p_sync.add_argument("--rclone-remote", help="Override rclone OAuth remote name for Gmail and Drive")
     p_sync.add_argument("--max", type=int, default=50, dest="limit", help="Maximum items per remote scope")
     p_sync.add_argument("--no-attachments", action="store_true", help="Skip attachment downloads")
     p_sync.add_argument(
@@ -674,6 +682,32 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_collection_args(d_scan, with_no_attachments=False)
 
+    # --- gdrive ---
+    p_gdrive = sub.add_parser("gdrive", help="Read-only Google Drive collection (folders and shared drives)")
+    _add_profile_args(p_gdrive)
+    g_sub = p_gdrive.add_subparsers(dest="action", required=True)
+    g_collect = g_sub.add_parser(
+        "collect", help="Collect files under approved folders or shared drives into the bucket"
+    )
+    g_collect.add_argument(
+        "--folder", action="append", default=[], dest="roots", help="Drive folder ID (repeatable)"
+    )
+    g_collect.add_argument(
+        "--drive-id", action="append", default=[], dest="roots", help="Shared-drive ID (repeatable)"
+    )
+    g_collect.add_argument(
+        "--max",
+        type=int,
+        default=GDRIVE_DEFAULT_COLLECT_LIMIT,
+        dest="limit",
+        help=f"Maximum files per run (default: {GDRIVE_DEFAULT_COLLECT_LIMIT})",
+    )
+    g_collect.add_argument("--gdrive-config", help="Optional path to gdrive.env (mode 0600)")
+    g_collect.add_argument("--rclone-remote", help="Override the rclone read-only OAuth remote for Drive")
+    _add_bucket_arg(g_collect)
+    _add_profile_args(g_collect)
+    _add_handling_args(g_collect)
+
     # --- email ---
     p_email = sub.add_parser("email", help="Read-only Gmail web app and .eml file connector")
     p_email.add_argument("--config", help="Optional path to mail.env (mode 0600)")
@@ -854,7 +888,7 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
     bucket = CollectorBucket(profile.bucket_dir)
     bucket.initialize()
 
-    requested = set(args.connectors or ("dropbox", "email", "jira", "confluence", "collector"))
+    requested = set(args.connectors or ("dropbox", "email", "jira", "confluence", "gdrive", "collector"))
     cui, markings, source_scope = merge_handling_floor(profile)
     include_attachments = not args.no_attachments
 
@@ -866,6 +900,7 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
         "email": [],
         "jira": [],
         "confluence": [],
+        "gdrive": [],
         "collector": [],
         "exports": [],
     }
@@ -955,6 +990,19 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
             summary["confluence"].extend(
                 _stored_receipt_rows(stored_conf, id_field="page_id", include_version=True)
             )
+
+    if "gdrive" in requested and profile.gdrive_collect_roots:
+        drive_client = _build_gdrive_client(args.gdrive_config, args.rclone_remote)
+        summary["gdrive"].append(
+            collect_gdrive(
+                bucket,
+                drive_client,
+                roots=profile.gdrive_collect_roots,
+                allowed_roots=_gdrive_allowed_roots(profile),
+                handling={"cui": cui, "markings": markings, "source_scope": source_scope},
+                limit=args.limit,
+            )
+        )
 
     registry = load_peer_registry(profile)
     if "collector" in requested and registry.peers:
@@ -1231,6 +1279,22 @@ def run(argv: list[str] | None = None) -> int:
             )
             _print_json(summary)
             return 0
+
+        if args.domain == "gdrive":
+            bucket = _resolve_bucket(args.bucket, profile=active_profile)
+            cui, markings, source_scope = merge_handling_floor(
+                active_profile, explicit_cui=args.cui, explicit_markings=args.marking
+            )
+            report = collect_gdrive(
+                bucket,
+                _build_gdrive_client(args.gdrive_config, args.rclone_remote),
+                roots=args.roots,
+                allowed_roots=_gdrive_allowed_roots(active_profile),
+                handling={"cui": cui, "markings": markings, "source_scope": source_scope},
+                limit=args.limit,
+            )
+            _print_json(report)
+            return 0 if report["scan_completeness"] == "complete" else 1
 
         if args.domain == "email":
             rclone_remote = getattr(args, "sub_rclone_remote", None) or args.rclone_remote

@@ -9,7 +9,7 @@
   hostnames, or config directories across modules.
 - Preserve strict separation of authority across the four-product Medallion architecture:
   - `the_collector` (Bronze) handles read-only external source collection
-    (Gmail/EML, Jira, Confluence, local dropbox, and planned Google Drive /
+    (Gmail/EML, Jira, Confluence, local dropbox, Google Drive, and planned
     ServiceNow), immutable SHA-256 blob storage, `collector.receipt/v1` +
     `collector.diff/v1` provenance, derived rebuildable lookup indexes, and
     deterministic staging exports (`.librarian-drop`, cohort inboxes,
