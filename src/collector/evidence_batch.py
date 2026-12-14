@@ -182,8 +182,35 @@ def export_evidence_batch(
     """Stage a deterministic `collector.batch/v1` manifest and its blobs for one profile and consumer.
 
     The window defaults to `[acked_seq + 1, latest seq]` for `consumer`. Re-staging the same window yields a
-    byte-identical manifest. Consumer state is only read, never written.
+    byte-identical manifest. Consumer state is only read, never written. The whole stage runs under the bucket
+    lock, so concurrent stagings to one destination cannot prune each other's blobs.
     """
+    with bucket.lock():
+        return _export_evidence_batch_locked(
+            bucket,
+            out_dir,
+            profile=profile,
+            consumer=consumer,
+            from_seq=from_seq,
+            to_seq=to_seq,
+            connector=connector,
+            system=system,
+            enforce_private=enforce_private,
+        )
+
+
+def _export_evidence_batch_locked(
+    bucket: CollectorBucket,
+    out_dir: Path | str,
+    *,
+    profile: ProfileConfig,
+    consumer: str,
+    from_seq: int | None = None,
+    to_seq: int | None = None,
+    connector: str | None = None,
+    system: str | None = None,
+    enforce_private: bool = True,
+) -> dict[str, Any]:
     consumer = validate_consumer_name(consumer)
     _assert_bucket_matches_profile(bucket, profile)
     dest_path = assert_safe_storage_path(out_dir)

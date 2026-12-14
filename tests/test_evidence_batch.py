@@ -298,6 +298,35 @@ class EvidenceBatchTests(unittest.TestCase):
             self._stage()
         self.assertFalse((self.profile.outbox_dir / "batch").exists())
 
+    def test_concurrent_stagings_to_one_destination_keep_the_published_blobs(self) -> None:
+        import threading
+
+        self._ticket("2026-12-09T09:00:00.000+0000")
+        self._cmdb("1@2026-12-09T08:00:00Z")
+        dest = self.profile.outbox_dir / "shared"
+        errors: list[BaseException] = []
+
+        def worker(window: tuple[int, int]) -> None:
+            try:
+                bucket = CollectorBucket(self.profile.bucket_dir)
+                for _ in range(15):
+                    export_evidence_batch(
+                        bucket, dest, profile=self.profile, consumer=CONSUMER, from_seq=window[0], to_seq=window[1]
+                    )
+            except BaseException as exc:  # noqa: BLE001 - surfaced after join
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(w,)) for w in ((1, 1), (2, 2))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        manifest = json.loads((dest / "batch.json").read_text(encoding="utf-8"))
+        for event in manifest["events"]:
+            for entry in event["files"]:
+                self.assertEqual(hashlib.sha256((dest / entry["path"]).read_bytes()).hexdigest(), entry["sha256"])
+
     def test_profile_mismatch_fails_closed(self) -> None:
         self._ticket("2026-12-09T09:00:00.000+0000")
         beta = resolve_profile("beta", instance_root=self.root)
