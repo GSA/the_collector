@@ -110,10 +110,12 @@ class EvidenceBatchTests(unittest.TestCase):
         )
 
     def _stage(self, name: str = "batch", **kwargs: Any) -> dict[str, Any]:
-        return export_evidence_batch(self.bucket, self.root / name, profile=self.profile, consumer=CONSUMER, **kwargs)
+        return export_evidence_batch(
+            self.bucket, self.profile.outbox_dir / name, profile=self.profile, consumer=CONSUMER, **kwargs
+        )
 
     def _manifest(self, name: str = "batch") -> dict[str, Any]:
-        return json.loads((self.root / name / "batch.json").read_text(encoding="utf-8"))
+        return json.loads((self.profile.outbox_dir / name / "batch.json").read_text(encoding="utf-8"))
 
     def test_batch_carries_every_revision_with_digests_and_correction_chain(self) -> None:
         v1 = self._ticket("2026-12-09T09:00:00.000+0000")
@@ -146,7 +148,7 @@ class EvidenceBatchTests(unittest.TestCase):
         self.assertEqual(roles, {"artifact", "rendition:structured-record"})
         for event in events:
             for entry in event["files"]:
-                staged = self.root / "batch" / entry["path"]
+                staged = self.profile.outbox_dir / "batch" / entry["path"]
                 self.assertEqual(hashlib.sha256(staged.read_bytes()).hexdigest(), entry["sha256"])
         self.assertEqual(cmdb.receipt["receipt_id"], events[3]["receipt_id"])
 
@@ -154,12 +156,12 @@ class EvidenceBatchTests(unittest.TestCase):
         self._ticket("2026-12-09T09:00:00.000+0000")
         self._ticket("2026-12-09T09:30:00.000+0000", classification="trivial", status="Blocked")
         first = self._stage("one")
-        manifest_one = (self.root / "one" / "batch.json").read_bytes()
+        manifest_one = (self.profile.outbox_dir / "one" / "batch.json").read_bytes()
         self.assertFalse((self.bucket.consumers_dir / f"{CONSUMER}.json").exists())
         again = self._stage("one")
         other = self._stage("two")
-        self.assertEqual((self.root / "one" / "batch.json").read_bytes(), manifest_one)
-        self.assertEqual((self.root / "two" / "batch.json").read_bytes(), manifest_one)
+        self.assertEqual((self.profile.outbox_dir / "one" / "batch.json").read_bytes(), manifest_one)
+        self.assertEqual((self.profile.outbox_dir / "two" / "batch.json").read_bytes(), manifest_one)
         self.assertEqual(first["batch_id"], again["batch_id"])
         self.assertEqual(first["batch_id"], other["batch_id"])
         self.assertEqual(load_consumer_state(self.bucket, CONSUMER)["acked_seq"], 0)
@@ -180,13 +182,14 @@ class EvidenceBatchTests(unittest.TestCase):
         replay = self._stage("replay", from_seq=1, to_seq=2)
         self.assertEqual(replay["batch_id"], first["batch_id"])
         self.assertEqual(
-            (self.root / "replay" / "batch.json").read_bytes(), (self.root / "batch" / "batch.json").read_bytes()
+            (self.profile.outbox_dir / "replay" / "batch.json").read_bytes(),
+            (self.profile.outbox_dir / "batch" / "batch.json").read_bytes(),
         )
         # Fully caught up: nothing to stage and no manifest written.
         ack_consumer(self.bucket, CONSUMER, 3)
         idle = self._stage("idle")
         self.assertFalse(idle["staged"])
-        self.assertFalse((self.root / "idle").exists())
+        self.assertFalse((self.profile.outbox_dir / "idle").exists())
 
     def test_window_validation(self) -> None:
         self._ticket("2026-12-09T09:00:00.000+0000")
@@ -201,10 +204,10 @@ class EvidenceBatchTests(unittest.TestCase):
             self._stage(from_seq=2, to_seq=1)
 
     def _assert_fails_closed_keeping_prior_batch(self, pattern: str, **kwargs: Any) -> None:
-        before = (self.root / "batch" / "batch.json").read_bytes()
+        before = (self.profile.outbox_dir / "batch" / "batch.json").read_bytes()
         with self.assertRaisesRegex(BucketError, pattern):
             self._stage(**kwargs)
-        self.assertEqual((self.root / "batch" / "batch.json").read_bytes(), before)
+        self.assertEqual((self.profile.outbox_dir / "batch" / "batch.json").read_bytes(), before)
 
     def test_missing_and_tampered_blobs_fail_closed(self) -> None:
         self._ticket("2026-12-09T09:00:00.000+0000")
@@ -223,7 +226,7 @@ class EvidenceBatchTests(unittest.TestCase):
     def test_tampered_staged_copy_is_repaired_on_restage(self) -> None:
         self._ticket("2026-12-09T09:00:00.000+0000")
         self._stage()
-        staged = next(p for p in sorted((self.root / "batch" / "blobs").rglob("*")) if p.is_file())
+        staged = next(p for p in sorted((self.profile.outbox_dir / "batch" / "blobs").rglob("*")) if p.is_file())
         good = staged.read_bytes()
         staged.write_bytes(b"tampered")
         self._stage()
@@ -256,12 +259,51 @@ class EvidenceBatchTests(unittest.TestCase):
         self.profile = resolve_profile("alpha", instance_root=self.root)
         self.assertTrue(self._stage()["staged"])
 
+    def test_destination_must_be_inside_outbox_and_outside_bucket(self) -> None:
+        self._ticket("2026-12-09T09:00:00.000+0000")
+        self._cmdb("1@2026-12-09T08:00:00Z")
+        blobs = sorted(p for p in self.bucket.root.rglob("*") if p.is_file() and "blobs" in p.parts)
+        for bad in (self.bucket.root, self.bucket.root / "blobs", self.root / "elsewhere"):
+            with self.assertRaisesRegex(BatchError, "outbox_dir|overlap"):
+                export_evidence_batch(self.bucket, bad, profile=self.profile, consumer=CONSUMER, to_seq=1)
+        self.assertEqual(blobs, sorted(p for p in self.bucket.root.rglob("*") if p.is_file() and "blobs" in p.parts))
+        self.assertFalse((self.root / "elsewhere").exists())
+
+    def test_altered_feed_event_disagreeing_with_receipt_fails_closed(self) -> None:
+        self._ticket("2026-12-09T09:00:00.000+0000")
+        self._stage()
+        before = (self.profile.outbox_dir / "batch" / "batch.json").read_bytes()
+        feed = self.bucket.changes_path
+        original = feed.read_text(encoding="utf-8")
+        for old, new in (
+            ("2026-12-09T09:00:00.000+0000", "2026-12-09T09:59:00.000+0000"),
+            ("https://synthetic.example.test/browse/SYN-1", "https://synthetic.example.test/browse/SYN-2"),
+        ):
+            feed.write_text(original.replace(old, new), encoding="utf-8")
+            with self.assertRaisesRegex(BatchError, "does not match receipt"):
+                self._stage()
+            self.assertEqual((self.profile.outbox_dir / "batch" / "batch.json").read_bytes(), before)
+        feed.write_text(original, encoding="utf-8")
+        self.assertTrue(self._stage()["staged"])
+
+    def test_inconsistent_byte_length_on_deduplicated_blob_fails_closed(self) -> None:
+        stored = self._ticket("2026-12-09T09:00:00.000+0000")
+        receipt_path = self.bucket.receipts_dir / f"{stored.receipt['receipt_id']}.json"
+        doc = json.loads(receipt_path.read_text(encoding="utf-8"))
+        # Make the rendition share the artifact's digest, then misstate only the artifact's length.
+        doc["renditions"][0] = {**doc["artifact"], "role": "normalized-ticket"}
+        doc["artifact"]["byte_length"] += 1
+        receipt_path.write_text(json.dumps(doc), encoding="utf-8")
+        with self.assertRaisesRegex(BucketError, "Integrity mismatch"):
+            self._stage()
+        self.assertFalse((self.profile.outbox_dir / "batch").exists())
+
     def test_profile_mismatch_fails_closed(self) -> None:
         self._ticket("2026-12-09T09:00:00.000+0000")
         beta = resolve_profile("beta", instance_root=self.root)
         with self.assertRaisesRegex(BatchError, "does not belong to profile"):
-            export_evidence_batch(self.bucket, self.root / "wrong", profile=beta, consumer=CONSUMER)
-        self.assertFalse((self.root / "wrong").exists())
+            export_evidence_batch(self.bucket, self.profile.outbox_dir / "wrong", profile=beta, consumer=CONSUMER)
+        self.assertFalse((self.profile.outbox_dir / "wrong").exists())
 
         # A bucket whose published manifest names a different profile is refused too.
         (self.bucket.root / "index").mkdir(parents=True, exist_ok=True)
@@ -282,15 +324,15 @@ class EvidenceBatchTests(unittest.TestCase):
         self._stage(connector="servicenow")
         self.assertEqual([e["origin"]["connector"] for e in self._manifest()["events"]], ["servicenow"])
         with self.assertRaisesRegex(BucketError, "Invalid consumer"):
-            export_evidence_batch(self.bucket, self.root / "bad", profile=self.profile, consumer="../x")
+            export_evidence_batch(self.bucket, self.profile.outbox_dir / "bad", profile=self.profile, consumer="../x")
 
     def test_restage_prunes_blobs_no_longer_referenced(self) -> None:
         self._ticket("2026-12-09T09:00:00.000+0000")
         self._cmdb("1@2026-12-09T08:00:00Z")
         self._stage()
-        both = sum(1 for p in (self.root / "batch" / "blobs").rglob("*") if p.is_file())
+        both = sum(1 for p in (self.profile.outbox_dir / "batch" / "blobs").rglob("*") if p.is_file())
         res = self._stage(connector="servicenow")
-        left = sum(1 for p in (self.root / "batch" / "blobs").rglob("*") if p.is_file())
+        left = sum(1 for p in (self.profile.outbox_dir / "batch" / "blobs").rglob("*") if p.is_file())
         self.assertLess(left, both)
         self.assertEqual(res["pruned_blobs"], both - left)
 

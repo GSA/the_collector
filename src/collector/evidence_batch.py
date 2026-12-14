@@ -89,6 +89,25 @@ def _assert_bucket_matches_profile(bucket: CollectorBucket, profile: ProfileConf
             )
 
 
+def _assert_event_matches_receipt(event: Mapping[str, Any], receipt: Mapping[str, Any]) -> None:
+    origin = receipt["origin"]
+    projected = {key: origin[key] for key in event["origin"]}
+    if (
+        receipt["receipt_id"] != event["receipt_id"]
+        or receipt_upstream_key(receipt) != event["upstream_key"]
+        or receipt["observed_at"] != event["observed_at"]
+        or origin["upstream_version"] != event["upstream_version"]
+        or projected != event["origin"]
+    ):
+        raise BatchError(f"Change event seq {event['seq']} does not match receipt {event['receipt_id']}")
+
+
+def _assert_destination_outside_bucket(dest: Path, bucket: CollectorBucket) -> None:
+    root = bucket.root
+    if dest == root or root in dest.parents or dest in root.parents:
+        raise BatchError(f"Batch destination {dest} must not overlap the bucket {root}")
+
+
 def _file_entry(role: str, ref: Mapping[str, Any], extra: Mapping[str, Any] | None = None) -> dict[str, Any]:
     retained = blob_is_retained(ref)
     entry: dict[str, Any] = {
@@ -167,6 +186,10 @@ def export_evidence_batch(
     """
     consumer = validate_consumer_name(consumer)
     _assert_bucket_matches_profile(bucket, profile)
+    dest_path = assert_safe_storage_path(out_dir)
+    if dest_path != profile.outbox_dir and profile.outbox_dir not in dest_path.parents:
+        raise BatchError(f"Batch destination {dest_path} must reside inside profile outbox_dir ({profile.outbox_dir})")
+    _assert_destination_outside_bucket(dest_path, bucket)
 
     # Snapshot the feed once so events arriving mid-run stay pending for the next batch.
     events = read_all_changes(bucket)
@@ -184,6 +207,7 @@ def export_evidence_batch(
     window = [ev for ev in events if start <= ev["seq"] <= end]
 
     manifest_events: list[dict[str, Any]] = []
+    refs_to_verify: dict[tuple[str, int], Mapping[str, Any]] = {}
     to_stage: dict[str, Mapping[str, Any]] = {}
     batch_complete = True
     for ev in window:
@@ -192,12 +216,12 @@ def export_evidence_batch(
         if system is not None and ev["origin"]["system"] != system:
             continue
         receipt = bucket.get_receipt(ev["receipt_id"])
-        if receipt_upstream_key(receipt) != ev["upstream_key"] or receipt["observed_at"] != ev["observed_at"]:
-            raise BatchError(f"Change event seq {ev['seq']} does not match receipt {ev['receipt_id']}")
+        _assert_event_matches_receipt(ev, receipt)
         _assert_within_floor(profile.handling, receipt["handling"], receipt_id=receipt["receipt_id"])
         files, refs = _receipt_files(receipt)
         for ref in refs:
-            to_stage[ref["sha256"]] = ref
+            refs_to_verify[(ref["sha256"], ref["byte_length"])] = ref
+            to_stage.setdefault(ref["sha256"], ref)
         if receipt["scan_completeness"] != "complete":
             batch_complete = False
         manifest_events.append(
@@ -223,8 +247,10 @@ def export_evidence_batch(
 
     # Verify every retained blob (existence, length, SHA-256) before the output directory changes.
     blob_bytes_total = 0
+    for ref in refs_to_verify.values():
+        bucket.read_blob(dict(ref))
     for ref in to_stage.values():
-        blob_bytes_total += len(bucket.read_blob(dict(ref)))
+        blob_bytes_total += ref["byte_length"]
 
     body: dict[str, Any] = {
         "schema": BATCH_SCHEMA,
