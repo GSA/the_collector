@@ -62,6 +62,10 @@
         ],
         "allow_drives": [
           "0ASyntheticDriveA1"
+        ],
+        "collect_roots": [
+          "1SyntheticFolderId",
+          "0ASyntheticDriveA1"
         ]
       }
     },

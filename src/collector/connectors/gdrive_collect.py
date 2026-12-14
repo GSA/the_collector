@@ -1,0 +1,427 @@
+"""Collect Google Drive files into the bucket (read-only: folder traversal, binary download, native export).
+
+Scope is explicit: callers pass root folder or shared-drive IDs, and the traversal never leaves those roots.
+Each file becomes one `collector.receipt/v1` receipt keyed on the durable Drive file ID. Binary files keep their
+exact bytes; Google Docs, Sheets and Slides are exported to an explicit Office MIME type (plus a plain-text
+companion where Drive offers one). Unchanged items are recognized from their upstream version before any bytes
+are fetched, and nothing here ever writes to, moves, or deletes anything in Drive.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import mimetypes
+from collections.abc import Iterable, Mapping, Sequence
+from pathlib import PurePosixPath
+from typing import Any
+
+from collector.bucket import CollectorBucket, RenditionInput, StoredReceipt, canonical_json_bytes, write_private_bytes
+from collector.connectors.gdrive import DriveClient, DriveError, is_folder, is_shortcut
+from collector.constants import (
+    GDRIVE_DEFAULT_COLLECT_LIMIT,
+    GDRIVE_ID_RE,
+    GDRIVE_INSTANCE,
+    GDRIVE_MAX_DOWNLOAD_BYTES,
+    GDRIVE_MAX_FOLDER_DEPTH,
+    GDRIVE_NATIVE_EXPORTS,
+    GDRIVE_NATIVE_MIME_PREFIX,
+    GDRIVE_OBSERVED_FILENAME,
+    GDRIVE_OBSERVED_SCHEMA,
+    GDRIVE_TEXT_EXPORT_MIME,
+    GDRIVE_TEXT_EXPORTS,
+)
+from collector.cursors import preflight_upstream_version
+from collector.handling import detect_handling, guess_mime, sanitize_filename
+from collector.versions import VersionError, gdrive_binary_upstream_version, gdrive_native_upstream_version
+
+_LOST_STATUSES = {403, 404}
+
+
+class DriveCollectError(DriveError):
+    """Raised when a collection request is invalid or a root cannot be read."""
+
+
+def validate_collect_roots(roots: Iterable[str], *, allowed: Sequence[str] | None) -> list[str]:
+    """Check root IDs. A profile allowlist is enforced fail-closed; whole My Drive (`root`) is never a root."""
+    cleaned = list(dict.fromkeys(r.strip() for r in roots if r.strip()))
+    for root in cleaned:
+        if not GDRIVE_ID_RE.fullmatch(root):
+            raise DriveCollectError(f"Invalid Drive folder or shared-drive ID: {root!r}")
+    if allowed is not None:
+        if not cleaned:
+            cleaned = list(allowed)
+        blocked = sorted(set(cleaned) - set(allowed))
+        if blocked:
+            raise DriveCollectError(f"Drive root(s) not allowed by this profile: {', '.join(blocked)}")
+    if not cleaned:
+        raise DriveCollectError(
+            "No Drive root requested; use --folder or --drive-id, or list profile gdrive.collect_roots"
+        )
+    return cleaned
+
+
+def _filename(name: str, mime: str, *, native_ext: str | None = None) -> str:
+    safe = sanitize_filename(name)
+    suffix = PurePosixPath(safe).suffix.lower()
+    if native_ext is not None:
+        stem = safe[: -len(suffix)] if suffix == native_ext else safe
+        return f"{stem}{native_ext}"
+    if not suffix:
+        guessed = mimetypes.guess_extension(mime) if mime else None
+        if guessed:
+            return f"{safe}{guessed}"
+    return safe
+
+
+def _locator(meta: Mapping[str, Any]) -> str:
+    link = meta.get("webViewLink")
+    return str(link) if link else f"{GDRIVE_INSTANCE}/file/d/{meta['id']}/view"
+
+
+def _file_metadata(meta: Mapping[str, Any], *, path: str, root: str) -> dict[str, Any]:
+    shortcut = meta.get("shortcutDetails") or {}
+    data: dict[str, Any] = {
+        "file_id": str(meta["id"]),
+        "name": str(meta.get("name") or meta["id"]),
+        "path": path,
+        "collect_root": root,
+        "drive_id": meta.get("driveId"),
+        "parents": [str(p) for p in meta.get("parents") or []],
+        "source_mime": meta.get("mimeType"),
+        "modifiedTime": meta.get("modifiedTime"),
+        "md5Checksum": meta.get("md5Checksum"),
+        "headRevisionId": meta.get("headRevisionId"),
+        "version": meta.get("version"),
+        "trashed": bool(meta.get("trashed")),
+    }
+    if shortcut.get("targetId"):
+        data["shortcut_target"] = str(shortcut["targetId"])
+    return {k: v for k, v in data.items() if v is not None}
+
+
+def _same_revision(before: Mapping[str, Any], after: Mapping[str, Any]) -> bool:
+    keys = ("version", "headRevisionId", "md5Checksum", "modifiedTime", "trashed")
+    return all(before.get(k) == after.get(k) for k in keys)
+
+
+class _Collector:
+    def __init__(
+        self,
+        bucket: CollectorBucket,
+        client: DriveClient,
+        *,
+        handling: Mapping[str, Any],
+        limit: int,
+    ) -> None:
+        self.bucket = bucket
+        self.client = client
+        self.cui = bool(handling["cui"])
+        self.markings = list(handling["markings"])
+        self.source_scope = str(handling["source_scope"])
+        self.limit = limit
+        self.created: list[str] = []
+        self.unchanged: list[str] = []
+        self.skipped: list[dict[str, str]] = []
+        self.errors: list[str] = []
+        self.visited: set[str] = set()
+        self.seen_by_root: dict[str, set[str]] = {}
+        self.truncated = False
+        self.fetches = 0
+
+    # -- traversal ---------------------------------------------------------------
+
+    def walk(self, folder_id: str, path: str, root: str, depth: int = 0) -> None:
+        if folder_id in self.visited:
+            return
+        self.visited.add(folder_id)
+        if depth > GDRIVE_MAX_FOLDER_DEPTH:
+            self.errors.append(f"folder depth limit reached at {path}")
+            return
+        try:
+            children = self.client.list_children(folder_id)
+        except DriveError as exc:
+            self.errors.append(f"listing folder {folder_id} failed: {exc}")
+            return
+        for child in sorted(children, key=lambda m: (str(m.get("name") or ""), str(m["id"]))):
+            name = str(child.get("name") or child["id"])
+            if is_folder(child):
+                self.walk(str(child["id"]), f"{path}/{name}", root, depth + 1)
+            elif is_shortcut(child):
+                self.skip(child, "shortcut")
+            else:
+                self.seen_by_root.setdefault(root, set()).add(str(child["id"]))
+                self.collect_file(child, path=path, root=root)
+
+    def skip(self, meta: Mapping[str, Any], reason: str) -> None:
+        self.skipped.append({"file_id": str(meta["id"]), "name": str(meta.get("name") or ""), "reason": reason})
+
+    # -- one file ----------------------------------------------------------------
+
+    def collect_file(self, meta: Mapping[str, Any], *, path: str, root: str) -> None:
+        file_id = str(meta["id"])
+        mime = str(meta.get("mimeType") or "")
+        try:
+            if mime.startswith(GDRIVE_NATIVE_MIME_PREFIX):
+                self._collect_native(meta, mime, path=path, root=root)
+            else:
+                self._collect_binary(meta, mime, path=path, root=root)
+        except (DriveError, VersionError) as exc:
+            self.errors.append(f"{file_id}: {exc}")
+
+    def _budget_left(self) -> bool:
+        """Only fetches spend the budget, so unchanged items never starve later files on reruns."""
+        if self.fetches >= self.limit:
+            self.truncated = True
+            return False
+        self.fetches += 1
+        return True
+
+    def _hit(self, meta: Mapping[str, Any], upstream_version: str | None) -> StoredReceipt | None:
+        if upstream_version is None:
+            return None
+        return preflight_upstream_version(
+            self.bucket,
+            connector="gdrive",
+            system="gdrive",
+            instance=GDRIVE_INSTANCE,
+            upstream_id=str(meta["id"]),
+            upstream_version=upstream_version,
+            explicit_cui=self.cui,
+            explicit_markings=self.markings,
+            source_scope=self.source_scope,
+        )
+
+    def _record(
+        self,
+        meta: Mapping[str, Any],
+        *,
+        upstream_version: str | None,
+        artifact: bytes,
+        filename: str,
+        mime: str,
+        renditions: list[RenditionInput],
+        handling_bytes: bytes,
+        handling_mime: str,
+        metadata: dict[str, Any],
+        errors: list[str],
+    ) -> None:
+        handling = detect_handling(
+            handling_bytes,
+            mime=handling_mime,
+            explicit_cui=self.cui,
+            explicit_markings=self.markings,
+            source_scope=self.source_scope,
+        )
+        if errors:
+            metadata["errors"] = errors
+        stored = self.bucket.record(
+            connector="gdrive",
+            origin_kind="declared-remote",
+            system="gdrive",
+            instance=GDRIVE_INSTANCE,
+            upstream_id=str(meta["id"]),
+            upstream_version=upstream_version,
+            locator=_locator(meta),
+            artifact_bytes=artifact,
+            artifact_filename=filename,
+            artifact_mime=mime,
+            renditions=renditions,
+            attachments=[],
+            handling=handling,
+            metadata=metadata,
+            scan_completeness="partial" if errors else "complete",
+        )
+        (self.created if stored.created else self.unchanged).append(stored.receipt["receipt_id"])
+        if errors:
+            self.errors.extend(f"{meta['id']}: {e}" for e in errors)
+
+    def _collect_binary(self, meta: Mapping[str, Any], mime: str, *, path: str, root: str) -> None:
+        size = meta.get("size")
+        if isinstance(size, (int, str)) and str(size).isdigit() and int(size) > GDRIVE_MAX_DOWNLOAD_BYTES:
+            self.skip(meta, "too-large")
+            return
+        try:
+            version = gdrive_binary_upstream_version(
+                head_revision_id=meta.get("headRevisionId"), md5_checksum=meta.get("md5Checksum")
+            )
+        except VersionError:
+            version = None  # Drive gave no revision: never invent one; identical bytes still dedupe by content.
+        hit = self._hit(meta, version)
+        if hit is not None:
+            self.unchanged.append(hit.receipt["receipt_id"])
+            return
+        if not self._budget_left():
+            return
+        data = self.client.download(str(meta["id"]))
+        expected_md5 = meta.get("md5Checksum")
+        if expected_md5 and hashlib.md5(data, usedforsecurity=False).hexdigest() != str(expected_md5).lower():
+            raise DriveError("downloaded bytes do not match Drive's md5Checksum; the file changed or was corrupted")
+        self._record(
+            meta,
+            upstream_version=version,
+            artifact=data,
+            filename=_filename(str(meta.get("name") or meta["id"]), mime),
+            mime=mime or guess_mime(str(meta.get("name") or "")),
+            renditions=[],
+            handling_bytes=data,
+            handling_mime=mime,
+            metadata=_file_metadata(meta, path=path, root=root),
+            errors=[],
+        )
+
+    def _collect_native(self, meta: Mapping[str, Any], mime: str, *, path: str, root: str) -> None:
+        target = GDRIVE_NATIVE_EXPORTS.get(mime)
+        if target is None:
+            self.skip(meta, "unsupported-native-type")
+            return
+        export_mime, ext = target
+        try:
+            version: str | None = gdrive_native_upstream_version(version=meta.get("version"), export_mime=export_mime)
+        except VersionError:
+            version = None
+        hit = self._hit(meta, version)
+        if hit is not None:
+            self.unchanged.append(hit.receipt["receipt_id"])
+            return
+        file_id = str(meta["id"])
+        if not self._budget_left():
+            return
+        data = self.client.export(file_id, export_mime)
+        errors: list[str] = []
+        renditions: list[RenditionInput] = []
+        text = b""
+        name = str(meta.get("name") or file_id)
+        if mime in GDRIVE_TEXT_EXPORTS:
+            try:
+                text = self.client.export(file_id, GDRIVE_TEXT_EXPORT_MIME)
+                renditions.append(
+                    RenditionInput(
+                        role="plain-text",
+                        data=text,
+                        filename=_filename(name, GDRIVE_TEXT_EXPORT_MIME, native_ext=".txt"),
+                        mime=GDRIVE_TEXT_EXPORT_MIME,
+                    )
+                )
+            except DriveError as exc:
+                errors.append(f"text export failed: {exc}")
+        after = self.client.get_file_meta(file_id)
+        if not _same_revision(meta, after):
+            raise DriveError("file changed while it was being exported; it will be collected on the next run")
+        metadata = _file_metadata(meta, path=path, root=root)
+        metadata["export_mime"] = export_mime
+        if renditions:
+            metadata["text_export_mime"] = GDRIVE_TEXT_EXPORT_MIME
+        self._record(
+            meta,
+            upstream_version=version,
+            artifact=data,
+            filename=_filename(name, export_mime, native_ext=ext),
+            mime=export_mime,
+            renditions=renditions,
+            handling_bytes=text,
+            handling_mime=GDRIVE_TEXT_EXPORT_MIME,
+            metadata=metadata,
+            errors=errors,
+        )
+
+
+def collect_gdrive(
+    bucket: CollectorBucket,
+    client: DriveClient,
+    *,
+    roots: Iterable[str],
+    allowed_roots: Sequence[str] | None = None,
+    handling: Mapping[str, Any],
+    limit: int = GDRIVE_DEFAULT_COLLECT_LIMIT,
+) -> dict[str, Any]:
+    """Collect every non-trashed file under each root folder or shared drive into the bucket."""
+    root_ids = validate_collect_roots(roots, allowed=allowed_roots)
+    bucket.initialize()
+    state = _Collector(bucket, client, handling=handling, limit=limit)
+    reports: list[dict[str, Any]] = []
+    for root in root_ids:
+        try:
+            name = _root_name(client, root)
+        except DriveError as exc:
+            state.errors.append(f"root {root}: {exc}")
+            continue
+        state.seen_by_root.setdefault(root, set())
+        state.walk(root, name, root)
+        reports.append({"root": root, "name": name})
+    complete = not state.errors and not state.truncated
+    unobserved = _reconcile(bucket, state.seen_by_root, complete=complete)
+    return {
+        "roots": reports,
+        "created_receipts": state.created,
+        "unchanged_receipts": state.unchanged,
+        "skipped": state.skipped,
+        "errors": state.errors,
+        "unobserved": unobserved,
+        "truncated": state.truncated,
+        "scan_completeness": "complete" if complete else "partial",
+    }
+
+
+def _reconcile(
+    bucket: CollectorBucket, seen_by_root: Mapping[str, set[str]], *, complete: bool
+) -> list[dict[str, str]]:
+    """Update the per-root observation state and report retained items a complete run no longer sees.
+
+    Membership lives in rebuildable state (`state/gdrive-observed.json`), not in receipts, so an unchanged file
+    that moves between approved roots keeps its receipt and is tracked under its new root. Drive hides trashed,
+    removed and access-revoked files alike, so this reports "not observed", never "deleted". Receipts and blobs
+    stay untouched. A partial run only adds observations, so it can never cause a false report.
+    """
+    path = bucket.root / "state" / GDRIVE_OBSERVED_FILENAME
+    with bucket.lock():
+        previous: dict[str, set[str]] = {}
+        if path.is_file() and not path.is_symlink():
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8")).get("roots", {})
+                previous = {str(r): {str(i) for i in ids} for r, ids in raw.items()}
+            except OSError, ValueError, AttributeError:
+                previous = {}  # unreadable state is rebuilt by the next complete run
+        current = {root: set(ids) for root, ids in previous.items()}
+        moved_in = set().union(*seen_by_root.values()) if seen_by_root else set()
+        for root, ids in seen_by_root.items():
+            current[root] = ids if complete else current.get(root, set()) | ids
+        for root in current:
+            if root not in seen_by_root:
+                current[root] -= moved_in  # seen under another root now
+        missing: list[dict[str, str]] = []
+        if complete:
+            latest = {
+                str(r["origin"]["upstream_id"]): r for r in bucket.iter_receipts(connector="gdrive", latest_only=True)
+            }
+            held = set().union(*current.values()) if current else set()
+            for root in seen_by_root:
+                for file_id in sorted((previous.get(root, set()) - seen_by_root[root]) - held):
+                    receipt = latest.get(file_id)
+                    if receipt is not None:
+                        name = str(receipt["metadata"].get("name", ""))
+                        missing.append({"file_id": file_id, "receipt_id": receipt["receipt_id"], "name": name})
+        payload = {"schema": GDRIVE_OBSERVED_SCHEMA, "roots": {r: sorted(ids) for r, ids in sorted(current.items())}}
+        write_private_bytes(path, canonical_json_bytes(payload))
+    return sorted(missing, key=lambda m: m["file_id"])
+
+
+def _root_name(client: DriveClient, root: str) -> str:
+    """Resolve a root to its display name, accepting a folder ID or a shared-drive ID."""
+    try:
+        meta = client.get_file(root, fields="id,name,mimeType")
+        if not is_folder(meta):
+            raise DriveCollectError(f"Drive root {root} is not a folder")
+        return str(meta.get("name") or root)
+    except DriveError as exc:
+        if isinstance(exc, DriveCollectError) or exc.status not in _LOST_STATUSES:
+            raise
+    try:
+        return str(client.get_drive(root).get("name") or root)
+    except DriveError as exc:
+        if exc.status in _LOST_STATUSES:
+            raise DriveCollectError(f"Drive root {root} was not found or is not readable") from exc
+        raise
+
+
+__all__ = ["DriveCollectError", "collect_gdrive", "validate_collect_roots"]

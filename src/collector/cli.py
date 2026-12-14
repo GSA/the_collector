@@ -46,6 +46,7 @@ from collector.connectors.email import (
     save_mail_setup,
 )
 from collector.connectors.gdrive import DriveClient, DriveError
+from collector.connectors.gdrive_collect import collect_gdrive
 from collector.connectors.servicenow import ServiceNowClient, ServiceNowError, record_to_markdown
 from collector.constants import (
     APP_VERSION,
@@ -53,6 +54,7 @@ from collector.constants import (
     ENV_DEFAULT_BUCKET,
     ENV_PROFILE,
     GDRIVE_COLLECTIONS,
+    GDRIVE_DEFAULT_COLLECT_LIMIT,
     INVENTORY_DEFAULT_LIMIT,
     INVENTORY_PLATFORMS,
     INVENTORY_STATES,
@@ -62,6 +64,7 @@ from collector.constants import (
     SOURCE_SCOPES,
 )
 from collector.cursors import CursorStore
+from collector.evidence_batch import export_evidence_batch
 from collector.export import export_cohort_inbox, export_jira_ticket, export_librarian_drop
 from collector.federation import (
     FederationError,
@@ -357,6 +360,11 @@ def _build_gdrive_client(config_file: str | None, rclone_remote_override: str | 
     return DriveClient(token_provider=token_fn)
 
 
+def _gdrive_allowed_roots(profile: ProfileConfig | None) -> list[str] | None:
+    """Roots a profile may collect: exactly its `gdrive.collect_roots` (None when no profile is active)."""
+    return list(profile.gdrive_collect_roots) if profile is not None else None
+
+
 def _add_inventory_filters(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--platform", choices=sorted(INVENTORY_PLATFORMS), help="Filter by platform")
     parser.add_argument("--collection", help="Filter by collection (for example my-drive, shared-with-me)")
@@ -486,7 +494,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument(
         "--connector",
         action="append",
-        choices=("dropbox", "email", "jira", "confluence", "servicenow", "collector"),
+        choices=("dropbox", "email", "jira", "confluence", "gdrive", "servicenow", "collector"),
         default=[],
         dest="connectors",
         help="Restrict sync to specific connector(s) (repeatable)",
@@ -494,7 +502,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--config", help="Optional path to atlassian.env (mode 0600)")
     p_sync.add_argument("--servicenow-config", help="Optional path to servicenow.env (mode 0600)")
     p_sync.add_argument("--mail-config", help="Optional path to mail.env (mode 0600)")
-    p_sync.add_argument("--rclone-remote", help="Override rclone OAuth remote name for Gmail")
+    p_sync.add_argument("--gdrive-config", help="Optional path to gdrive.env (mode 0600)")
+    p_sync.add_argument("--rclone-remote", help="Override rclone OAuth remote name for Gmail and Drive")
     p_sync.add_argument("--max", type=int, default=50, dest="limit", help="Maximum items per remote scope")
     p_sync.add_argument("--no-attachments", action="store_true", help="Skip attachment downloads")
     p_sync.add_argument(
@@ -693,6 +702,32 @@ def build_parser() -> argparse.ArgumentParser:
         help="Default handling source_scope (default: profile scope or restricted)",
     )
     _add_collection_args(d_scan, with_no_attachments=False)
+
+    # --- gdrive ---
+    p_gdrive = sub.add_parser("gdrive", help="Read-only Google Drive collection (folders and shared drives)")
+    _add_profile_args(p_gdrive)
+    g_sub = p_gdrive.add_subparsers(dest="action", required=True)
+    g_collect = g_sub.add_parser(
+        "collect", help="Collect files under approved folders or shared drives into the bucket"
+    )
+    g_collect.add_argument(
+        "--folder", action="append", default=[], dest="roots", help="Drive folder ID (repeatable)"
+    )
+    g_collect.add_argument(
+        "--drive-id", action="append", default=[], dest="roots", help="Shared-drive ID (repeatable)"
+    )
+    g_collect.add_argument(
+        "--max",
+        type=int,
+        default=GDRIVE_DEFAULT_COLLECT_LIMIT,
+        dest="limit",
+        help=f"Maximum files per run (default: {GDRIVE_DEFAULT_COLLECT_LIMIT})",
+    )
+    g_collect.add_argument("--gdrive-config", help="Optional path to gdrive.env (mode 0600)")
+    g_collect.add_argument("--rclone-remote", help="Override the rclone read-only OAuth remote for Drive")
+    _add_bucket_arg(g_collect)
+    _add_profile_args(g_collect)
+    _add_handling_args(g_collect)
 
     # --- email ---
     p_email = sub.add_parser("email", help="Read-only Gmail web app and .eml file connector")
@@ -893,6 +928,19 @@ def build_parser() -> argparse.ArgumentParser:
     x_ticket.add_argument("--consumer", help="Consumer cursor name for incremental Jira ticket export")
     x_ticket.add_argument("--since-seq", type=int, default=None, help="Export tickets changed after seq N")
 
+    x_batch = x_sub.add_parser(
+        "evidence-batch",
+        help="Stage a profile-scoped, replayable collector.batch/v1 evidence batch (all revisions) for Silver intake",
+    )
+    _add_bucket_arg(x_batch)
+    _add_profile_args(x_batch)
+    x_batch.add_argument("--out", required=False, help="Destination directory inside the profile outbox")
+    x_batch.add_argument("--consumer", required=True, help="Consumer name (e.g. the_librarian)")
+    x_batch.add_argument("--from-seq", type=int, default=None, help="First change seq (default: acked seq + 1)")
+    x_batch.add_argument("--to-seq", type=int, default=None, help="Last change seq (default: latest seq)")
+    x_batch.add_argument("--connector", help="Optional connector filter")
+    x_batch.add_argument("--system", help="Optional system filter")
+
     return parser
 
 
@@ -902,7 +950,9 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
     bucket = CollectorBucket(profile.bucket_dir)
     bucket.initialize()
 
-    requested = set(args.connectors or ("dropbox", "email", "jira", "confluence", "servicenow", "collector"))
+    requested = set(
+        args.connectors or ("dropbox", "email", "jira", "confluence", "gdrive", "servicenow", "collector")
+    )
     cui, markings, source_scope = merge_handling_floor(profile)
     include_attachments = not args.no_attachments
 
@@ -915,6 +965,7 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
         "jira": [],
         "confluence": [],
         "servicenow": [],
+        "gdrive": [],
         "collector": [],
         "exports": [],
     }
@@ -1004,6 +1055,19 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
             summary["confluence"].extend(
                 _stored_receipt_rows(stored_conf, id_field="page_id", include_version=True)
             )
+
+    if "gdrive" in requested and profile.gdrive_collect_roots:
+        drive_client = _build_gdrive_client(args.gdrive_config, args.rclone_remote)
+        summary["gdrive"].append(
+            collect_gdrive(
+                bucket,
+                drive_client,
+                roots=profile.gdrive_collect_roots,
+                allowed_roots=_gdrive_allowed_roots(profile),
+                handling={"cui": cui, "markings": markings, "source_scope": source_scope},
+                limit=args.limit,
+            )
+        )
 
     if "servicenow" in requested and profile.servicenow_allow_tables:
         snow_client = _build_servicenow_client(args.servicenow_config)
@@ -1223,8 +1287,10 @@ def run(argv: list[str] | None = None) -> int:
             return 0
 
         if args.domain == "sync":
-            _print_json(_run_profile_sync(args))
-            return 0
+            sync_summary = _run_profile_sync(args)
+            _print_json(sync_summary)
+            partial = any(r["scan_completeness"] != "complete" for r in sync_summary["gdrive"])
+            return 1 if partial else 0
 
         if args.domain in {"manifest", "peers", "locate", "resolve"}:
             _run_federation_command(args)
@@ -1354,6 +1420,22 @@ def run(argv: list[str] | None = None) -> int:
             )
             _print_json(summary)
             return 0
+
+        if args.domain == "gdrive":
+            bucket = _resolve_bucket(args.bucket, profile=active_profile)
+            cui, markings, source_scope = merge_handling_floor(
+                active_profile, explicit_cui=args.cui, explicit_markings=args.marking
+            )
+            report = collect_gdrive(
+                bucket,
+                _build_gdrive_client(args.gdrive_config, args.rclone_remote),
+                roots=args.roots,
+                allowed_roots=_gdrive_allowed_roots(active_profile),
+                handling={"cui": cui, "markings": markings, "source_scope": source_scope},
+                limit=args.limit,
+            )
+            _print_json(report)
+            return 0 if report["scan_completeness"] == "complete" else 1
 
         if args.domain == "email":
             rclone_remote = getattr(args, "sub_rclone_remote", None) or args.rclone_remote
@@ -1617,6 +1699,21 @@ def run(argv: list[str] | None = None) -> int:
                         include_attachments=include_att,
                         material_only=args.material_only,
                         consumer=args.consumer,
+                    )
+                )
+            elif args.action == "evidence-batch":
+                if active_profile is None:
+                    raise ConfigError("export evidence-batch requires --profile NAME (or COLLECTOR_PROFILE)")
+                _print_json(
+                    export_evidence_batch(
+                        bucket,
+                        out_dir,
+                        profile=active_profile,
+                        consumer=args.consumer,
+                        from_seq=args.from_seq,
+                        to_seq=args.to_seq,
+                        connector=args.connector,
+                        system=args.system,
                     )
                 )
             elif args.action == "jira-ticket":

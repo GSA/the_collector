@@ -123,6 +123,7 @@ class ProfileConfig:
     servicenow_allow_tables: tuple[str, ...] = ()
     servicenow_queries: tuple[tuple[str, str], ...] = ()
     servicenow_include_drafts: bool = False
+    gdrive_collect_roots: tuple[str, ...] = ()
 
     def servicenow_query(self, table: str) -> str | None:
         """Profile-scoped encoded query for a table (always AND-ed with any operator query)."""
@@ -156,6 +157,7 @@ class ProfileConfig:
             "gdrive": {
                 "collections": list(self.gdrive_collections),
                 "allow_drives": list(self.gdrive_allow_drives),
+                "collect_roots": list(self.gdrive_collect_roots),
             },
             "servicenow": {
                 "allow_tables": list(self.servicenow_allow_tables),
@@ -755,6 +757,14 @@ def validate_profiles_payload(
         ):
             raise ConfigError(f"Profile {raw_name!r} gdrive.allow_drives must be a list of shared-drive IDs")
         gdrive_drives = tuple(dict.fromkeys(d.strip() for d in raw_drives))
+        raw_roots = raw_gdrive.get("collect_roots", [])
+        if not isinstance(raw_roots, list) or not all(
+            isinstance(r, str) and GDRIVE_ID_RE.fullmatch(r.strip()) for r in raw_roots
+        ):
+            raise ConfigError(
+                f"Profile {raw_name!r} gdrive.collect_roots must be a list of Drive folder or shared-drive IDs"
+            )
+        gdrive_roots = tuple(dict.fromkeys(r.strip() for r in raw_roots))
         gdrive_collections = tuple(dict.fromkeys(raw_collections))
         if "shared-drive" in gdrive_collections and not gdrive_drives:
             raise ConfigError(f"Profile {raw_name!r} gdrive.collections lists shared-drive but allow_drives is empty")
@@ -862,6 +872,7 @@ def validate_profiles_payload(
             servicenow_allow_tables=tuple(snow_tables),
             servicenow_queries=tuple(snow_queries),
             servicenow_include_drafts=snow_drafts,
+            gdrive_collect_roots=gdrive_roots,
         )
 
     default_profile = payload.get("default_profile")
