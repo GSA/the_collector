@@ -686,14 +686,17 @@ class ServiceNowClient:
         """Download and verify one attachment; returns (bytes, None) or (None, reason)."""
         att_id = _scalar(row.get("sys_id"))
         declared = _scalar(row.get("size_bytes"))
-        if declared.isdigit() and int(declared) > SERVICENOW_MAX_ATTACHMENT_BYTES:
+        digest = _scalar(row.get("hash")).lower()
+        if not declared.isdigit() or not _SHA256_RE.fullmatch(digest):
+            # Without the declared length and SHA-256 the bytes cannot be verified, so they are not retained.
+            return None, f"attachment {att_id}: integrity metadata unavailable (size_bytes or SHA-256 hash)"
+        if int(declared) > SERVICENOW_MAX_ATTACHMENT_BYTES:
             return None, f"attachment {att_id}: exceeds the {SERVICENOW_MAX_ATTACHMENT_BYTES} byte limit"
         response = self._get(f"{SERVICENOW_ATTACHMENT_API_PATH}/{att_id}/file", {}, accept="*/*")
         data = response.body
-        if declared.isdigit() and len(data) != int(declared):
+        if len(data) != int(declared):
             return None, f"attachment {att_id}: integrity check failed (length {len(data)} != declared {declared})"
-        digest = _scalar(row.get("hash")).lower()
-        if _SHA256_RE.fullmatch(digest) and hashlib.sha256(data).hexdigest() != digest:
+        if hashlib.sha256(data).hexdigest() != digest:
             return None, f"attachment {att_id}: integrity check failed (SHA-256 mismatch)"
         return data, None
 
@@ -780,9 +783,12 @@ class ServiceNowClient:
         ids = list(parent_ids)
         for start in range(0, len(ids), 50):
             chunk = ids[start : start + 50]
-            state = _ScanState(max(SERVICENOW_MIN_PAGE_SIZE, len(chunk)))
             query = "^".join(p for p in (scope, f"sys_idIN{','.join(chunk)}") if p)
-            found.extend(self._fetch_page(table, query, state))
+            # Page each chunk to exhaustion: a throttled lookup halves the page size but never drops parents.
+            looked_up = self._scan_scope(table, query, page_size=page_size)
+            found.extend(looked_up["rows"])
+            if not looked_up["envelope"]["complete"]:
+                problems.append(f"child_parent_lookup_incomplete: {looked_up['envelope']['reason']}")
         return found, problems
 
     # -- collection -------------------------------------------------------------

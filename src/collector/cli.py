@@ -866,6 +866,12 @@ def build_parser() -> argparse.ArgumentParser:
     n_collect.add_argument("--sys-id", action="append", default=[], dest="sys_ids", help="Record sys_id (repeatable)")
     n_collect.add_argument("--query", help="Encoded query (AND-ed conditions only)")
     n_collect.add_argument("--max", type=int, default=SERVICENOW_DEFAULT_PAGE_SIZE, dest="limit")
+    n_collect.add_argument(
+        "--all",
+        action="store_true",
+        dest="unbounded",
+        help="Scan the whole scope with no --max budget (a complete full scan can report unobserved records)",
+    )
     n_collect.add_argument("--page-size", type=int, default=SERVICENOW_DEFAULT_PAGE_SIZE)
     n_collect.add_argument("--include-drafts", action="store_true", help="Include unpublished knowledge articles")
     n_collect.add_argument("--cmdb-class", action="append", default=[], dest="cmdb_classes", help=_CMDB_CLASS_HELP)
@@ -1182,7 +1188,7 @@ def _run_servicenow(args: argparse.Namespace, profile: ProfileConfig | None, cur
         args.table,
         query=query,
         sys_ids=args.sys_ids,
-        limit=args.limit,
+        limit=None if args.unbounded else args.limit,
         page_size=args.page_size,
         explicit_cui=cui,
         explicit_markings=markings,

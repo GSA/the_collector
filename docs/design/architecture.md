@@ -400,7 +400,10 @@ raise `VersionError` instead of guessing.
      are fetched with `GET /api/now/attachment/<sys_id>/file`, checked against the declared length and
      SHA-256, and stored as receipt `attachments` (`attachment_id` is the `sys_attachment` sys_id). The cursor
      scope key carries the enabled child set, and incremental runs add tickets whose only change is a child
-     record. A ticket whose children changed gets a new receipt with the same `upstream_version`.
+     record. A ticket whose children changed gets a new receipt with the same `upstream_version`. Parent
+     lookups page to exhaustion and hold the cursor when incomplete. Profile queries scope the parent table
+     only (a child-table query is refused). An attachment needs a declared length and SHA-256 that match the
+     downloaded bytes, else the child is `incomplete`.
    - **Materiality.** `collector.diff/v1` for `servicenow` receipts compares raw record fields (fail-closed:
      unlisted fields are material; `sys_mod_count`, `sys_updated_on`, `sys_updated_by`, and CMDB
      `last_discovered` are trivial), journals (`comments_changed`, `added_comments_count`), approvals
@@ -412,7 +415,8 @@ raise `VersionError` instead of guessing.
      never stage them.
    - **Unobserved, not deleted.** A complete full scan reports retained records it no longer sees as
      `unobserved` (rebuildable `state/servicenow-observed.json`). Receipts and blobs stay, no change event is
-     written, and bounded, incremental, or partial runs never add a report.
+     written, and bounded (`--max`), incremental, or partial runs never add a report; `collect --all` is the
+     unbounded scan.
 
 ## 6. Handoff Bridges to The Librarian and The Engineer
 

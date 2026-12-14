@@ -813,6 +813,11 @@ def validate_profiles_payload(
         for qtable, qtext in raw_snow_queries.items():
             if qtable not in snow_tables:
                 raise ConfigError(f"Profile {raw_name!r} servicenow.queries table {qtable!r} is not in allow_tables")
+            if qtable in SERVICENOW_CHILD_TABLES:
+                raise ConfigError(
+                    f"Profile {raw_name!r} servicenow.queries cannot scope child table {qtable!r}; "
+                    "scope the parent ticket table instead"
+                )
             if not isinstance(qtext, str) or not qtext.strip():
                 raise ConfigError(f"Profile {raw_name!r} servicenow.queries[{qtable!r}] must be a non-empty string")
             try:

@@ -177,6 +177,43 @@ class ChildRecordTests(ChildFixture):
         self.assertEqual([a["attachment_id"] for a in stored.receipt["attachments"]], [sid(34)])
         self.assertTrue(all(r.get_method() == "GET" for r in self.fake.requests))
 
+    def test_unverifiable_attachment_metadata_is_incomplete(self) -> None:
+        for n, mask in ((35, {"hash": ""}), (36, {"size_bytes": ""}), (37, {"hash": "not-a-sha256"})):
+            with self.subTest(mask=mask):
+                self.fake.tables["sys_attachment"][:] = [
+                    make_attachment_row(n, self.inc, "incident", "masked.pdf", PDF, **mask)
+                ]
+                self.fake.files[sid(n)] = PDF
+                (stored,) = self.collect(sys_ids=[sid(1)])
+                self.assertEqual(stored.receipt["scan_completeness"], "partial")
+                self.assertEqual(stored.receipt["attachments"], [])
+                self.assertIn("integrity metadata unavailable", " ".join(stored.receipt["metadata"]["errors"]))
+
+    def test_throttled_parent_lookup_never_drops_tickets_with_child_changes(self) -> None:
+        incidents = [make_incident(100 + i, "2026-03-01 08:00:00") for i in range(1, 31)]
+        self.fake.tables["incident"] = [self.inc, *incidents]
+        store = CursorStore(self.bucket)
+        self.collect(incremental=True, cursor_store=store, page_size=10)
+        for i, parent in enumerate(incidents):
+            row = make_attachment_row(200 + i, parent, "incident", f"f{i}.pdf", PDF, updated="2026-03-02 08:00:00")
+            self.fake.tables["sys_attachment"].append(row)
+            self.fake.files[row["sys_id"]] = PDF
+        self.fake.tables["incident"].append(make_incident(999, "2026-03-03 00:00:00"))  # newer parent moves the cursor
+        throttled = {"on": False, "calls": 0}
+
+        def fail(n: int) -> int | None:
+            query = self.fake.queries[-1] if self.fake.queries else ""
+            throttled["calls"] += 1
+            hit = "sys_idIN" in query and throttled["calls"] % 5 == 0
+            throttled["hits"] = throttled.get("hits", 0) + int(hit)
+            return 429 if hit else None
+
+        self.fake.fail_with = fail
+        stored = self.collect(incremental=True, cursor_store=store, page_size=10)
+        self.assertGreater(throttled.get("hits", 0), 0, "the lookup must actually be throttled")
+        got = {s.receipt["origin"]["upstream_id"] for s in stored if s.receipt["attachments"]}
+        self.assertEqual(got, {f"incident/{p['sys_id']}" for p in incidents})
+
     def test_children_are_opt_in_and_only_for_ticket_tables(self) -> None:
         before = len(self.fake.requests)
         (stored,) = self.collect(child_tables=())

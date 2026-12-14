@@ -64,6 +64,10 @@ class ServiceNowProfileTests(unittest.TestCase):
             "query with NQ": {"allow_tables": ["incident"], "queries": {"incident": "a=1^NQb=2"}},
             "empty query": {"allow_tables": ["incident"], "queries": {"incident": " "}},
             "drafts not bool": {"allow_tables": ["incident"], "include_drafts": "yes"},
+            "query scoping a child table": {
+                "allow_tables": ["incident", "sys_journal_field"],
+                "queries": {"sys_journal_field": "element=comments"},
+            },
             "cmdb table without classes": {"allow_tables": ["cmdb_ci"]},
             "cmdb class is a query fragment": {"allow_tables": ["cmdb_ci"], "cmdb_classes": ["a^ORb"]},
             "cmdb classes not a list": {"allow_tables": ["cmdb_ci"], "cmdb_classes": "cmdb_ci_server"},
@@ -187,6 +191,21 @@ class ServiceNowCliTests(unittest.TestCase):
             )
         )
         self.assertEqual([r["record"] for r in cmdb], [f"cmdb_ci/{sid(41)}"])
+
+    def test_unbounded_full_scan_reports_unobserved_records_and_bounded_scans_cannot(self) -> None:
+        argv = ["servicenow", "collect", "incident", "--bucket", self.bucket]
+        self.call(argv)
+        gone = self.fake.tables["incident"].pop()
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(run(argv), 0)
+        self.assertNotIn("unobserved", err.getvalue(), "a --max bounded scan cannot prove absence")
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            self.assertEqual(run([*argv, "--all"]), 0)
+        self.assertIn("unobserved in scope (not deleted)", err.getvalue())
+        self.assertIn(gone["sys_id"], err.getvalue())
+        self.assertEqual(len(CollectorBucket(self.bucket).iter_receipts(connector="servicenow")), 2)
 
     def test_profile_binds_tables_and_scopes_queries(self) -> None:
         cfg = self.root / "config"

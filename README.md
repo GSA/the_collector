@@ -422,8 +422,12 @@ collector servicenow collect cmdb_ci --cmdb-class cmdb_ci_server --cmdb-class cm
   classes. This JSON reaches `the_librarian` through `collector export evidence-batch`, never through
   `export librarian-drop` or `export cohort-inbox`, which stage prose and document formats only (a PDF
   attachment on a ticket is a document and is still staged).
-- **Missing records.** A complete, unbounded, non-incremental scan that no longer shows a retained record
-  prints `unobserved in scope (not deleted)`. ServiceNow hides retired, reclassified, and unreadable
+- **Child scope and integrity.** Child reads are bound to the parent ticket (`servicenow.queries` scopes the
+  parent table, and a query on a child table is refused). An attachment is kept only when its row declares
+  `size_bytes` and a SHA-256 `hash` and the downloaded bytes match both; otherwise the child status is
+  `incomplete`.
+- **Missing records.** A complete, unbounded, non-incremental scan (`collect --all`, with no `--max` budget) that
+  no longer shows a retained record prints `unobserved in scope (not deleted)`. ServiceNow hides retired, reclassified, and unreadable
   records the same way, and `sys_audit_delete` is usually restricted, so nothing is removed or marked deleted.
   State lives in `state/servicenow-observed.json` and can be rebuilt.
 
