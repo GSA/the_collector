@@ -82,6 +82,8 @@ clean in both the product repo and instance clones:
      queries are rejected if they reference disallowed project or issue keys
      and are wrapped with `project IN (...)`; fetched and XML-parsed issues are
      verified against `allow_projects` before bucket recording.
+   - **ServiceNow**: `servicenow.allow_tables` restricts `servicenow search`, `get`, `collect`, and
+     `sync --connector servicenow` to the listed tables (`incident`, `kb_knowledge`); see section 5.
    - **Confluence**: `confluence.allow_spaces` restricts `confluence spaces`,
      `confluence search`, `confluence get`, and `confluence collect` under
      `--profile <name>`. CQL queries are rejected if they reference disallowed
@@ -344,6 +346,26 @@ raise `VersionError` instead of guessing.
      numeric `page_id` + `version.number`, retaining raw page JSON +
      `storage-xhtml` + `markdown` renditions + child attachments with explicit
      `"partial"` reporting if any attachment download fails.
+
+4. **ServiceNow (`collector servicenow`, `hnqa`)**:
+   - Strictly read-only Table API client (`GET` only; bearer token or basic auth from a `0600`
+     `servicenow.env` or environment). `servicenow.allow_tables` (`incident`, `kb_knowledge`), per-table
+     `servicenow.queries`, and `servicenow.include_drafts` bind each profile; a disallowed table is refused
+     before any request. Profile and operator queries are AND-ed; `^OR`, `^NQ`, `^EQ`, ordering and
+     grouping clauses are rejected.
+   - Always `sysparm_display_value=false` (raw values, internal UTC timestamps). Identity is
+     `origin.upstream_id = "<table>/<sys_id>"` within the instance; `upstream_version` follows
+     `servicenow_upstream_version`.
+   - Keyset pagination on `ORDER BY sys_updated_on, sys_id` with a `sys_id` continuation for tied
+     timestamps, never offsets. Incremental runs use `collector.cursors/v1` (`servicenow` connector, scope
+     keyed by instance, table and query) with the overlap window. HTTP 429 backs off and halves the page
+     size to a floor.
+   - ACL row-drop detection compares retrieved rows with `X-Total-Count` and stores the envelope in
+     `metadata.visibility`. A shortfall or missing count yields `scan_completeness = "partial"`, and the
+     cursor does not advance. Re-collecting an unchanged `sys_mod_count` + `sys_updated_on` is a
+     preflight hit (`created = false`).
+   - Receipts carry raw record JSON, a `structured-record` rendition, and (for `kb_knowledge`) a `markdown`
+     rendition and `metadata.kb_version`. Only the Markdown reaches prose exports.
 
 ## 6. Handoff Bridges to The Librarian and The Engineer
 

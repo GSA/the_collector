@@ -37,6 +37,8 @@ from collector.constants import (
     PROFILES_EXAMPLE_RELATIVE,
     PROFILES_LOCAL_RELATIVE,
     PROFILES_SCHEMA,
+    SERVICENOW_TABLE_RE,
+    SERVICENOW_TABLES,
     SOURCE_SCOPE_RANK,
     SOURCE_SCOPES,
 )
@@ -118,6 +120,13 @@ class ProfileConfig:
     instance_root: Path | None = None
     gdrive_collections: tuple[str, ...] = ()
     gdrive_allow_drives: tuple[str, ...] = ()
+    servicenow_allow_tables: tuple[str, ...] = ()
+    servicenow_queries: tuple[tuple[str, str], ...] = ()
+    servicenow_include_drafts: bool = False
+
+    def servicenow_query(self, table: str) -> str | None:
+        """Profile-scoped encoded query for a table (always AND-ed with any operator query)."""
+        return dict(self.servicenow_queries).get(table)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -147,6 +156,11 @@ class ProfileConfig:
             "gdrive": {
                 "collections": list(self.gdrive_collections),
                 "allow_drives": list(self.gdrive_allow_drives),
+            },
+            "servicenow": {
+                "allow_tables": list(self.servicenow_allow_tables),
+                "queries": dict(self.servicenow_queries),
+                "include_drafts": self.servicenow_include_drafts,
             },
             "consumers": {c.name: c.to_dict() for c in self.consumers},
         }
@@ -221,6 +235,11 @@ def default_profiles_template() -> dict[str, Any]:
                 },
                 "email": {"queries": [], "eml_paths": []},
                 "dropbox": {"paths": [], "system": "service-desk-dropbox"},
+                "servicenow": {
+                    "allow_tables": ["incident", "kb_knowledge"],
+                    "queries": {"incident": "priority<=3"},
+                    "include_drafts": False,
+                },
                 "consumers": {
                     "service-desk-librarian": {
                         "kind": "librarian-drop",
@@ -322,6 +341,33 @@ def assert_jira_key_allowed(
             f"{', '.join(allowed)}"
         )
     return project_key
+
+
+def _validate_servicenow_query(query: str) -> str:
+    """Validate a profile encoded query (no new-query, ordering, grouping, or control characters)."""
+    from collector.connectors.servicenow import ServiceNowError, validate_encoded_query
+
+    try:
+        return validate_encoded_query(query, error_cls=ServiceNowError)
+    except ServiceNowError as exc:
+        raise ConfigError(str(exc)) from exc
+
+
+def assert_servicenow_table_allowed(
+    table: str,
+    allow_tables: Sequence[str],
+    *,
+    error_cls: type[Exception] = ConfigError,
+) -> str:
+    allowed = tuple(dict.fromkeys(t.strip() for t in allow_tables if t.strip()))
+    if not allowed:
+        raise error_cls("Profile does not allow any ServiceNow tables (fail-closed)")
+    cleaned = table.strip()
+    if cleaned not in SERVICENOW_TABLES:
+        raise error_cls(f"Unsupported ServiceNow table {table!r}; supported: {', '.join(SERVICENOW_TABLES)}")
+    if cleaned not in allowed:
+        raise error_cls(f"ServiceNow table {cleaned!r} is not in allowed ServiceNow tables: {', '.join(allowed)}")
+    return cleaned
 
 
 def _parse_token_list(raw_group: str) -> list[str]:
@@ -715,6 +761,40 @@ def validate_profiles_payload(
         if gdrive_drives and "shared-drive" not in gdrive_collections:
             gdrive_collections = (*gdrive_collections, "shared-drive")
 
+        # ServiceNow settings (fail-closed: nothing is collected unless the table is listed)
+        raw_snow = spec.get("servicenow") or {}
+        if not isinstance(raw_snow, dict):
+            raise ConfigError(f"Profile {raw_name!r} servicenow section must be an object")
+        raw_tables = raw_snow.get("allow_tables", [])
+        if not isinstance(raw_tables, list) or not all(isinstance(t, str) for t in raw_tables):
+            raise ConfigError(f"Profile {raw_name!r} servicenow.allow_tables must be a list of strings")
+        snow_tables: list[str] = []
+        for tbl in raw_tables:
+            cleaned_tbl = tbl.strip()
+            if not SERVICENOW_TABLE_RE.fullmatch(cleaned_tbl) or cleaned_tbl not in SERVICENOW_TABLES:
+                raise ConfigError(
+                    f"Profile {raw_name!r} has unsupported ServiceNow table: {tbl!r} "
+                    f"(supported: {', '.join(SERVICENOW_TABLES)})"
+                )
+            if cleaned_tbl not in snow_tables:
+                snow_tables.append(cleaned_tbl)
+        raw_snow_queries = raw_snow.get("queries", {})
+        if not isinstance(raw_snow_queries, dict):
+            raise ConfigError(f"Profile {raw_name!r} servicenow.queries must be an object keyed by table")
+        snow_queries: list[tuple[str, str]] = []
+        for qtable, qtext in raw_snow_queries.items():
+            if qtable not in snow_tables:
+                raise ConfigError(f"Profile {raw_name!r} servicenow.queries table {qtable!r} is not in allow_tables")
+            if not isinstance(qtext, str) or not qtext.strip():
+                raise ConfigError(f"Profile {raw_name!r} servicenow.queries[{qtable!r}] must be a non-empty string")
+            try:
+                snow_queries.append((qtable, _validate_servicenow_query(qtext)))
+            except ConfigError as exc:
+                raise ConfigError(f"Profile {raw_name!r} servicenow.queries[{qtable!r}]: {exc}") from exc
+        snow_drafts = raw_snow.get("include_drafts", False)
+        if not isinstance(snow_drafts, bool):
+            raise ConfigError(f"Profile {raw_name!r} servicenow.include_drafts must be a boolean")
+
         # Consumers
         raw_consumers = spec.get("consumers") or {}
         if not isinstance(raw_consumers, dict):
@@ -779,6 +859,9 @@ def validate_profiles_payload(
             instance_root=root,
             gdrive_collections=gdrive_collections,
             gdrive_allow_drives=gdrive_drives,
+            servicenow_allow_tables=tuple(snow_tables),
+            servicenow_queries=tuple(snow_queries),
+            servicenow_include_drafts=snow_drafts,
         )
 
     default_profile = payload.get("default_profile")

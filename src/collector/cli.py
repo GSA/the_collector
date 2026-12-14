@@ -19,7 +19,13 @@ from collector.bucket import (
 )
 from collector.catalog import Catalog
 from collector.changes import ack_consumer, list_changes
-from collector.config import ConfigError, load_atlassian_config, load_gdrive_config, load_mail_config
+from collector.config import (
+    ConfigError,
+    load_atlassian_config,
+    load_gdrive_config,
+    load_mail_config,
+    load_servicenow_config,
+)
 from collector.connectors.atlassian import (
     AtlassianClient,
     AtlassianError,
@@ -40,6 +46,7 @@ from collector.connectors.email import (
     save_mail_setup,
 )
 from collector.connectors.gdrive import DriveClient, DriveError
+from collector.connectors.servicenow import ServiceNowClient, ServiceNowError, record_to_markdown
 from collector.constants import (
     APP_VERSION,
     DEFAULT_OVERLAP_SECONDS,
@@ -50,6 +57,8 @@ from collector.constants import (
     INVENTORY_PLATFORMS,
     INVENTORY_STATES,
     SCAN_COMPLETENESS,
+    SERVICENOW_DEFAULT_PAGE_SIZE,
+    SERVICENOW_TABLES,
     SOURCE_SCOPES,
 )
 from collector.cursors import CursorStore
@@ -322,6 +331,16 @@ def _build_atlassian_client(config_file: str | None) -> AtlassianClient:
     )
 
 
+def _build_servicenow_client(config_file: str | None) -> ServiceNowClient:
+    cfg = load_servicenow_config(config_file=config_file)
+    return ServiceNowClient(
+        base_url=str(cfg["base_url"]),
+        user=cfg.get("user"),
+        password=cfg.get("password"),
+        bearer_token=cfg.get("bearer_token"),
+    )
+
+
 def _build_gdrive_client(config_file: str | None, rclone_remote_override: str | None) -> DriveClient:
     cfg = load_gdrive_config(config_file=config_file)
     direct_token = cfg.get("bearer_token")
@@ -467,12 +486,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument(
         "--connector",
         action="append",
-        choices=("dropbox", "email", "jira", "confluence", "collector"),
+        choices=("dropbox", "email", "jira", "confluence", "servicenow", "collector"),
         default=[],
         dest="connectors",
         help="Restrict sync to specific connector(s) (repeatable)",
     )
     p_sync.add_argument("--config", help="Optional path to atlassian.env (mode 0600)")
+    p_sync.add_argument("--servicenow-config", help="Optional path to servicenow.env (mode 0600)")
     p_sync.add_argument("--mail-config", help="Optional path to mail.env (mode 0600)")
     p_sync.add_argument("--rclone-remote", help="Override rclone OAuth remote name for Gmail")
     p_sync.add_argument("--max", type=int, default=50, dest="limit", help="Maximum items per remote scope")
@@ -781,6 +801,34 @@ def build_parser() -> argparse.ArgumentParser:
     c_collect.add_argument("--max", type=int, default=50, dest="limit")
     _add_collection_args(c_collect, with_incremental=True)
 
+    # --- servicenow ---
+    p_snow = sub.add_parser("servicenow", help="Read-only ServiceNow Table API connector (incident, kb_knowledge)")
+    p_snow.add_argument("--config", help="Optional path to servicenow.env (mode 0600)")
+    _add_profile_args(p_snow)
+    n_sub = p_snow.add_subparsers(dest="action", required=True)
+
+    n_search = n_sub.add_parser("search", help="List records of an allowed table (keyset-paged)")
+    n_search.add_argument("table", choices=SERVICENOW_TABLES)
+    n_search.add_argument("--query", help="Encoded query (AND-ed conditions only)")
+    n_search.add_argument("--max", type=int, default=50, dest="limit")
+    n_search.add_argument("--include-drafts", action="store_true", help="Include unpublished knowledge articles")
+    _add_profile_args(n_search)
+
+    n_get = n_sub.add_parser("get", help="Print one record as Markdown")
+    n_get.add_argument("table", choices=SERVICENOW_TABLES)
+    n_get.add_argument("sys_id", help="32-character record sys_id")
+    n_get.add_argument("--include-drafts", action="store_true", help="Allow an unpublished knowledge article")
+    _add_profile_args(n_get)
+
+    n_collect = n_sub.add_parser("collect", help="Collect records into the bucket")
+    n_collect.add_argument("table", choices=SERVICENOW_TABLES)
+    n_collect.add_argument("--sys-id", action="append", default=[], dest="sys_ids", help="Record sys_id (repeatable)")
+    n_collect.add_argument("--query", help="Encoded query (AND-ed conditions only)")
+    n_collect.add_argument("--max", type=int, default=SERVICENOW_DEFAULT_PAGE_SIZE, dest="limit")
+    n_collect.add_argument("--page-size", type=int, default=SERVICENOW_DEFAULT_PAGE_SIZE)
+    n_collect.add_argument("--include-drafts", action="store_true", help="Include unpublished knowledge articles")
+    _add_collection_args(n_collect, with_no_attachments=False, with_incremental=True)
+
     # --- changes ---
     p_changes = sub.add_parser("changes", help="Inspect append-only change feed and manage consumer cursors")
     _add_profile_args(p_changes)
@@ -854,7 +902,7 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
     bucket = CollectorBucket(profile.bucket_dir)
     bucket.initialize()
 
-    requested = set(args.connectors or ("dropbox", "email", "jira", "confluence", "collector"))
+    requested = set(args.connectors or ("dropbox", "email", "jira", "confluence", "servicenow", "collector"))
     cui, markings, source_scope = merge_handling_floor(profile)
     include_attachments = not args.no_attachments
 
@@ -866,6 +914,7 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
         "email": [],
         "jira": [],
         "confluence": [],
+        "servicenow": [],
         "collector": [],
         "exports": [],
     }
@@ -956,6 +1005,28 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
                 _stored_receipt_rows(stored_conf, id_field="page_id", include_version=True)
             )
 
+    if "servicenow" in requested and profile.servicenow_allow_tables:
+        snow_client = _build_servicenow_client(args.servicenow_config)
+        for table in profile.servicenow_allow_tables:
+            stored_snow = snow_client.collect_table(
+                bucket,
+                table,
+                query=profile.servicenow_query(table),
+                limit=args.limit,
+                explicit_cui=cui,
+                explicit_markings=markings,
+                source_scope=source_scope,
+                allow_tables=profile.servicenow_allow_tables,
+                include_drafts=profile.servicenow_include_drafts,
+                incremental=True,
+                full_rescan=args.full_rescan,
+                overlap_seconds=args.overlap_seconds,
+                profile=profile.name,
+            )
+            summary["servicenow"].extend(
+                _stored_receipt_rows(stored_snow, id_field="record", include_version=True)
+            )
+
     registry = load_peer_registry(profile)
     if "collector" in requested and registry.peers:
         summary["collector"] = sync_peers(bucket, profile, registry=registry)["peers"]
@@ -984,6 +1055,52 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
             summary["exports"].append({"consumer": consumer.name, "kind": consumer.kind, **exp_res})
 
     return summary
+
+
+def _run_servicenow(args: argparse.Namespace, profile: ProfileConfig | None, cursor_profile_name: str) -> None:
+    """`collector servicenow ...`: with a profile, tables and queries are bound to its allowlist (fail-closed)."""
+    allow_tables = profile.servicenow_allow_tables if profile is not None else None
+    include_drafts = bool(args.include_drafts) or (profile.servicenow_include_drafts if profile else False)
+    profile_query = profile.servicenow_query(args.table) if profile is not None else None
+    client = _build_servicenow_client(args.config)
+    if args.action == "get":
+        row = client.get_record(args.table, args.sys_id, allow_tables=allow_tables, include_drafts=include_drafts)
+        print(record_to_markdown(args.table, row, instance=client.base_url), end="")
+        return
+    query = "^".join(q for q in (profile_query, args.query) if q) or None
+    if args.action == "search":
+        for row in client.search(
+            args.table, query=query, limit=args.limit, allow_tables=allow_tables, include_drafts=include_drafts
+        ):
+            print(
+                f"{row.get('sys_id')}\t{row.get('number', '-')}\t{row.get('sys_updated_on', '-')}\t"
+                f"{row.get('short_description', '')}"
+            )
+        return
+    bucket = _resolve_bucket(args.bucket, profile=profile)
+    store = _resolve_cursor_store(bucket, args.cursor_state, profile=profile)
+    cui, markings, source_scope = merge_handling_floor(
+        profile, explicit_cui=args.cui, explicit_markings=args.marking
+    )
+    stored = client.collect_table(
+        bucket,
+        args.table,
+        query=query,
+        sys_ids=args.sys_ids,
+        limit=args.limit,
+        page_size=args.page_size,
+        explicit_cui=cui,
+        explicit_markings=markings,
+        source_scope=source_scope,
+        allow_tables=allow_tables,
+        include_drafts=include_drafts,
+        incremental=args.incremental,
+        full_rescan=args.full_rescan,
+        overlap_seconds=args.overlap_seconds,
+        profile=cursor_profile_name,
+        cursor_store=store,
+    )
+    _print_stored_receipts(stored, id_field="record", include_version=True)
 
 
 def _run_federation_command(args: argparse.Namespace) -> None:
@@ -1426,6 +1543,10 @@ def run(argv: list[str] | None = None) -> int:
                 _print_stored_receipts(stored, id_field="page_id", include_version=True)
             return 0
 
+        if args.domain == "servicenow":
+            _run_servicenow(args, active_profile, cursor_profile_name)
+            return 0
+
         if args.domain == "changes":
             bucket = _resolve_bucket(args.bucket, profile=active_profile)
             if args.action == "list":
@@ -1505,7 +1626,15 @@ def run(argv: list[str] | None = None) -> int:
                 )
             return 0
 
-    except (BucketError, ConfigError, DropboxError, EmailConnectorError, AtlassianError, DriveError) as exc:
+    except (
+        BucketError,
+        ConfigError,
+        DropboxError,
+        EmailConnectorError,
+        AtlassianError,
+        DriveError,
+        ServiceNowError,
+    ) as exc:
         print(f"collector error: {exc}", file=sys.stderr)
         return 1
 

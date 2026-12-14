@@ -319,6 +319,48 @@ peer cycles are rejected, and peers are never written to. Reference receipts are
 skipped by exports until you resolve or mirror them. See
 [`docs/design/architecture.md`](docs/design/architecture.md#7-federation-collectors-as-read-only-sources-of-other-collectors).
 
+### 5. ServiceNow (`collector servicenow`)
+
+A strictly read-only (`GET` only) Table API connector for `incident` and `kb_knowledge`. Create
+`~/.config/the_collector/servicenow.env` with owner-only permissions (`chmod 600`), using either a bearer
+token or a user and password:
+
+```ini
+COLLECTOR_SERVICENOW_BASE=https://example.service-now.com
+COLLECTOR_SERVICENOW_BEARER_TOKEN=your-token
+# or: COLLECTOR_SERVICENOW_USER=svc-reader and COLLECTOR_SERVICENOW_PASSWORD=...
+```
+
+```bash
+collector servicenow search incident --query "priority<=2" --max 20
+collector servicenow get kb_knowledge <sys_id>
+collector --profile service-desk servicenow collect incident --incremental
+collector --profile service-desk servicenow collect kb_knowledge --sys-id <sys_id>
+collector --profile service-desk sync --connector servicenow
+```
+
+- **Allowlist.** A profile lists `servicenow.allow_tables` (`incident`, `kb_knowledge`), optional per-table
+  `servicenow.queries` (encoded queries, AND-ed with any `--query`), and `servicenow.include_drafts`
+  (default `false`: `kb_knowledge` collects only `workflow_state=published`). Any other table is refused
+  before a request is sent. Queries may not contain `^OR`, `^NQ`, `^EQ`, `ORDERBY`, or `GROUPBY`.
+- **Stable values.** Requests always send `sysparm_display_value=false`, so records keep raw values and
+  internal UTC timestamps. Identity is `(instance, table, sys_id)`; the version is
+  `<sys_mod_count>@<sys_updated_on UTC>`.
+- **Keyset pagination.** Pages follow `ORDER BY sys_updated_on, sys_id`, never offsets. Ties on one
+  timestamp wider than a page continue by `sys_id`. `--incremental` resumes from the cursor watermark minus
+  the overlap window.
+- **Rate limits.** HTTP 429 backs off (honoring `Retry-After`), halves the page size down to a floor of 10,
+  and fails after five retries.
+- **ACL row drops.** ServiceNow silently omits rows an account cannot read. The scan compares the rows it
+  saw with `X-Total-Count` and records the envelope in `metadata.visibility`. A shortfall, or a missing
+  count, marks the receipts `scan_completeness: "partial"` and holds the cursor back. Field-level masking
+  cannot be detected.
+- **Outputs.** Each receipt keeps the raw record JSON plus a `structured-record` rendition (the
+  normalized record for `the_librarian` structured intake). `kb_knowledge` also gets a `markdown`
+  rendition and `metadata.kb_version`. Re-collecting an unchanged `sys_mod_count` and `sys_updated_on`
+  returns the existing receipt (`created: false`). Incident JSON is never staged as prose by
+  `export librarian-drop` or `export cohort-inbox`.
+
 ## Inventory: what exists upstream and where (`collector inventory`)
 
 The inventory lists files and their locations without collecting content. It stores metadata only

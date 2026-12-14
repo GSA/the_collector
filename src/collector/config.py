@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import stat
+import urllib.parse
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
@@ -22,8 +23,13 @@ from collector.constants import (
     ENV_MAIL_BEARER_TOKEN,
     ENV_MAIL_RCLONE_REMOTE,
     ENV_MAIL_WEBAPP_URL,
+    ENV_SERVICENOW_BASE,
+    ENV_SERVICENOW_BEARER_TOKEN,
+    ENV_SERVICENOW_PASSWORD,
+    ENV_SERVICENOW_USER,
     GDRIVE_ENV_FILENAMES,
     MAIL_ENV_FILENAMES,
+    SERVICENOW_ENV_FILENAMES,
 )
 
 
@@ -196,5 +202,45 @@ def load_gdrive_config(
     return {
         "bearer_token": _first_set(ENV_GDRIVE_BEARER_TOKEN, env, file_vals),
         "rclone_remote": _first_set(ENV_GDRIVE_RCLONE_REMOTE, env, file_vals),
+        "config_path": str(source_path) if source_path else None,
+    }
+
+
+def load_servicenow_config(
+    *,
+    config_file: Path | str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, str | None]:
+    """Resolve the read-only ServiceNow instance URL and credentials (bearer token or user + password).
+
+    Credentials come from the environment or a `0600` `servicenow.env`; they are never passed as arguments.
+    """
+    env = os.environ if environ is None else environ
+    file_vals, source_path = _load_first_matching_file(
+        SERVICENOW_ENV_FILENAMES,
+        explicit_file=config_file,
+        require_private_mode=True,
+        environ=env,
+    )
+    base_url = _first_set(ENV_SERVICENOW_BASE, env, file_vals)
+    token = _first_set(ENV_SERVICENOW_BEARER_TOKEN, env, file_vals)
+    user = _first_set(ENV_SERVICENOW_USER, env, file_vals)
+    password = _first_set(ENV_SERVICENOW_PASSWORD, env, file_vals)
+    if not base_url or not (token or (user and password)):
+        expected = config_file or (primary_config_dir(env) / SERVICENOW_ENV_FILENAMES[0])
+        raise ConfigError(
+            "Missing ServiceNow instance URL or credentials (bearer token, or user and password). "
+            f"Configure {expected} (mode 0600) or environment variables."
+        )
+    base_url = base_url.rstrip("/")
+    parsed = urllib.parse.urlparse(base_url)
+    loopback = parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+    if not parsed.hostname or parsed.scheme not in {"https", "http"} or (parsed.scheme == "http" and not loopback):
+        raise ConfigError("ServiceNow base URL must be https (plain http is allowed only for loopback)")
+    return {
+        "base_url": base_url,
+        "bearer_token": token,
+        "user": user,
+        "password": password,
         "config_path": str(source_path) if source_path else None,
     }

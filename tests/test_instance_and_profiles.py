@@ -436,6 +436,8 @@ class InstanceAndProfilesTests(unittest.TestCase):
         )
         cfg_data["profiles"]["service-desk"]["jira"]["jql_scopes"] = []
         cfg_data["profiles"]["service-desk"]["confluence"]["cql_scopes"] = []
+        cfg_data["profiles"]["service-desk"]["servicenow"]["allow_tables"] = []
+        cfg_data["profiles"]["service-desk"]["servicenow"]["queries"] = {}
         cfg_data["profiles"]["service-desk"]["email"]["eml_paths"] = [str(eml_file)]
         cfg_data["profiles"]["service-desk"]["consumers"]["service-desk-librarian"]["include_attachments"] = False
         local_cfg_path.write_text(json.dumps(cfg_data, indent=2) + "\n", encoding="utf-8")

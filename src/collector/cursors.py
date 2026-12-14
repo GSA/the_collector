@@ -192,6 +192,19 @@ def format_drive_watermark(
     return compute_effective_watermark(watermark_iso, overlap_seconds=overlap_seconds)
 
 
+def format_servicenow_watermark(
+    watermark_iso: str | int | float | dt.datetime | None,
+    *,
+    overlap_seconds: int = DEFAULT_OVERLAP_SECONDS,
+) -> str | None:
+    """Format an overlap-adjusted watermark as ServiceNow's internal UTC 'YYYY-MM-DD HH:MM:SS' form."""
+    effective_iso = compute_effective_watermark(watermark_iso, overlap_seconds=overlap_seconds)
+    if effective_iso is None:
+        return None
+    parsed = parse_upstream_timestamp(effective_iso)
+    return parsed.strftime("%Y-%m-%d %H:%M:%S") if parsed is not None else None
+
+
 def _split_order_by(query: str) -> tuple[str, str | None]:
     """Split a JQL/CQL query on the outermost unquoted ORDER BY clause."""
     s = query.strip()
@@ -295,6 +308,7 @@ def build_scope_key(
     query: str | None = None,
     message_ids: Iterable[str] = (),
     drive_scope: str | None = None,
+    table: str | None = None,
     include_attachments: bool = True,
 ) -> str:
     """Derive a stable human-readable scope_key for a connector invocation."""
@@ -320,6 +334,8 @@ def build_scope_key(
         parts.append(f"messages:{','.join(mid_list)}")
     if drive_scope and drive_scope.strip():
         parts.append(f"drive:{drive_scope.strip()}")
+    if table and table.strip():
+        parts.append(f"table:{table.strip()}")
     if not include_attachments:
         parts.append("attachments:false")
     return "|".join(parts) if parts else f"{connector}:default"
