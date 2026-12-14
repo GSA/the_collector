@@ -7,9 +7,30 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from typing import Any
 
 HttpOpener = Callable[[urllib.request.Request, int], bytes]
+
+
+@dataclass(frozen=True)
+class HttpResponse:
+    """A GET response body with lower-cased headers, for connectors that need response headers."""
+
+    body: bytes
+    headers: Mapping[str, str] = field(default_factory=dict)
+    status: int = 200
+
+
+ResponseOpener = Callable[[urllib.request.Request, int], HttpResponse]
+
+
+def default_http_response_opener(req: urllib.request.Request, timeout: int) -> HttpResponse:
+    if req.get_method() != "GET":
+        raise ValueError(f"Connectors are strictly read-only; refused HTTP {req.get_method()}")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+        headers = {str(k).lower(): str(v) for k, v in resp.headers.items()}
+        return HttpResponse(body=resp.read(), headers=headers, status=int(resp.status))
 
 
 def default_http_opener(req: urllib.request.Request, timeout: int) -> bytes:

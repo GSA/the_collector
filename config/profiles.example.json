@@ -106,6 +106,16 @@
         "paths": [],
         "system": "service-desk-dropbox"
       },
+      "servicenow": {
+        "allow_tables": [
+          "incident",
+          "kb_knowledge"
+        ],
+        "queries": {
+          "incident": "priority<=3"
+        },
+        "include_drafts": false
+      },
       "consumers": {
         "service-desk-librarian": {
           "kind": "librarian-drop",
