@@ -1,0 +1,138 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/GSA/the_collector/schemas/collector-batch-v1.schema.json",
+  "title": "collector.batch/v1",
+  "description": "Profile-scoped, replayable structured evidence batch: a bounded window of the change feed with every revision, its receipts' blob digests and handling, staged for Silver intake.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "batch_id",
+    "producer",
+    "profile",
+    "audience",
+    "consumer",
+    "handling_floor",
+    "window",
+    "scan_completeness",
+    "events"
+  ],
+  "properties": {
+    "schema": {"const": "collector.batch/v1"},
+    "batch_id": {"type": "string", "pattern": "^batch-[0-9a-f]{24}$"},
+    "producer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["product", "collector_id"],
+      "properties": {
+        "product": {"type": "string", "minLength": 1},
+        "collector_id": {"type": "string", "pattern": "^coll-[0-9a-f]{24}$"}
+      }
+    },
+    "profile": {"type": "string", "minLength": 1},
+    "audience": {"type": "string", "minLength": 1},
+    "consumer": {"type": "string", "minLength": 1},
+    "handling_floor": {"$ref": "#/$defs/floor"},
+    "window": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from_seq", "to_seq"],
+      "properties": {
+        "from_seq": {"type": "integer", "minimum": 1},
+        "to_seq": {"type": "integer", "minimum": 1}
+      }
+    },
+    "scan_completeness": {"enum": ["complete", "partial"]},
+    "events": {"type": "array", "items": {"$ref": "#/$defs/event"}}
+  },
+  "$defs": {
+    "floor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_scope", "cui", "markings"],
+      "properties": {
+        "source_scope": {"enum": ["restricted", "internal", "public"]},
+        "cui": {"type": "boolean"},
+        "markings": {"type": "array", "items": {"type": "string", "minLength": 1}}
+      }
+    },
+    "event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "seq",
+        "observed_at",
+        "upstream_effective_at",
+        "upstream_key",
+        "origin",
+        "upstream_version",
+        "receipt_id",
+        "correction_of",
+        "classification",
+        "changed_fields",
+        "changed_sections",
+        "scan_completeness",
+        "handling",
+        "files"
+      ],
+      "properties": {
+        "seq": {"type": "integer", "minimum": 1},
+        "observed_at": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"},
+        "upstream_effective_at": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+        },
+        "upstream_key": {"type": "string", "pattern": "^[0-9a-f]{24}$"},
+        "origin": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["connector", "kind", "system", "instance", "upstream_id", "locator"],
+          "properties": {
+            "connector": {"type": "string", "minLength": 1},
+            "kind": {"enum": ["declared-remote", "local-path", "operator-supplied"]},
+            "system": {"type": "string", "minLength": 1},
+            "instance": {"type": ["string", "null"]},
+            "upstream_id": {"type": "string", "minLength": 1},
+            "locator": {"type": "string", "minLength": 1}
+          }
+        },
+        "upstream_version": {"type": ["string", "null"], "maxLength": 200},
+        "receipt_id": {"type": "string", "pattern": "^rcpt-[0-9a-f]{24}$"},
+        "correction_of": {"type": ["string", "null"], "pattern": "^rcpt-[0-9a-f]{24}$"},
+        "classification": {"enum": ["initial", "identical", "trivial", "material"]},
+        "changed_fields": {"type": "array", "items": {"type": "string"}},
+        "changed_sections": {"type": "array", "items": {"type": "string"}},
+        "scan_completeness": {"enum": ["complete", "partial"]},
+        "handling": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["cui", "markings", "detected_banner", "source_scope"],
+          "properties": {
+            "cui": {"type": "boolean"},
+            "markings": {"type": "array", "items": {"type": "string", "minLength": 1}},
+            "detected_banner": {"type": ["string", "null"]},
+            "source_scope": {"enum": ["restricted", "internal", "public"]}
+          }
+        },
+        "files": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["role", "filename", "mime", "sha256", "byte_length", "retained", "path"],
+            "properties": {
+              "role": {"type": "string", "minLength": 1},
+              "attachment_id": {"type": "string", "minLength": 1},
+              "filename": {"type": "string", "minLength": 1},
+              "mime": {"type": "string", "minLength": 1},
+              "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+              "byte_length": {"type": "integer", "minimum": 0},
+              "retained": {"type": "boolean"},
+              "path": {"type": ["string", "null"]}
+            }
+          }
+        }
+      }
+    }
+  }
+}

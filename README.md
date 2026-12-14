@@ -366,6 +366,7 @@ churn):
 | `collector export librarian-drop` | The Librarian (`drop-submit`) | Marked `.librarian-drop` folder with `.submission.json` v1 descriptors and `correction_of` revision chains |
 | `collector export cohort-inbox` | The Librarian (`cohort qualify`) | Deterministic `<system>/<upstream_id>/<filename>` folder tree |
 | `collector export jira-ticket` | Engineer (Jira-to-Kata) | Normalized ticket JSON + provenance receipt (and `previous-receipt.json` on updates) |
+| `collector export evidence-batch` | The Librarian (structured Silver intake) | `batch.json` (`collector.batch/v1`) + digest-verified blobs for a change-feed window, all revisions |
 
 ```bash
 # Review and acknowledge consumer change-feed cursors:
@@ -376,7 +377,17 @@ collector changes ack --consumer alpha-librarian --seq 12
 collector export librarian-drop --out ~/.local/share/the_collector/drop --consumer alpha-librarian --material-only
 collector export cohort-inbox --out ~/.local/share/the_collector/cohort-inbox --consumer alpha-librarian --material-only
 collector export jira-ticket --consumer engineer --material-only --out ~/.local/share/the_collector/tickets
+
+# Stage a structured evidence batch (profile required; window defaults to acked seq + 1 .. latest):
+collector export evidence-batch --profile alpha-program --consumer alpha-librarian
+# ...the consumer registers the batch durably, then acknowledges. Staging never acknowledges:
+collector changes ack --profile alpha-program --consumer alpha-librarian --seq 12
 ```
+
+Re-staging the same window gives a byte-identical manifest, so an interrupted consumer
+can replay it safely (`--from-seq N --to-seq M`). Staging fails closed, and writes
+nothing, on a missing or altered blob, a bucket that is not the profile's, or handling
+stronger than the profile floor. Details: the architecture document, "Structured Evidence Batches".
 
 ## Architecture and schemas
 
@@ -386,6 +397,7 @@ collector export jira-ticket --consumer engineer --material-only --out ~/.local/
   (additive-only extension policy, `gdrive` and `servicenow` connector values,
   and `upstream_version` rules are in the architecture document)
 - Diff and materiality schema: [`schemas/collector-diff-v1.schema.json`](schemas/collector-diff-v1.schema.json)
+- Evidence batch schema: [`schemas/collector-batch-v1.schema.json`](schemas/collector-batch-v1.schema.json)
 - Contributing guide: [`CONTRIBUTING.md`](CONTRIBUTING.md)
 
 ## Development checks

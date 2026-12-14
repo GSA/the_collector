@@ -53,6 +53,7 @@ from collector.constants import (
     SOURCE_SCOPES,
 )
 from collector.cursors import CursorStore
+from collector.evidence_batch import export_evidence_batch
 from collector.export import export_cohort_inbox, export_jira_ticket, export_librarian_drop
 from collector.federation import (
     FederationError,
@@ -845,6 +846,19 @@ def build_parser() -> argparse.ArgumentParser:
     x_ticket.add_argument("--consumer", help="Consumer cursor name for incremental Jira ticket export")
     x_ticket.add_argument("--since-seq", type=int, default=None, help="Export tickets changed after seq N")
 
+    x_batch = x_sub.add_parser(
+        "evidence-batch",
+        help="Stage a profile-scoped, replayable collector.batch/v1 evidence batch (all revisions) for Silver intake",
+    )
+    _add_bucket_arg(x_batch)
+    _add_profile_args(x_batch)
+    x_batch.add_argument("--out", required=False, help="Destination directory inside the profile outbox")
+    x_batch.add_argument("--consumer", required=True, help="Consumer name (e.g. the_librarian)")
+    x_batch.add_argument("--from-seq", type=int, default=None, help="First change seq (default: acked seq + 1)")
+    x_batch.add_argument("--to-seq", type=int, default=None, help="Last change seq (default: latest seq)")
+    x_batch.add_argument("--connector", help="Optional connector filter")
+    x_batch.add_argument("--system", help="Optional system filter")
+
     return parser
 
 
@@ -1490,6 +1504,21 @@ def run(argv: list[str] | None = None) -> int:
                         include_attachments=include_att,
                         material_only=args.material_only,
                         consumer=args.consumer,
+                    )
+                )
+            elif args.action == "evidence-batch":
+                if active_profile is None:
+                    raise ConfigError("export evidence-batch requires --profile NAME (or COLLECTOR_PROFILE)")
+                _print_json(
+                    export_evidence_batch(
+                        bucket,
+                        out_dir,
+                        profile=active_profile,
+                        consumer=args.consumer,
+                        from_seq=args.from_seq,
+                        to_seq=args.to_seq,
+                        connector=args.connector,
+                        system=args.system,
                     )
                 )
             elif args.action == "jira-ticket":

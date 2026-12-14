@@ -301,9 +301,9 @@ raise `VersionError` instead of guessing.
   prose. The `structured-record` role marks the canonical JSON for structured
   evidence batches. A record with no Markdown rendition is skipped by prose
   exports.
-- Structured evidence batches (`the_collector#mg0v`, consumed by
-  `the_librarian#97fv`) are a separate export and read `structured-record`
-  renditions. They are not shipped yet.
+- Structured evidence batches (`collector export evidence-batch`, consumed by
+  `the_librarian#97fv`) are a separate export. See
+  [Structured Evidence Batches](#structured-evidence-batches-collectorbatchv1).
 
 ### Revision and Recovery Semantics
 
@@ -371,6 +371,41 @@ raise `VersionError` instead of guessing.
   Exports retained `normalized-ticket` JSON + provenance receipt (and
   `previous-receipt.json` when superseding a prior revision) for Engineer's
   Jira-to-Kata decomposition and staleness workflows.
+
+### Structured Evidence Batches (`collector.batch/v1`)
+
+`collector export evidence-batch --profile P --consumer C [--from-seq N] [--to-seq M]`
+stages a bounded window of `index/changes.jsonl` for Silver structured intake
+(Jira normalized tickets, ServiceNow records and journals, CMDB JSON). Schema:
+`schemas/collector-batch-v1.schema.json`.
+
+- **Layout.** `batch.json` plus `blobs/sha256/<xx>/<digest>` under the profile
+  outbox (`<outbox>/evidence-batch` by default; `--out` must stay inside the
+  outbox). The manifest is written last, so a reader that sees it finds its blobs.
+- **Contents.** Producer `collector_id`, profile, audience, consumer, handling
+  floor, window, and one entry per change event with `receipt_id`,
+  `correction_of` (the previous receipt), `classification`, `changed_fields`,
+  `observed_at`, `upstream_effective_at` (only when the version carries an
+  upstream clock: ServiceNow `sys_updated_on`, Jira `updated`; else `null`),
+  `scan_completeness`, the receipt's `handling`, and every artifact, rendition,
+  and attachment with role, SHA-256, and size.
+- **All revisions.** Trivial and identical revisions are included. Status,
+  component, and CI-relationship changes are material to Silver tables, so the
+  batch applies no materiality filter. `classification` lets the consumer decide.
+- **Window.** Default is `[acked_seq + 1, latest seq]` for the consumer. The
+  latest seq is read once, so later arrivals wait for the next batch.
+- **Replay.** The manifest holds no wall-clock time. The same window over the
+  same bucket gives a byte-identical `batch.json` and `batch_id`. Re-staging
+  repairs altered staged blobs and prunes blobs the manifest no longer lists.
+- **Acknowledgment.** Staging never writes consumer state. The consumer runs
+  `collector changes ack` only after durable intake, so a crash re-reads the
+  same window and loses no event.
+- **Fail closed.** Nothing is written when any of these hold: the bucket is not
+  the profile's bucket or its published manifest names another profile; a
+  receipt's `source_scope`, CUI flag, or markings are stronger than the profile
+  floor; a blob is missing, the wrong size, or fails its SHA-256; a change event
+  disagrees with its receipt; the window is outside the feed. Federated
+  reference receipts list their blobs as `retained: false` and stage no bytes.
 
 ## 7. Container Runtime and Filesystem Contract
 
