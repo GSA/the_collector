@@ -37,6 +37,8 @@ from collector.constants import (
     PROFILES_EXAMPLE_RELATIVE,
     PROFILES_LOCAL_RELATIVE,
     PROFILES_SCHEMA,
+    SERVICENOW_CHILD_TABLES,
+    SERVICENOW_CMDB_TABLES,
     SERVICENOW_TABLE_RE,
     SERVICENOW_TABLES,
     SOURCE_SCOPE_RANK,
@@ -124,10 +126,21 @@ class ProfileConfig:
     servicenow_queries: tuple[tuple[str, str], ...] = ()
     servicenow_include_drafts: bool = False
     gdrive_collect_roots: tuple[str, ...] = ()
+    servicenow_cmdb_classes: tuple[str, ...] = ()
 
     def servicenow_query(self, table: str) -> str | None:
         """Profile-scoped encoded query for a table (always AND-ed with any operator query)."""
         return dict(self.servicenow_queries).get(table)
+
+    @property
+    def servicenow_child_tables(self) -> tuple[str, ...]:
+        """Child tables the profile opted into by listing them in `servicenow.allow_tables`."""
+        return tuple(t for t in SERVICENOW_CHILD_TABLES if t in self.servicenow_allow_tables)
+
+    @property
+    def servicenow_collect_tables(self) -> tuple[str, ...]:
+        """Allowed tables that are collected in their own right (child tables ride with their ticket)."""
+        return tuple(t for t in self.servicenow_allow_tables if t in SERVICENOW_TABLES)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -163,6 +176,7 @@ class ProfileConfig:
                 "allow_tables": list(self.servicenow_allow_tables),
                 "queries": dict(self.servicenow_queries),
                 "include_drafts": self.servicenow_include_drafts,
+                "cmdb_classes": list(self.servicenow_cmdb_classes),
             },
             "consumers": {c.name: c.to_dict() for c in self.consumers},
         }
@@ -238,9 +252,10 @@ def default_profiles_template() -> dict[str, Any]:
                 "email": {"queries": [], "eml_paths": []},
                 "dropbox": {"paths": [], "system": "service-desk-dropbox"},
                 "servicenow": {
-                    "allow_tables": ["incident", "kb_knowledge"],
+                    "allow_tables": ["incident", "kb_knowledge", "sys_journal_field", "cmdb_ci"],
                     "queries": {"incident": "priority<=3"},
                     "include_drafts": False,
+                    "cmdb_classes": ["cmdb_ci_server"],
                 },
                 "consumers": {
                     "service-desk-librarian": {
@@ -781,10 +796,13 @@ def validate_profiles_payload(
         snow_tables: list[str] = []
         for tbl in raw_tables:
             cleaned_tbl = tbl.strip()
-            if not SERVICENOW_TABLE_RE.fullmatch(cleaned_tbl) or cleaned_tbl not in SERVICENOW_TABLES:
+            if not SERVICENOW_TABLE_RE.fullmatch(cleaned_tbl) or cleaned_tbl not in (
+                *SERVICENOW_TABLES,
+                *SERVICENOW_CHILD_TABLES,
+            ):
                 raise ConfigError(
                     f"Profile {raw_name!r} has unsupported ServiceNow table: {tbl!r} "
-                    f"(supported: {', '.join(SERVICENOW_TABLES)})"
+                    f"(supported: {', '.join((*SERVICENOW_TABLES, *SERVICENOW_CHILD_TABLES))})"
                 )
             if cleaned_tbl not in snow_tables:
                 snow_tables.append(cleaned_tbl)
@@ -804,6 +822,19 @@ def validate_profiles_payload(
         snow_drafts = raw_snow.get("include_drafts", False)
         if not isinstance(snow_drafts, bool):
             raise ConfigError(f"Profile {raw_name!r} servicenow.include_drafts must be a boolean")
+        raw_classes = raw_snow.get("cmdb_classes", [])
+        if not isinstance(raw_classes, list) or not all(isinstance(c, str) for c in raw_classes):
+            raise ConfigError(f"Profile {raw_name!r} servicenow.cmdb_classes must be a list of strings")
+        from collector.connectors.servicenow import ServiceNowError, validate_cmdb_classes
+
+        try:
+            snow_classes = validate_cmdb_classes(raw_classes)
+        except ServiceNowError as exc:
+            raise ConfigError(f"Profile {raw_name!r} servicenow.cmdb_classes: {exc}") from exc
+        if any(t in SERVICENOW_CMDB_TABLES for t in snow_tables) and not snow_classes:
+            raise ConfigError(
+                f"Profile {raw_name!r} lists CMDB tables in servicenow.allow_tables but no servicenow.cmdb_classes"
+            )
 
         # Consumers
         raw_consumers = spec.get("consumers") or {}
@@ -873,6 +904,7 @@ def validate_profiles_payload(
             servicenow_queries=tuple(snow_queries),
             servicenow_include_drafts=snow_drafts,
             gdrive_collect_roots=gdrive_roots,
+            servicenow_cmdb_classes=snow_classes,
         )
 
     default_profile = payload.get("default_profile")

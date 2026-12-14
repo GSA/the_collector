@@ -358,7 +358,9 @@ skipped by exports until you resolve or mirror them. See
 
 ### 6. ServiceNow (`collector servicenow`)
 
-A strictly read-only (`GET` only) Table API connector for `incident` and `kb_knowledge`. Create
+A strictly read-only (`GET` only) Table API connector for `incident`, `problem`, `change_request`,
+`kb_knowledge`, and the CMDB tables `cmdb_ci` and `cmdb_rel_ci`, plus the child records of tickets
+(`sys_journal_field`, `sysapproval_approver`, `sys_attachment`). Create
 `~/.config/the_collector/servicenow.env` with owner-only permissions (`chmod 600`), using either a bearer
 token or a user and password:
 
@@ -374,9 +376,11 @@ collector servicenow get kb_knowledge <sys_id>
 collector --profile service-desk servicenow collect incident --incremental
 collector --profile service-desk servicenow collect kb_knowledge --sys-id <sys_id>
 collector --profile service-desk sync --connector servicenow
+collector servicenow collect problem --child-table sys_journal_field --child-table sys_attachment --bucket B
+collector servicenow collect cmdb_ci --cmdb-class cmdb_ci_server --cmdb-class cmdb_ci_appl --bucket B
 ```
 
-- **Allowlist.** A profile lists `servicenow.allow_tables` (`incident`, `kb_knowledge`), optional per-table
+- **Allowlist.** A profile lists `servicenow.allow_tables` (ticket, knowledge, CMDB, and child tables), optional per-table
   `servicenow.queries` (encoded queries, AND-ed with any `--query`), and `servicenow.include_drafts`
   (default `false`: `kb_knowledge` collects only `workflow_state=published`). Any other table is refused
   before a request is sent. `get` and `collect --sys-id` apply the same profile query, so a record outside
@@ -399,6 +403,29 @@ collector --profile service-desk sync --connector servicenow
   rendition and `metadata.kb_version`. Re-collecting an unchanged `sys_mod_count` and `sys_updated_on`
   returns the existing receipt (`created: false`). Incident JSON is never staged as prose by
   `export librarian-drop` or `export cohort-inbox`.
+- **Child records.** List `sys_journal_field`, `sysapproval_approver`, and `sys_attachment` in `allow_tables`
+  (or pass `--child-table`) to read comments and work notes, approvals, and attachments for every collected
+  `incident`, `problem`, and `change_request`. They have their own ACLs, so each read reports one status in
+  the record's `children.status` and `metadata.child_status`: `complete` (an empty list is still complete),
+  `incomplete` (rows hidden by ACLs, an unavailable count, or bytes that fail the length or SHA-256 check),
+  `denied` (HTTP 401/403), or `failed`. Any status other than `complete` makes the receipt `partial` and holds
+  the cursor, so a denied work-note table never looks like a quiet ticket. Attachment bytes come from
+  `/api/now/attachment/<sys_id>/file` into the receipt's `attachments`. A change that touches only a child
+  (a new comment or attachment) writes a new receipt classified `material`, because incremental runs also
+  look for tickets whose child records changed.
+- **Materiality.** `problem` and `change_request` follow the incident rules. Row stamps (`sys_mod_count`,
+  `sys_updated_on`, `sys_updated_by`) and CMDB `last_discovered` are `trivial`. Any other field, a journal
+  entry, an approval, or an attachment change is `material`.
+- **CMDB topology.** `cmdb_ci` and `cmdb_rel_ci` need an explicit class allowlist (`servicenow.cmdb_classes` or
+  `--cmdb-class`; a CMDB table without one is refused before any request). `cmdb_ci` keeps `sys_class_name`
+  for inheritance; a `cmdb_rel_ci` edge is collected only when both its parent and child are in the allowed
+  classes. This JSON reaches `the_librarian` through `collector export evidence-batch`, never through
+  `export librarian-drop` or `export cohort-inbox`, which stage prose and document formats only (a PDF
+  attachment on a ticket is a document and is still staged).
+- **Missing records.** A complete, unbounded, non-incremental scan that no longer shows a retained record
+  prints `unobserved in scope (not deleted)`. ServiceNow hides retired, reclassified, and unreadable
+  records the same way, and `sys_audit_delete` is usually restricted, so nothing is removed or marked deleted.
+  State lives in `state/servicenow-observed.json` and can be rebuilt.
 
 ## Inventory: what exists upstream and where (`collector inventory`)
 

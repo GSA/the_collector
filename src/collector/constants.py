@@ -79,7 +79,16 @@ GDRIVE_COLLECTION_DRIVE = "drive"
 
 # ServiceNow Table API (read-only GET; keyset pagination; fail-closed table allowlist).
 SERVICENOW_CONNECTOR = "servicenow"
-SERVICENOW_TABLES = ("incident", "kb_knowledge")
+SERVICENOW_TICKET_TABLES = ("incident", "problem", "change_request")
+SERVICENOW_CMDB_TABLES = ("cmdb_ci", "cmdb_rel_ci")
+SERVICENOW_TABLES = (*SERVICENOW_TICKET_TABLES, "kb_knowledge", *SERVICENOW_CMDB_TABLES)
+# Child tables are read per ticket (their ACLs are independent of the parent); they are never collected on their own.
+SERVICENOW_CHILD_TABLES = ("sys_journal_field", "sysapproval_approver", "sys_attachment")
+SERVICENOW_ATTACHMENT_API_PATH = "/api/now/attachment"
+SERVICENOW_MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024
+SERVICENOW_MAX_CMDB_CLASSES = 50
+SERVICENOW_OBSERVED_FILENAME = "servicenow-observed.json"
+SERVICENOW_OBSERVED_SCHEMA = "collector.servicenow-observed/v1"
 SERVICENOW_TABLE_RE = re.compile(r"^[a-z][a-z0-9_]{0,79}$")
 SERVICENOW_SYS_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 SERVICENOW_API_PATH = "/api/now/table"

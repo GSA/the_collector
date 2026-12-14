@@ -59,6 +59,7 @@ from collector.constants import (
     INVENTORY_PLATFORMS,
     INVENTORY_STATES,
     SCAN_COMPLETENESS,
+    SERVICENOW_CHILD_TABLES,
     SERVICENOW_DEFAULT_PAGE_SIZE,
     SERVICENOW_TABLES,
     SOURCE_SCOPES,
@@ -240,6 +241,9 @@ def _add_handling_args(parser: argparse.ArgumentParser) -> None:
         default=[],
         help="Explicit handling marking (repeatable, e.g. CUI//SP-PRVCY)",
     )
+
+
+_CMDB_CLASS_HELP = "Allowlisted CMDB class (repeatable; required for cmdb_ci and cmdb_rel_ci)"
 
 
 def _add_collection_args(
@@ -837,7 +841,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_collection_args(c_collect, with_incremental=True)
 
     # --- servicenow ---
-    p_snow = sub.add_parser("servicenow", help="Read-only ServiceNow Table API connector (incident, kb_knowledge)")
+    p_snow = sub.add_parser("servicenow", help="Read-only ServiceNow Table API connector (tickets, knowledge, CMDB)")
     p_snow.add_argument("--config", help="Optional path to servicenow.env (mode 0600)")
     _add_profile_args(p_snow)
     n_sub = p_snow.add_subparsers(dest="action", required=True)
@@ -847,12 +851,14 @@ def build_parser() -> argparse.ArgumentParser:
     n_search.add_argument("--query", help="Encoded query (AND-ed conditions only)")
     n_search.add_argument("--max", type=int, default=50, dest="limit")
     n_search.add_argument("--include-drafts", action="store_true", help="Include unpublished knowledge articles")
+    n_search.add_argument("--cmdb-class", action="append", default=[], dest="cmdb_classes", help=_CMDB_CLASS_HELP)
     _add_profile_args(n_search)
 
     n_get = n_sub.add_parser("get", help="Print one record as Markdown")
     n_get.add_argument("table", choices=SERVICENOW_TABLES)
     n_get.add_argument("sys_id", help="32-character record sys_id")
     n_get.add_argument("--include-drafts", action="store_true", help="Allow an unpublished knowledge article")
+    n_get.add_argument("--cmdb-class", action="append", default=[], dest="cmdb_classes", help=_CMDB_CLASS_HELP)
     _add_profile_args(n_get)
 
     n_collect = n_sub.add_parser("collect", help="Collect records into the bucket")
@@ -862,6 +868,15 @@ def build_parser() -> argparse.ArgumentParser:
     n_collect.add_argument("--max", type=int, default=SERVICENOW_DEFAULT_PAGE_SIZE, dest="limit")
     n_collect.add_argument("--page-size", type=int, default=SERVICENOW_DEFAULT_PAGE_SIZE)
     n_collect.add_argument("--include-drafts", action="store_true", help="Include unpublished knowledge articles")
+    n_collect.add_argument("--cmdb-class", action="append", default=[], dest="cmdb_classes", help=_CMDB_CLASS_HELP)
+    n_collect.add_argument(
+        "--child-table",
+        action="append",
+        default=[],
+        choices=SERVICENOW_CHILD_TABLES,
+        dest="child_tables",
+        help="Also read this child table for each ticket (repeatable; with a profile, list it in allow_tables)",
+    )
     _add_collection_args(n_collect, with_no_attachments=False, with_incremental=True)
 
     # --- changes ---
@@ -1071,7 +1086,7 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
 
     if "servicenow" in requested and profile.servicenow_allow_tables:
         snow_client = _build_servicenow_client(args.servicenow_config)
-        for table in profile.servicenow_allow_tables:
+        for table in profile.servicenow_collect_tables:
             stored_snow = snow_client.collect_table(
                 bucket,
                 table,
@@ -1082,6 +1097,8 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
                 source_scope=source_scope,
                 allow_tables=profile.servicenow_allow_tables,
                 include_drafts=profile.servicenow_include_drafts,
+                child_tables=profile.servicenow_child_tables,
+                cmdb_classes=profile.servicenow_cmdb_classes,
                 incremental=True,
                 full_rescan=args.full_rescan,
                 overlap_seconds=args.overlap_seconds,
@@ -1126,6 +1143,7 @@ def _run_servicenow(args: argparse.Namespace, profile: ProfileConfig | None, cur
     allow_tables = profile.servicenow_allow_tables if profile is not None else None
     include_drafts = bool(args.include_drafts) or (profile.servicenow_include_drafts if profile else False)
     profile_query = profile.servicenow_query(args.table) if profile is not None else None
+    cmdb_classes = tuple(profile.servicenow_cmdb_classes if profile is not None else args.cmdb_classes)
     client = _build_servicenow_client(args.config)
     if args.action == "get":
         row = client.get_record(
@@ -1134,13 +1152,19 @@ def _run_servicenow(args: argparse.Namespace, profile: ProfileConfig | None, cur
             query=profile_query,
             allow_tables=allow_tables,
             include_drafts=include_drafts,
+            cmdb_classes=cmdb_classes,
         )
         print(record_to_markdown(args.table, row, instance=client.base_url), end="")
         return
     query = "^".join(q for q in (profile_query, args.query) if q) or None
     if args.action == "search":
         for row in client.search(
-            args.table, query=query, limit=args.limit, allow_tables=allow_tables, include_drafts=include_drafts
+            args.table,
+            query=query,
+            limit=args.limit,
+            allow_tables=allow_tables,
+            include_drafts=include_drafts,
+            cmdb_classes=cmdb_classes,
         ):
             print(
                 f"{row.get('sys_id')}\t{row.get('number', '-')}\t{row.get('sys_updated_on', '-')}\t"
@@ -1152,7 +1176,8 @@ def _run_servicenow(args: argparse.Namespace, profile: ProfileConfig | None, cur
     cui, markings, source_scope = merge_handling_floor(
         profile, explicit_cui=args.cui, explicit_markings=args.marking
     )
-    stored = client.collect_table(
+    child_tables = profile.servicenow_child_tables if profile is not None else tuple(args.child_tables)
+    report = client.collect_table_report(
         bucket,
         args.table,
         query=query,
@@ -1169,8 +1194,13 @@ def _run_servicenow(args: argparse.Namespace, profile: ProfileConfig | None, cur
         overlap_seconds=args.overlap_seconds,
         profile=cursor_profile_name,
         cursor_store=store,
+        child_tables=child_tables,
+        cmdb_classes=cmdb_classes,
     )
-    _print_stored_receipts(stored, id_field="record", include_version=True)
+    _print_stored_receipts(report.stored, id_field="record", include_version=True)
+    if report.unobserved:
+        # Not deletions: the records left the collected scope (retired, reclassified, or no longer readable).
+        print(f"unobserved in scope (not deleted): {json.dumps(report.unobserved)}", file=sys.stderr)
 
 
 def _run_federation_command(args: argparse.Namespace) -> None:

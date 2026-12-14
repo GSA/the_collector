@@ -10,11 +10,19 @@ Safeguards:
 * Silent ACL row-drop detection: the Table API omits rows the account cannot read. A scan compares the
   rows it retrieved with `X-Total-Count` and marks receipts `partial` when rows are hidden or the count is
   unavailable. Field-level ACL masking cannot be detected.
+* Child records (`sys_journal_field`, `sysapproval_approver`, `sys_attachment`) have ACLs independent of the
+  parent ticket. Each child read reports `complete`, `incomplete` (rows hidden or unverifiable bytes), `denied`
+  (HTTP 401/403) or `failed`; anything but `complete` makes the receipt `partial` and holds the cursor, while an
+  empty child list on a readable table is simply `complete`. Attachment bytes are length- and SHA-256-verified.
+* CMDB topology (`cmdb_ci`, `cmdb_rel_ci`) is always bounded by an explicit class allowlist; a relationship is
+  collected only when both endpoints are in the allowed classes. Records that disappear from a later complete
+  scan are reported as unobserved, never as deleted (`sys_audit_delete` is typically restricted).
 """
 
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import re
 import time
@@ -22,22 +30,39 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
-from collector.bucket import CollectorBucket, RenditionInput, StoredReceipt, canonical_json_bytes
+from collector.bucket import (
+    AttachmentInput,
+    CollectorBucket,
+    RenditionInput,
+    StoredReceipt,
+    canonical_json_bytes,
+    write_private_bytes,
+)
 from collector.connectors import HttpResponse, ResponseOpener, default_http_response_opener
 from collector.constants import (
     DEFAULT_OVERLAP_SECONDS,
     SERVICENOW_API_PATH,
+    SERVICENOW_ATTACHMENT_API_PATH,
+    SERVICENOW_CHILD_TABLES,
+    SERVICENOW_CMDB_TABLES,
     SERVICENOW_CONNECTOR,
     SERVICENOW_DEFAULT_PAGE_SIZE,
+    SERVICENOW_MAX_ATTACHMENT_BYTES,
     SERVICENOW_MAX_BACKOFF_SECONDS,
+    SERVICENOW_MAX_CMDB_CLASSES,
     SERVICENOW_MAX_QUERY_LENGTH,
     SERVICENOW_MAX_RETRIES,
     SERVICENOW_MIN_PAGE_SIZE,
+    SERVICENOW_OBSERVED_FILENAME,
+    SERVICENOW_OBSERVED_SCHEMA,
     SERVICENOW_PUBLISHED_STATE,
     SERVICENOW_SYS_ID_RE,
+    SERVICENOW_TABLE_RE,
     SERVICENOW_TABLES,
+    SERVICENOW_TICKET_TABLES,
 )
 from collector.cursors import (
     CursorStore,
@@ -46,7 +71,7 @@ from collector.cursors import (
     normalize_watermark_iso,
     preflight_upstream_version,
 )
-from collector.handling import detect_handling, html_to_text
+from collector.handling import detect_handling, guess_mime, html_to_text, sanitize_filename
 from collector.instance import assert_servicenow_table_allowed
 from collector.versions import VersionError, servicenow_upstream_version
 
@@ -90,7 +115,83 @@ KB_FIELDS = (
     "sys_updated_on",
     "sys_mod_count",
 )
-TABLE_FIELDS: dict[str, tuple[str, ...]] = {"incident": INCIDENT_FIELDS, "kb_knowledge": KB_FIELDS}
+PROBLEM_FIELDS = (
+    "number",
+    "short_description",
+    "description",
+    "state",
+    "priority",
+    "impact",
+    "urgency",
+    "category",
+    "subcategory",
+    "opened_at",
+    "resolved_at",
+    "closed_at",
+    "cause_notes",
+    "fix_notes",
+    "known_error",
+    "assigned_to",
+    "assignment_group",
+    "cmdb_ci",
+    "business_service",
+    "sys_created_on",
+    "sys_updated_on",
+    "sys_mod_count",
+)
+CHANGE_FIELDS = (
+    "number",
+    "short_description",
+    "description",
+    "state",
+    "type",
+    "priority",
+    "risk",
+    "impact",
+    "category",
+    "justification",
+    "implementation_plan",
+    "backout_plan",
+    "test_plan",
+    "approval",
+    "start_date",
+    "end_date",
+    "assigned_to",
+    "assignment_group",
+    "cmdb_ci",
+    "business_service",
+    "sys_created_on",
+    "sys_updated_on",
+    "sys_mod_count",
+)
+CI_FIELDS = (
+    "name",
+    "sys_class_name",
+    "short_description",
+    "operational_status",
+    "install_status",
+    "owned_by",
+    "managed_by",
+    "support_group",
+    "sys_created_on",
+    "sys_updated_on",
+    "sys_mod_count",
+)
+REL_FIELDS = ("parent", "child", "type", "sys_created_on", "sys_updated_on", "sys_mod_count")
+TABLE_FIELDS: dict[str, tuple[str, ...]] = {
+    "incident": INCIDENT_FIELDS,
+    "problem": PROBLEM_FIELDS,
+    "change_request": CHANGE_FIELDS,
+    "kb_knowledge": KB_FIELDS,
+    "cmdb_ci": CI_FIELDS,
+    "cmdb_rel_ci": REL_FIELDS,
+}
+# Child record projections: stable fields only, so edits show as real changes and row stamps do not.
+JOURNAL_ELEMENTS = ("comments", "work_notes")
+JOURNAL_FIELDS = ("sys_id", "element", "value", "sys_created_on", "sys_created_by")
+APPROVAL_FIELDS = ("sys_id", "approver", "state", "comments", "sys_created_on")
+ATTACHMENT_FIELDS = ("sys_id", "file_name", "content_type", "size_bytes", "sys_created_on")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _RETRY_AFTER_RE = re.compile(r"^[0-9]{1,4}$")
 _TIMESTAMP_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}$")
 
@@ -165,7 +266,7 @@ def record_locator(instance: str, table: str, sys_id: str) -> str:
 def record_to_markdown(table: str, row: Mapping[str, Any], *, instance: str) -> str:
     """Clean Markdown for a record: title, key facts, and the body flattened from HTML."""
     sys_id = _scalar(row.get("sys_id"))
-    number = _scalar(row.get("number")) or sys_id
+    number = _scalar(row.get("number")) or _scalar(row.get("name")) or sys_id
     title = _scalar(row.get("short_description")) or number
     lines = [f"# {title}", "", f"- Table: {table}", f"- Number: {number}", f"- Sys ID: {sys_id}"]
     if table == "kb_knowledge":
@@ -174,6 +275,15 @@ def record_to_markdown(table: str, row: Mapping[str, Any], *, instance: str) -> 
         lines.append(f"- Knowledge base: {_scalar(row.get('kb_knowledge_base')) or '-'}")
         body = html_to_text(_scalar(row.get("text")))
         empty = "_(empty article)_"
+    elif table in SERVICENOW_CMDB_TABLES:
+        if table == "cmdb_ci":
+            lines.append(f"- Class: {_scalar(row.get('sys_class_name')) or '-'}")
+            lines.append(f"- Operational status: {_scalar(row.get('operational_status')) or '-'}")
+        else:
+            lines.append(f"- Parent: {_scalar(row.get('parent')) or '-'}")
+            lines.append(f"- Child: {_scalar(row.get('child')) or '-'}")
+        body = _scalar(row.get("short_description")).strip()
+        empty = "_(no description)_"
     else:
         lines.append(f"- State: {_scalar(row.get('state')) or '-'}")
         lines.append(f"- Priority: {_scalar(row.get('priority')) or '-'}")
@@ -188,6 +298,25 @@ def record_to_markdown(table: str, row: Mapping[str, Any], *, instance: str) -> 
         ]
     )
     return "\n".join(lines).rstrip() + "\n"
+
+
+@dataclass(frozen=True)
+class CollectReport:
+    """Receipts from a collection plus retained records the scope no longer shows (never deletions)."""
+
+    stored: list[StoredReceipt]
+    unobserved: list[dict[str, str]]
+
+
+def validate_cmdb_classes(classes: Iterable[str]) -> tuple[str, ...]:
+    """Return a deduplicated CMDB class allowlist; names are table-name tokens, never query fragments."""
+    cleaned = tuple(dict.fromkeys(str(c).strip() for c in classes if str(c).strip()))
+    for name in cleaned:
+        if not SERVICENOW_TABLE_RE.fullmatch(name):
+            raise ServiceNowError(f"Invalid CMDB class name: {name!r}")
+    if len(cleaned) > SERVICENOW_MAX_CMDB_CLASSES:
+        raise ServiceNowError(f"At most {SERVICENOW_MAX_CMDB_CLASSES} CMDB classes may be allowlisted")
+    return cleaned
 
 
 class _ScanState:
@@ -233,18 +362,25 @@ class ServiceNowClient:
             return float(min(int(retry_after.strip()), SERVICENOW_MAX_BACKOFF_SECONDS))
         return float(min(2**attempt, SERVICENOW_MAX_BACKOFF_SECONDS))
 
-    def _get(self, path: str, params: Mapping[str, Any], state: _ScanState | None = None) -> HttpResponse:
+    def _get(
+        self,
+        path: str,
+        params: Mapping[str, Any],
+        state: _ScanState | None = None,
+        *,
+        accept: str = "application/json",
+    ) -> HttpResponse:
         """GET with 429 recovery: back off, then halve the scan's page size down to the floor."""
         attempt = 0
         while True:
             call_params = dict(params)
             if state is not None and "sysparm_limit" in call_params:
                 call_params["sysparm_limit"] = state.page_size
-            url = f"{self.base_url}{path}?{urllib.parse.urlencode(call_params)}"
+            query_string = f"?{urllib.parse.urlencode(call_params)}" if call_params else ""
             req = urllib.request.Request(
-                url,
+                f"{self.base_url}{path}{query_string}",
                 method="GET",
-                headers={"Authorization": self._authorization, "Accept": "application/json"},
+                headers={"Authorization": self._authorization, "Accept": accept},
             )
             if state is not None:
                 state.requests += 1
@@ -298,11 +434,58 @@ class ServiceNowClient:
         return table
 
     @staticmethod
-    def _scope(table: str, query: str | None, include_drafts: bool) -> str:
+    def _scope(
+        table: str, query: str | None, include_drafts: bool, cmdb_classes: Iterable[str] = ()
+    ) -> str:
         parts = [validate_encoded_query(query)]
         if table == "kb_knowledge" and not include_drafts:
             parts.append(f"workflow_state={SERVICENOW_PUBLISHED_STATE}")
+        if table in SERVICENOW_CMDB_TABLES:
+            classes = validate_cmdb_classes(cmdb_classes)
+            if not classes:
+                raise ServiceNowError(f"CMDB table {table!r} requires an explicit class allowlist")
+            joined = ",".join(classes)
+            if table == "cmdb_ci":
+                parts.append(f"sys_class_nameIN{joined}")
+            else:  # a relationship is in scope only when both endpoints are
+                parts.extend((f"parent.sys_class_nameIN{joined}", f"child.sys_class_nameIN{joined}"))
         return "^".join(p for p in parts if p)
+
+    @staticmethod
+    def _check_children(child_tables: Iterable[str], allow_tables: Sequence[str] | None) -> tuple[str, ...]:
+        """Validate child tables: only the known child tables, each inside the profile allowlist."""
+        wanted = tuple(c for c in SERVICENOW_CHILD_TABLES if c in set(child_tables))
+        unknown = sorted(set(child_tables) - set(SERVICENOW_CHILD_TABLES))
+        if unknown:
+            raise ServiceNowError(
+                f"Unsupported child table {unknown[0]!r}; supported: {', '.join(SERVICENOW_CHILD_TABLES)}"
+            )
+        if allow_tables is not None:
+            missing = [c for c in wanted if c not in allow_tables]
+            if missing:
+                raise ServiceNowError(f"Child table {missing[0]!r} is not in allowed ServiceNow tables")
+        return wanted
+
+    def cursor_scope_key(
+        self,
+        table: str,
+        *,
+        query: str | None = None,
+        include_drafts: bool = False,
+        child_tables: Iterable[str] = (),
+        cmdb_classes: Iterable[str] = (),
+    ) -> str:
+        """Cursor scope for a table; enabling child records opens a new scope so earlier cursors never skip them."""
+        children = ",".join(c for c in SERVICENOW_CHILD_TABLES if c in set(child_tables)) if table in (
+            SERVICENOW_TICKET_TABLES
+        ) else ""
+        return build_scope_key(
+            SERVICENOW_CONNECTOR,
+            instance=self.base_url,
+            table=table,
+            query=self._scope(table, query, include_drafts, cmdb_classes),
+            extra=f"children:{children}" if children else None,
+        )
 
     # -- reads ------------------------------------------------------------------
 
@@ -314,12 +497,13 @@ class ServiceNowClient:
         query: str | None = None,
         allow_tables: Sequence[str] | None = None,
         include_drafts: bool = False,
+        cmdb_classes: Iterable[str] = (),
     ) -> dict[str, Any]:
-        """Read one record through the same scope as a scan (profile query, published-only knowledge)."""
+        """Read one record through the same scope as a scan (profile query, published-only knowledge, CMDB classes)."""
         table = self._check_table(table, allow_tables)
         if not SERVICENOW_SYS_ID_RE.fullmatch(sys_id):
             raise ServiceNowError(f"Invalid sys_id: {sys_id!r}")
-        scope = self._scope(table, query, include_drafts)
+        scope = self._scope(table, query, include_drafts, cmdb_classes)
         state = _ScanState(SERVICENOW_MIN_PAGE_SIZE)
         rows = self._fetch_page(table, "^".join(p for p in (scope, f"sys_id={sys_id}") if p), state)
         if len(rows) != 1 or _scalar(rows[0].get("sys_id")) != sys_id:
@@ -360,6 +544,7 @@ class ServiceNowClient:
         allow_tables: Sequence[str] | None = None,
         include_drafts: bool = False,
         is_known: Callable[[Mapping[str, Any]], bool] | None = None,
+        cmdb_classes: Iterable[str] = (),
     ) -> dict[str, Any]:
         """Keyset-scan a table in `(sys_updated_on, sys_id)` order and return rows plus the visibility envelope.
 
@@ -373,7 +558,20 @@ class ServiceNowClient:
         bounded incremental run, and a run cut off inside a tied timestamp resumes from the same watermark.
         """
         table = self._check_table(table, allow_tables)
-        scope = self._scope(table, query, include_drafts)
+        scope = self._scope(table, query, include_drafts, cmdb_classes)
+        return self._scan_scope(table, scope, since=since, limit=limit, page_size=page_size, is_known=is_known)
+
+    def _scan_scope(
+        self,
+        table: str,
+        scope: str,
+        *,
+        since: str | None = None,
+        limit: int | None = None,
+        page_size: int = SERVICENOW_DEFAULT_PAGE_SIZE,
+        is_known: Callable[[Mapping[str, Any]], bool] | None = None,
+    ) -> dict[str, Any]:
+        """The keyset scan behind `scan`, for an already validated table and scope (also used for child tables)."""
         state = _ScanState(max(SERVICENOW_MIN_PAGE_SIZE, min(int(page_size), 1000)))
         order = "ORDERBYsys_updated_on^ORDERBYsys_id"
 
@@ -463,14 +661,137 @@ class ServiceNowClient:
         limit: int | None = 50,
         allow_tables: Sequence[str] | None = None,
         include_drafts: bool = False,
+        cmdb_classes: Iterable[str] = (),
     ) -> list[dict[str, Any]]:
         return self.scan(
-            table, query=query, limit=limit, allow_tables=allow_tables, include_drafts=include_drafts
+            table,
+            query=query,
+            limit=limit,
+            allow_tables=allow_tables,
+            include_drafts=include_drafts,
+            cmdb_classes=cmdb_classes,
         )["rows"]
+
+    # -- child records ------------------------------------------------------------
+
+    @staticmethod
+    def _child_scope(child: str, table: str, sys_id: str) -> str:
+        if child == "sys_journal_field":
+            return f"name={table}^element_id={sys_id}^elementIN{','.join(JOURNAL_ELEMENTS)}"
+        if child == "sysapproval_approver":
+            return f"sysapproval={sys_id}"
+        return f"table_name={table}^table_sys_id={sys_id}"
+
+    def _download_attachment(self, row: Mapping[str, Any]) -> tuple[bytes | None, str | None]:
+        """Download and verify one attachment; returns (bytes, None) or (None, reason)."""
+        att_id = _scalar(row.get("sys_id"))
+        declared = _scalar(row.get("size_bytes"))
+        if declared.isdigit() and int(declared) > SERVICENOW_MAX_ATTACHMENT_BYTES:
+            return None, f"attachment {att_id}: exceeds the {SERVICENOW_MAX_ATTACHMENT_BYTES} byte limit"
+        response = self._get(f"{SERVICENOW_ATTACHMENT_API_PATH}/{att_id}/file", {}, accept="*/*")
+        data = response.body
+        if declared.isdigit() and len(data) != int(declared):
+            return None, f"attachment {att_id}: integrity check failed (length {len(data)} != declared {declared})"
+        digest = _scalar(row.get("hash")).lower()
+        if _SHA256_RE.fullmatch(digest) and hashlib.sha256(data).hexdigest() != digest:
+            return None, f"attachment {att_id}: integrity check failed (SHA-256 mismatch)"
+        return data, None
+
+    def _fetch_children(
+        self, table: str, row: Mapping[str, Any], child_tables: Sequence[str], page_size: int
+    ) -> tuple[dict[str, Any], list[AttachmentInput], list[str]]:
+        """Read a ticket's journals, approvals and attachments, reporting each child table's outcome.
+
+        Statuses: `complete` (rows read, possibly none), `incomplete` (rows hidden by ACLs, the count is
+        unavailable, or bytes failed verification), `denied` (HTTP 401/403) and `failed` (any other error).
+        """
+        sys_id = _scalar(row["sys_id"])
+        payload: dict[str, Any] = {"journals": [], "approvals": [], "attachments": [], "status": {}}
+        attachments: list[AttachmentInput] = []
+        errors: list[str] = []
+        for child in child_tables:
+            status: dict[str, Any] = {"status": "complete"}
+            try:
+                scanned = self._scan_scope(child, self._child_scope(child, table, sys_id), page_size=page_size)
+                rows = scanned["rows"]
+                if not scanned["envelope"]["complete"]:
+                    status = {"status": "incomplete", "reason": str(scanned["envelope"]["reason"])}
+                if child == "sys_journal_field":
+                    projected = [{k: _scalar(r.get(k)) for k in JOURNAL_FIELDS} for r in rows]
+                    payload["journals"] = sorted(projected, key=lambda r: (r["sys_created_on"], r["sys_id"]))
+                elif child == "sysapproval_approver":
+                    payload["approvals"] = [{k: _scalar(r.get(k)) for k in APPROVAL_FIELDS} for r in rows]
+                else:
+                    for att_row in rows:
+                        entry = {k: _scalar(att_row.get(k)) for k in ATTACHMENT_FIELDS}
+                        data, reason = self._download_attachment(att_row)
+                        if data is None:
+                            status = {"status": "incomplete", "reason": str(reason)}
+                            errors.append(f"{child}: {reason}")
+                            continue
+                        entry.update(sha256=hashlib.sha256(data).hexdigest(), byte_length=len(data))
+                        payload["attachments"].append(entry)
+                        name = sanitize_filename(
+                            _scalar(att_row.get("file_name")), fallback=f"att-{entry['sys_id']}.bin"
+                        )
+                        mime = _scalar(att_row.get("content_type")) or guess_mime(name)
+                        attachments.append(
+                            AttachmentInput(attachment_id=entry["sys_id"], filename=name, data=data, mime=mime)
+                        )
+            except ServiceNowError as exc:
+                denied = exc.status in {401, 403}
+                status = {"status": "denied" if denied else "failed", "reason": str(exc)}
+            if status["status"] != "complete" and not any(e.startswith(f"{child}:") for e in errors):
+                errors.append(f"{child}: {status['status']}: {status.get('reason', '')}")
+            payload["status"][child] = status
+        return payload, attachments, errors
+
+    def _changed_parent_rows(
+        self,
+        table: str,
+        scope: str,
+        child_tables: Sequence[str],
+        *,
+        since: str,
+        exclude: set[str],
+        page_size: int,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """Find tickets whose only change since `since` is a child record (an attachment or approval edit).
+
+        Returns the extra parent rows and the reasons discovery could not be completed.
+        """
+        parent_field = {"sys_journal_field": "element_id", "sysapproval_approver": "sysapproval"}
+        extra_scope = {"sys_journal_field": f"name={table}", "sys_attachment": f"table_name={table}"}
+        parent_ids: dict[str, None] = {}
+        problems: list[str] = []
+        for child in child_tables:
+            try:
+                scanned = self._scan_scope(child, extra_scope.get(child, ""), since=since, page_size=page_size)
+            except ServiceNowError as exc:
+                problems.append(f"child_discovery_failed: {child}: {exc}")
+                continue
+            if not scanned["envelope"]["complete"]:
+                problems.append(f"child_discovery_incomplete: {child}: {scanned['envelope']['reason']}")
+            for row in scanned["rows"]:
+                pid = _scalar(row.get(parent_field.get(child, "table_sys_id")))
+                if SERVICENOW_SYS_ID_RE.fullmatch(pid) and pid not in exclude:
+                    parent_ids.setdefault(pid)
+        found: list[dict[str, Any]] = []
+        ids = list(parent_ids)
+        for start in range(0, len(ids), 50):
+            chunk = ids[start : start + 50]
+            state = _ScanState(max(SERVICENOW_MIN_PAGE_SIZE, len(chunk)))
+            query = "^".join(p for p in (scope, f"sys_idIN{','.join(chunk)}") if p)
+            found.extend(self._fetch_page(table, query, state))
+        return found, problems
 
     # -- collection -------------------------------------------------------------
 
-    def collect_table(
+    def collect_table(self, bucket: CollectorBucket, table: str, **kwargs: Any) -> list[StoredReceipt]:
+        """Collect one table into the bucket; see `collect_table_report` for the arguments."""
+        return self.collect_table_report(bucket, table, **kwargs).stored
+
+    def collect_table_report(
         self,
         bucket: CollectorBucket,
         table: str,
@@ -489,14 +810,21 @@ class ServiceNowClient:
         overlap_seconds: int = DEFAULT_OVERLAP_SECONDS,
         profile: str = "default",
         cursor_store: CursorStore | None = None,
-    ) -> list[StoredReceipt]:
+        child_tables: Iterable[str] = (),
+        cmdb_classes: Iterable[str] = (),
+    ) -> CollectReport:
         table = self._check_table(table, allow_tables)
+        requested_children = self._check_children(tuple(child_tables), allow_tables)
+        children = requested_children if table in SERVICENOW_TICKET_TABLES else ()
+        classes = validate_cmdb_classes(cmdb_classes) if table in SERVICENOW_CMDB_TABLES else ()
         wanted = list(dict.fromkeys(s.strip() for s in sys_ids if s.strip()))
         markings = list(explicit_markings)
         use_incremental = bool(incremental and not full_rescan and not wanted)
         store = cursor_store or CursorStore(bucket)
-        scope_query = self._scope(table, query, include_drafts)
-        scope_key = build_scope_key(SERVICENOW_CONNECTOR, instance=self.base_url, table=table, query=scope_query)
+        scope_query = self._scope(table, query, include_drafts, classes)
+        scope_key = self.cursor_scope_key(
+            table, query=query, include_drafts=include_drafts, child_tables=children, cmdb_classes=classes
+        )
 
         def known(row: Mapping[str, Any]) -> StoredReceipt | None:
             """Same sys_mod_count + sys_updated_on already retained (same handling floor): no new receipt."""
@@ -512,9 +840,17 @@ class ServiceNowClient:
                 source_scope=source_scope,
             )
 
+        since: str | None = None
         if wanted:
             rows = [
-                self.get_record(table, s, query=query, allow_tables=allow_tables, include_drafts=include_drafts)
+                self.get_record(
+                    table,
+                    s,
+                    query=query,
+                    allow_tables=allow_tables,
+                    include_drafts=include_drafts,
+                    cmdb_classes=classes,
+                )
                 for s in wanted
             ]
             envelope: dict[str, Any] = {"acl_check": "direct-get", "complete": True, "visible_count": len(rows)}
@@ -522,25 +858,37 @@ class ServiceNowClient:
             prior = store.get_cursor(SERVICENOW_CONNECTOR, scope_key, profile=profile) if use_incremental else None
             since = (
                 format_servicenow_watermark(prior.watermark_updated_at, overlap_seconds=overlap_seconds)
-                if prior is not None
+                if prior is not None and prior.watermark_updated_at
                 else None
             )
-            scanned = self.scan(
+            scanned = self._scan_scope(
                 table,
-                query=query,
+                scope_query,
                 since=since,
                 limit=limit,
                 page_size=page_size,
-                allow_tables=allow_tables,
-                include_drafts=include_drafts,
                 is_known=lambda row: known(row) is not None,
             )
-            rows, envelope = scanned["rows"], scanned["envelope"]
+            rows, envelope = scanned["rows"], dict(scanned["envelope"])
+            if children and since is not None:
+                extra_rows, problems = self._changed_parent_rows(
+                    table,
+                    scope_query,
+                    children,
+                    since=since,
+                    exclude={_scalar(r["sys_id"]) for r in rows},
+                    page_size=page_size,
+                )
+                rows = sorted(
+                    [*rows, *extra_rows], key=lambda r: (_scalar(r["sys_updated_on"]), _scalar(r["sys_id"]))
+                )
+                if problems:
+                    envelope.update(complete=False, reason="; ".join(problems))
 
         completeness = "complete" if envelope["complete"] else "partial"
         stored: list[StoredReceipt] = []
         for row in rows:
-            if completeness == "complete":
+            if completeness == "complete" and not children:
                 hit = known(row)
                 if hit is not None:
                     stored.append(hit)
@@ -555,6 +903,8 @@ class ServiceNowClient:
                     explicit_cui=explicit_cui,
                     explicit_markings=markings,
                     source_scope=source_scope,
+                    child_tables=children,
+                    page_size=page_size,
                 )
             )
 
@@ -570,7 +920,58 @@ class ServiceNowClient:
                 skipped_count=sum(1 for s in stored if not s.created),
                 overlap_seconds=overlap_seconds,
             )
-        return stored
+        proves_absence = (
+            not wanted
+            and since is None
+            and limit is None
+            and not envelope.get("truncated")
+            and all(s.receipt["scan_completeness"] == "complete" for s in stored)
+            and envelope["complete"]
+        )
+        unobserved = self._reconcile_observed(
+            bucket, scope_key, stored, complete=proves_absence, record=not wanted
+        )
+        return CollectReport(stored=stored, unobserved=unobserved)
+
+    @staticmethod
+    def _reconcile_observed(
+        bucket: CollectorBucket, scope_key: str, stored: Sequence[StoredReceipt], *, complete: bool, record: bool
+    ) -> list[dict[str, str]]:
+        """Track which records a scope has shown, and report retained ones a later complete scan no longer shows.
+
+        Membership is rebuildable state (`state/servicenow-observed.json`), never receipt data. "Unobserved" is
+        not "deleted": a record can leave a scope by retirement, a class or query change, or an ACL change, and
+        `sys_audit_delete` is typically unreadable. Receipts and blobs are never touched, a bounded, incremental
+        or partial run only adds observations, and an unobserved record is reported until it reappears.
+        """
+        if not record:
+            return []
+        seen = {str(s.receipt["origin"]["upstream_id"]): s.receipt["receipt_id"] for s in stored}
+        path = bucket.root / "state" / SERVICENOW_OBSERVED_FILENAME
+        with bucket.lock():
+            doc: dict[str, Any] = {"schema": SERVICENOW_OBSERVED_SCHEMA, "scopes": {}}
+            if path.is_file() and not path.is_symlink():
+                try:
+                    loaded = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(loaded.get("scopes"), dict):
+                        doc["scopes"] = loaded["scopes"]
+                except (OSError, ValueError, AttributeError):
+                    doc["scopes"] = {}  # unreadable state is rebuilt by the next complete run
+            entry = doc["scopes"].get(scope_key) or {}
+            observed = {str(i) for i in entry.get("observed", [])} | set(seen)
+            unobserved = {str(i) for i in entry.get("unobserved", [])} - set(seen)
+            if complete:
+                unobserved |= {i for i in observed if i not in seen}
+                observed = set(seen)
+            doc["scopes"][scope_key] = {"observed": sorted(observed), "unobserved": sorted(unobserved)}
+            write_private_bytes(path, canonical_json_bytes(doc))
+            latest = {
+                str(r["origin"]["upstream_id"]): r["receipt_id"]
+                for r in bucket.iter_receipts(connector=SERVICENOW_CONNECTOR, latest_only=True)
+            }
+        return [
+            {"upstream_id": i, "receipt_id": latest[i]} for i in sorted(unobserved) if i in latest
+        ]
 
     def _record_row(
         self,
@@ -583,9 +984,22 @@ class ServiceNowClient:
         explicit_cui: bool,
         explicit_markings: list[str],
         source_scope: str,
+        child_tables: Sequence[str] = (),
+        page_size: int = SERVICENOW_DEFAULT_PAGE_SIZE,
     ) -> StoredReceipt:
         sys_id = _scalar(row["sys_id"])
         normalized = record_to_normalized(table, row, instance=self.base_url)
+        attachments: list[AttachmentInput] = []
+        child_errors: list[str] = []
+        journal_text = ""
+        if child_tables:
+            payload, attachments, child_errors = self._fetch_children(table, row, child_tables, page_size)
+            normalized["children"] = payload
+            journal_text = "\n".join(
+                [*(j["value"] for j in payload["journals"]), *(a["comments"] for a in payload["approvals"])]
+            )
+            if child_errors:
+                completeness = "partial"
         stem = f"{table}-{sys_id}"
         renditions = [
             RenditionInput(
@@ -596,6 +1010,7 @@ class ServiceNowClient:
             )
         ]
         prose = f"{normalized['fields'].get('short_description', '')}\n\n{_scalar(row.get('description'))}\n"
+        prose += f"{journal_text}\n" if journal_text else ""
         if table == "kb_knowledge":
             markdown = record_to_markdown(table, row, instance=self.base_url).encode("utf-8")
             renditions.append(
@@ -625,8 +1040,15 @@ class ServiceNowClient:
         if table == "kb_knowledge":
             metadata["kb_version"] = _scalar(row.get("version"))
             metadata["workflow_state"] = _scalar(row.get("workflow_state"))
-        if completeness != "complete":
-            metadata["errors"] = [str(envelope.get("reason") or "incomplete visibility")]
+        if table == "cmdb_ci":
+            metadata["sys_class_name"] = _scalar(row.get("sys_class_name"))
+        if child_tables:
+            metadata["child_status"] = {k: v["status"] for k, v in normalized["children"]["status"].items()}
+        errors = list(child_errors)
+        if not envelope["complete"]:
+            errors.append(str(envelope.get("reason") or "incomplete visibility"))
+        if errors:
+            metadata["errors"] = errors
         return bucket.record(
             connector=SERVICENOW_CONNECTOR,
             origin_kind="declared-remote",
@@ -639,6 +1061,7 @@ class ServiceNowClient:
             artifact_filename=f"{stem}.json",
             artifact_mime="application/json",
             renditions=renditions,
+            attachments=attachments,
             handling=handling,
             metadata=metadata,
             scan_completeness=completeness,

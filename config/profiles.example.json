@@ -109,12 +109,23 @@
       "servicenow": {
         "allow_tables": [
           "incident",
-          "kb_knowledge"
+          "problem",
+          "change_request",
+          "kb_knowledge",
+          "sys_journal_field",
+          "sysapproval_approver",
+          "sys_attachment",
+          "cmdb_ci",
+          "cmdb_rel_ci"
         ],
         "queries": {
           "incident": "priority<=3"
         },
-        "include_drafts": false
+        "include_drafts": false,
+        "cmdb_classes": [
+          "cmdb_ci_server",
+          "cmdb_ci_appl"
+        ]
       },
       "consumers": {
         "service-desk-librarian": {
