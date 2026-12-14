@@ -1,16 +1,18 @@
-"""Strictly read-only Google Drive v3 metadata client (GET only; `drive.readonly` or an rclone read-only token).
+"""Strictly read-only Google Drive v3 client (GET only; `drive.readonly` or an rclone read-only token).
 
-This client never downloads file content. It lists files, shared drives and the changes feed so the
-inventory can record durable file IDs and locations. Revision strings follow `collector.versions`.
+Inventory code uses only the metadata calls (files, shared drives, changes feed). Collection code additionally
+calls `download` (`alt=media`) and `export` (native Docs, Sheets and Slides). Revision strings follow
+`collector.versions`.
 """
 
 from __future__ import annotations
 
 import re
+import urllib.parse
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
-from collector.connectors import HttpOpener, http_get_json
+from collector.connectors import HttpOpener, http_get_bytes, http_get_json
 from collector.constants import (
     GDRIVE_API_BASE,
     GDRIVE_FOLDER_MIME,
@@ -34,6 +36,13 @@ class DriveError(RuntimeError):
     def __init__(self, message: str, *, status: int | None = None) -> None:
         super().__init__(message)
         self.status = status
+
+
+def _with_status(exc: DriveError) -> DriveError:
+    match = _STATUS_RE.match(str(exc))
+    if match and exc.status is None:
+        return DriveError(str(exc), status=int(match.group(1)))
+    return exc
 
 
 class DriveClient:
@@ -62,10 +71,21 @@ class DriveClient:
                 non_json_message=f"Non-JSON response from Drive {path}",
             )
         except DriveError as exc:
-            match = _STATUS_RE.match(str(exc))
-            if match and exc.status is None:
-                raise DriveError(str(exc), status=int(match.group(1))) from exc
-            raise
+            raise _with_status(exc) from exc
+
+    def _get_bytes(self, path: str, params: Mapping[str, Any]) -> bytes:
+        clean = {k: v for k, v in params.items() if v is not None}
+        url = f"{self.api_base}/{path.lstrip('/')}?{urllib.parse.urlencode(clean)}"
+        try:
+            return http_get_bytes(
+                url,
+                headers={"Authorization": f"Bearer {self._token_provider()}", "Accept": "*/*"},
+                opener=self._opener,
+                timeout=300,
+                error_cls=DriveError,
+            )
+        except DriveError as exc:
+            raise _with_status(exc) from exc
 
     def _pages(self, path: str, params: dict[str, Any], key: str) -> Iterator[dict[str, Any]]:
         token: str | None = None
@@ -97,8 +117,42 @@ class DriveClient:
                 raise DriveError("Drive reported an incomplete search; the listing is not trustworthy")
             yield from page.get("files") or []
 
+    def list_children(
+        self, folder_id: str, *, include_trashed: bool = False, page_size: int = 500
+    ) -> list[dict[str, Any]]:
+        """Direct children of a folder (or a shared-drive root), across My Drive and shared drives."""
+        query = f"'{folder_id}' in parents"
+        if not include_trashed:
+            query += " and trashed = false"
+        params: dict[str, Any] = {
+            "q": query,
+            "corpora": "allDrives",
+            "supportsAllDrives": "true",
+            "includeItemsFromAllDrives": "true",
+            "pageSize": max(1, min(page_size, MAX_PAGE_SIZE)),
+            "fields": f"nextPageToken,incompleteSearch,files({FILE_FIELDS})",
+        }
+        rows: list[dict[str, Any]] = []
+        for page in self._pages("/files", params, "nextPageToken"):
+            if page.get("incompleteSearch"):
+                raise DriveError("Drive reported an incomplete search; the listing is not trustworthy")
+            rows.extend(page.get("files") or [])
+        return rows
+
     def get_file(self, file_id: str, *, fields: str = "id,name,parents,driveId") -> dict[str, Any]:
         return self._get(f"/files/{file_id}", {"fields": fields, "supportsAllDrives": "true"})
+
+    def get_file_meta(self, file_id: str) -> dict[str, Any]:
+        """Full inventory/collection metadata for one file (`FILE_FIELDS`)."""
+        return self.get_file(file_id, fields=FILE_FIELDS)
+
+    def download(self, file_id: str) -> bytes:
+        """Fetch the bytes of a binary (non-native) file with a read-only GET (`alt=media`)."""
+        return self._get_bytes(f"/files/{file_id}", {"alt": "media", "supportsAllDrives": "true"})
+
+    def export(self, file_id: str, mime_type: str) -> bytes:
+        """Export a native Google Docs, Sheets or Slides file to an explicit MIME type with a read-only GET."""
+        return self._get_bytes(f"/files/{file_id}/export", {"mimeType": mime_type})
 
     # -- shared drives ----------------------------------------------------------
 

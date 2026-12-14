@@ -118,6 +118,7 @@ class ProfileConfig:
     instance_root: Path | None = None
     gdrive_collections: tuple[str, ...] = ()
     gdrive_allow_drives: tuple[str, ...] = ()
+    gdrive_collect_roots: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -147,6 +148,7 @@ class ProfileConfig:
             "gdrive": {
                 "collections": list(self.gdrive_collections),
                 "allow_drives": list(self.gdrive_allow_drives),
+                "collect_roots": list(self.gdrive_collect_roots),
             },
             "consumers": {c.name: c.to_dict() for c in self.consumers},
         }
@@ -709,6 +711,14 @@ def validate_profiles_payload(
         ):
             raise ConfigError(f"Profile {raw_name!r} gdrive.allow_drives must be a list of shared-drive IDs")
         gdrive_drives = tuple(dict.fromkeys(d.strip() for d in raw_drives))
+        raw_roots = raw_gdrive.get("collect_roots", [])
+        if not isinstance(raw_roots, list) or not all(
+            isinstance(r, str) and GDRIVE_ID_RE.fullmatch(r.strip()) for r in raw_roots
+        ):
+            raise ConfigError(
+                f"Profile {raw_name!r} gdrive.collect_roots must be a list of Drive folder or shared-drive IDs"
+            )
+        gdrive_roots = tuple(dict.fromkeys(r.strip() for r in raw_roots))
         gdrive_collections = tuple(dict.fromkeys(raw_collections))
         if "shared-drive" in gdrive_collections and not gdrive_drives:
             raise ConfigError(f"Profile {raw_name!r} gdrive.collections lists shared-drive but allow_drives is empty")
@@ -779,6 +789,7 @@ def validate_profiles_payload(
             instance_root=root,
             gdrive_collections=gdrive_collections,
             gdrive_allow_drives=gdrive_drives,
+            gdrive_collect_roots=gdrive_roots,
         )
 
     default_profile = payload.get("default_profile")

@@ -1,7 +1,7 @@
 # The Collector
 
 The Collector copies records and files from your team's external tools (Jira,
-Confluence, Gmail, `.eml` mail exports, and local dropbox folders) into a
+Confluence, Gmail, `.eml` mail exports, Google Drive, and local dropbox folders) into a
 private local bucket. Every item is stored once by SHA-256 hash alongside a
 provenance receipt (`collector.receipt/v1`) that records its origin, version,
 and handling markings.
@@ -296,7 +296,44 @@ collector email eml-list ~/mail-inbox
 collector email eml-collect ~/mail-inbox
 ```
 
-### 4. Other collectors (`collector peers`, `collector locate`)
+### 4. Google Drive (`collector gdrive`)
+
+Collects files under folders or shared drives that the owner approved, with read-only `GET` requests
+(`drive.readonly`). Put `COLLECTOR_GDRIVE_RCLONE_REMOTE` (an rclone remote holding a read-only token) or
+`COLLECTOR_GDRIVE_BEARER_TOKEN` in the environment or a `0600` `gdrive.env`. Never pass a token as an argument.
+
+```bash
+# Approve the scope in the profile first (gdrive.collect_roots: folder or shared-drive IDs):
+collector --profile alpha-program gdrive collect
+collector --profile alpha-program sync --connector gdrive --export --material-only
+
+# Without a profile, name the roots explicitly:
+collector gdrive collect --bucket B --folder 1SyntheticFolderId --drive-id 0ASyntheticDriveA1 --max 200
+```
+
+- **Scope.** Only files below a listed root are read. With a profile, `--folder` and `--drive-id` must be
+  among its `gdrive.collect_roots`. Trashed files and shortcuts are not collected (shortcuts are listed as
+  skipped). Run `collector inventory scan` first to see what exists and where.
+- **Renditions.** Binary files keep their exact bytes, checked against Drive's `md5Checksum`. Google Docs,
+  Sheets and Slides are exported to `.docx`, `.xlsx` and `.pptx`. Docs and Slides also keep a `plain-text`
+  rendition. A file that changes while it is exported is not recorded and is retried on the next run.
+- **Identity and versions.** Receipts key on the durable Drive file ID, so a rename or move is not a new
+  item. `upstream_version` is `rev:<headRevisionId>;md5:<md5Checksum>` for binary files and
+  `v<version>;export=<MIME>` for native files.
+- **Re-runs.** The collector compares the upstream version before it fetches bytes. Unchanged items cost one
+  metadata read and add no receipt. A changed revision adds a new receipt and keeps the old one. `--max`
+  limits fetched files per run, not unchanged ones, so repeated runs finish a large tree.
+- **Not seen is not deleted.** After a complete run, items retained from a root that Drive no longer lists
+  appear under `unobserved` in the report. Receipts and blobs stay. A partial run never reports `unobserved`.
+  Membership per root is kept in rebuildable `state/gdrive-observed.json`, so a file moved between approved
+  roots is tracked under its new root without a new receipt.
+- **Exit code.** `1` when the run is partial (errors, or the `--max` limit was reached), for `gdrive collect`
+  and for `sync`. Receipts already written stay valid.
+- **Handling.** Receipts take the profile's handling floor (`--cui`, `--marking`) and detect CUI banners in
+  text. Handoff uses the normal exports: `collector export librarian-drop` or `cohort-inbox`. The Librarian
+  reviews and selects; this connector sets no review or selection state.
+
+### 5. Other collectors (`collector peers`, `collector locate`)
 
 A collector can use other collectors as read-only sources, so a program-level
 collector can track everything beneath its product collectors without

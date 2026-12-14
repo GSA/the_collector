@@ -48,6 +48,32 @@ GDRIVE_FOLDER_MIME = "application/vnd.google-apps.folder"
 GDRIVE_SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
 GDRIVE_NATIVE_MIME_PREFIX = "application/vnd.google-apps."
 GDRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{5,128}$")
+# Native Google files are exported to Office formats the Librarian already ingests; text/plain is a companion
+# rendition where Drive offers a faithful one (Sheets have none: CSV export covers only the first sheet).
+GDRIVE_NATIVE_EXPORTS: dict[str, tuple[str, str]] = {
+    "application/vnd.google-apps.document": (
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".docx",
+    ),
+    "application/vnd.google-apps.spreadsheet": (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ".xlsx",
+    ),
+    "application/vnd.google-apps.presentation": (
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ".pptx",
+    ),
+}
+GDRIVE_TEXT_EXPORTS = frozenset(
+    {"application/vnd.google-apps.document", "application/vnd.google-apps.presentation"}
+)
+GDRIVE_TEXT_EXPORT_MIME = "text/plain"
+GDRIVE_DEFAULT_COLLECT_LIMIT = 500
+GDRIVE_MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
+GDRIVE_MAX_FOLDER_DEPTH = 64
+# Rebuildable per-root observation state for collection (never part of receipts).
+GDRIVE_OBSERVED_FILENAME = "gdrive-observed.json"
+GDRIVE_OBSERVED_SCHEMA = "collector.gdrive-observed/v1"
 GDRIVE_COLLECTION_USER = "user"
 GDRIVE_COLLECTION_DRIVE = "drive"
 

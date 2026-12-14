@@ -10,7 +10,7 @@ own authority boundaries:
 - **The Collector (`the_collector`)** owns:
   - Read-only external source connectors (Gmail Apps Script web app + `.eml`
     files, Atlassian Jira REST + Jira RSS/XML exports, Atlassian Confluence
-    REST spaces/pages, and post-MVP Google Drive).
+    REST spaces/pages, and Google Drive folders and shared drives).
   - Local file dropbox scanning (`human-dropbox`), filtering OS/browser sidecars
     such as Windows `:Zone.Identifier` streams, temporary files, and symlinks.
   - Immutable content-addressed blob storage (`blobs/sha256/<prefix>/<sha256>`)
@@ -344,6 +344,30 @@ raise `VersionError` instead of guessing.
      numeric `page_id` + `version.number`, retaining raw page JSON +
      `storage-xhtml` + `markdown` renditions + child attachments with explicit
      `"partial"` reporting if any attachment download fails.
+
+4. **Google Drive (`collector gdrive collect`, `7gcf`)**:
+   - Strictly read-only (`GET` only, `drive.readonly` or an rclone read-only token). The client adds `alt=media`
+     downloads and native `files.export` to the metadata calls the inventory already uses.
+   - Scope is explicit: a profile lists `gdrive.collect_roots` (folder or shared-drive IDs), and traversal never
+     leaves them. Trashed files are not collected, shortcuts are reported as skipped, and files over 100 MiB
+     or native types without an export mapping (forms, drawings) are reported as skipped.
+   - Receipts use `origin.connector = gdrive`, `system = gdrive`, and the durable `fileId` as `upstream_id`, so a
+     rename or move never mints a new identity. `metadata` records `path`, `collect_root`, `drive_id`,
+     `parents`, `source_mime`, `modifiedTime`, `headRevisionId`/`md5Checksum`/`version`, and `export_mime`.
+   - Binary files retain exact bytes verified against `md5Checksum`; native Docs, Sheets and Slides export to
+     Office formats (`docx`, `xlsx`, `pptx`) with `plain-text` companions for Docs and Slides. The native
+     version never claims the exported bytes are a native checksum, and the export MIME is part of the
+     version, so two export formats of one version stay distinct.
+   - Re-runs preflight the upstream version first and fetch nothing for unchanged items. A file whose
+     revision changes during an export is not recorded. A failed companion export records a `partial` receipt
+     that a later run replaces with a `complete` one.
+   - A complete run reports retained items that a root no longer lists as `unobserved`. Per-root membership is
+     rebuildable state in `state/gdrive-observed.json` (not receipt metadata), so an unchanged file that moves
+     between approved roots is tracked under its new root. Receipts and blobs are never removed, because Drive
+     hides trashed, removed and access-revoked files the same way. The `--max` budget counts fetched files
+     only, so reruns of a large tree always make progress.
+   - Handoff to `the_librarian` uses the existing `librarian-drop` and `cohort-inbox` exports. No review or
+     selection state is written; selection stays human.
 
 ## 6. Handoff Bridges to The Librarian and The Engineer
 
