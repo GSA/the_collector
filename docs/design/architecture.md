@@ -361,8 +361,11 @@ raise `VersionError` instead of guessing.
    - Re-runs preflight the upstream version first and fetch nothing for unchanged items. A file whose
      revision changes during an export is not recorded. A failed companion export records a `partial` receipt
      that a later run replaces with a `complete` one.
-   - A complete run reports retained items that a root no longer lists as `unobserved`. Receipts and blobs are
-     never removed, because Drive hides trashed, removed and access-revoked files the same way.
+   - A complete run reports retained items that a root no longer lists as `unobserved`. Per-root membership is
+     rebuildable state in `state/gdrive-observed.json` (not receipt metadata), so an unchanged file that moves
+     between approved roots is tracked under its new root. Receipts and blobs are never removed, because Drive
+     hides trashed, removed and access-revoked files the same way. The `--max` budget counts fetched files
+     only, so reruns of a large tree always make progress.
    - Handoff to `the_librarian` uses the existing `librarian-drop` and `cohort-inbox` exports. No review or
      selection state is written; selection stays human.
 

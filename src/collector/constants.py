@@ -69,6 +69,9 @@ GDRIVE_TEXT_EXPORT_MIME = "text/plain"
 GDRIVE_DEFAULT_COLLECT_LIMIT = 500
 GDRIVE_MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
 GDRIVE_MAX_FOLDER_DEPTH = 64
+# Rebuildable per-root observation state for collection (never part of receipts).
+GDRIVE_OBSERVED_FILENAME = "gdrive-observed.json"
+GDRIVE_OBSERVED_SCHEMA = "collector.gdrive-observed/v1"
 GDRIVE_COLLECTION_USER = "user"
 GDRIVE_COLLECTION_DRIVE = "drive"
 

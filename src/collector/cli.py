@@ -1148,8 +1148,10 @@ def run(argv: list[str] | None = None) -> int:
             return 0
 
         if args.domain == "sync":
-            _print_json(_run_profile_sync(args))
-            return 0
+            sync_summary = _run_profile_sync(args)
+            _print_json(sync_summary)
+            partial = any(r["scan_completeness"] != "complete" for r in sync_summary["gdrive"])
+            return 1 if partial else 0
 
         if args.domain in {"manifest", "peers", "locate", "resolve"}:
             _run_federation_command(args)

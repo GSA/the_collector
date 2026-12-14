@@ -10,12 +10,13 @@ are fetched, and nothing here ever writes to, moves, or deletes anything in Driv
 from __future__ import annotations
 
 import hashlib
+import json
 import mimetypes
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import PurePosixPath
 from typing import Any
 
-from collector.bucket import CollectorBucket, RenditionInput, StoredReceipt
+from collector.bucket import CollectorBucket, RenditionInput, StoredReceipt, canonical_json_bytes, write_private_bytes
 from collector.connectors.gdrive import DriveClient, DriveError, is_folder, is_shortcut
 from collector.constants import (
     GDRIVE_DEFAULT_COLLECT_LIMIT,
@@ -25,6 +26,8 @@ from collector.constants import (
     GDRIVE_MAX_FOLDER_DEPTH,
     GDRIVE_NATIVE_EXPORTS,
     GDRIVE_NATIVE_MIME_PREFIX,
+    GDRIVE_OBSERVED_FILENAME,
+    GDRIVE_OBSERVED_SCHEMA,
     GDRIVE_TEXT_EXPORT_MIME,
     GDRIVE_TEXT_EXPORTS,
 )
@@ -122,8 +125,9 @@ class _Collector:
         self.skipped: list[dict[str, str]] = []
         self.errors: list[str] = []
         self.visited: set[str] = set()
-        self.seen: set[str] = set()
+        self.seen_by_root: dict[str, set[str]] = {}
         self.truncated = False
+        self.fetches = 0
 
     # -- traversal ---------------------------------------------------------------
 
@@ -140,19 +144,13 @@ class _Collector:
             self.errors.append(f"listing folder {folder_id} failed: {exc}")
             return
         for child in sorted(children, key=lambda m: (str(m.get("name") or ""), str(m["id"]))):
-            if self.truncated:
-                return
             name = str(child.get("name") or child["id"])
             if is_folder(child):
                 self.walk(str(child["id"]), f"{path}/{name}", root, depth + 1)
             elif is_shortcut(child):
-                self.seen.add(str(child["id"]))
                 self.skip(child, "shortcut")
             else:
-                self.seen.add(str(child["id"]))
-                if len(self.created) + len(self.unchanged) >= self.limit:
-                    self.truncated = True
-                    return
+                self.seen_by_root.setdefault(root, set()).add(str(child["id"]))
                 self.collect_file(child, path=path, root=root)
 
     def skip(self, meta: Mapping[str, Any], reason: str) -> None:
@@ -170,6 +168,14 @@ class _Collector:
                 self._collect_binary(meta, mime, path=path, root=root)
         except (DriveError, VersionError) as exc:
             self.errors.append(f"{file_id}: {exc}")
+
+    def _budget_left(self) -> bool:
+        """Only fetches spend the budget, so unchanged items never starve later files on reruns."""
+        if self.fetches >= self.limit:
+            self.truncated = True
+            return False
+        self.fetches += 1
+        return True
 
     def _hit(self, meta: Mapping[str, Any], upstream_version: str | None) -> StoredReceipt | None:
         if upstream_version is None:
@@ -245,6 +251,8 @@ class _Collector:
         if hit is not None:
             self.unchanged.append(hit.receipt["receipt_id"])
             return
+        if not self._budget_left():
+            return
         data = self.client.download(str(meta["id"]))
         expected_md5 = meta.get("md5Checksum")
         if expected_md5 and hashlib.md5(data, usedforsecurity=False).hexdigest() != str(expected_md5).lower():
@@ -277,6 +285,8 @@ class _Collector:
             self.unchanged.append(hit.receipt["receipt_id"])
             return
         file_id = str(meta["id"])
+        if not self._budget_left():
+            return
         data = self.client.export(file_id, export_mime)
         errors: list[str] = []
         renditions: list[RenditionInput] = []
@@ -336,10 +346,11 @@ def collect_gdrive(
         except DriveError as exc:
             state.errors.append(f"root {root}: {exc}")
             continue
+        state.seen_by_root.setdefault(root, set())
         state.walk(root, name, root)
         reports.append({"root": root, "name": name})
     complete = not state.errors and not state.truncated
-    unobserved = _unobserved(bucket, [r["root"] for r in reports], state.seen) if complete else []
+    unobserved = _reconcile(bucket, state.seen_by_root, complete=complete)
     return {
         "roots": reports,
         "created_receipts": state.created,
@@ -352,18 +363,46 @@ def collect_gdrive(
     }
 
 
-def _unobserved(bucket: CollectorBucket, roots: Sequence[str], seen: set[str]) -> list[dict[str, str]]:
-    """Items retained from these roots that a complete traversal no longer sees.
+def _reconcile(
+    bucket: CollectorBucket, seen_by_root: Mapping[str, set[str]], *, complete: bool
+) -> list[dict[str, str]]:
+    """Update the per-root observation state and report retained items a complete run no longer sees.
 
-    Drive hides trashed, removed and access-revoked files alike, so this reports "not observed", never
-    "deleted". Receipts and blobs stay in the bucket untouched.
+    Membership lives in rebuildable state (`state/gdrive-observed.json`), not in receipts, so an unchanged file
+    that moves between approved roots keeps its receipt and is tracked under its new root. Drive hides trashed,
+    removed and access-revoked files alike, so this reports "not observed", never "deleted". Receipts and blobs
+    stay untouched. A partial run only adds observations, so it can never cause a false report.
     """
-    missing: list[dict[str, str]] = []
-    for receipt in bucket.iter_receipts(connector="gdrive", latest_only=True):
-        meta = receipt["metadata"]
-        file_id = str(receipt["origin"]["upstream_id"])
-        if meta.get("collect_root") in roots and file_id not in seen:
-            missing.append({"file_id": file_id, "receipt_id": receipt["receipt_id"], "name": str(meta.get("name", ""))})
+    path = bucket.root / "state" / GDRIVE_OBSERVED_FILENAME
+    with bucket.lock():
+        previous: dict[str, set[str]] = {}
+        if path.is_file() and not path.is_symlink():
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8")).get("roots", {})
+                previous = {str(r): {str(i) for i in ids} for r, ids in raw.items()}
+            except OSError, ValueError, AttributeError:
+                previous = {}  # unreadable state is rebuilt by the next complete run
+        current = {root: set(ids) for root, ids in previous.items()}
+        moved_in = set().union(*seen_by_root.values()) if seen_by_root else set()
+        for root, ids in seen_by_root.items():
+            current[root] = ids if complete else current.get(root, set()) | ids
+        for root in current:
+            if root not in seen_by_root:
+                current[root] -= moved_in  # seen under another root now
+        missing: list[dict[str, str]] = []
+        if complete:
+            latest = {
+                str(r["origin"]["upstream_id"]): r for r in bucket.iter_receipts(connector="gdrive", latest_only=True)
+            }
+            held = set().union(*current.values()) if current else set()
+            for root in seen_by_root:
+                for file_id in sorted((previous.get(root, set()) - seen_by_root[root]) - held):
+                    receipt = latest.get(file_id)
+                    if receipt is not None:
+                        name = str(receipt["metadata"].get("name", ""))
+                        missing.append({"file_id": file_id, "receipt_id": receipt["receipt_id"], "name": name})
+        payload = {"schema": GDRIVE_OBSERVED_SCHEMA, "roots": {r: sorted(ids) for r, ids in sorted(current.items())}}
+        write_private_bytes(path, canonical_json_bytes(payload))
     return sorted(missing, key=lambda m: m["file_id"])
 
 

@@ -321,11 +321,14 @@ collector gdrive collect --bucket B --folder 1SyntheticFolderId --drive-id 0ASyn
   item. `upstream_version` is `rev:<headRevisionId>;md5:<md5Checksum>` for binary files and
   `v<version>;export=<MIME>` for native files.
 - **Re-runs.** The collector compares the upstream version before it fetches bytes. Unchanged items cost one
-  metadata read and add no receipt. A changed revision adds a new receipt and keeps the old one.
+  metadata read and add no receipt. A changed revision adds a new receipt and keeps the old one. `--max`
+  limits fetched files per run, not unchanged ones, so repeated runs finish a large tree.
 - **Not seen is not deleted.** After a complete run, items retained from a root that Drive no longer lists
   appear under `unobserved` in the report. Receipts and blobs stay. A partial run never reports `unobserved`.
-- **Exit code.** `1` when the run is partial (errors, or the `--max` limit was reached). Receipts already
-  written stay valid.
+  Membership per root is kept in rebuildable `state/gdrive-observed.json`, so a file moved between approved
+  roots is tracked under its new root without a new receipt.
+- **Exit code.** `1` when the run is partial (errors, or the `--max` limit was reached), for `gdrive collect`
+  and for `sync`. Receipts already written stay valid.
 - **Handling.** Receipts take the profile's handling floor (`--cui`, `--marking`) and detect CUI banners in
   text. Handoff uses the normal exports: `collector export librarian-drop` or `cohort-inbox`. The Librarian
   reviews and selects; this connector sets no review or selection state.

@@ -200,6 +200,28 @@ class CollectTests(CollectBase):
         self.assertEqual(len(report["created_receipts"]), 1)
         self.assertEqual(report["unobserved"], [])
 
+    def test_small_limit_makes_progress_across_reruns(self) -> None:
+        for expected in (1, 2, 3):
+            report = self.collect(limit=1)
+            self.assertEqual(len(self.bucket.iter_receipts(connector="gdrive", latest_only=True)), expected)
+        final = self.collect(limit=1)  # nothing left to fetch: unchanged items spend no budget
+        self.assertEqual(final["scan_completeness"], "complete")
+        self.assertFalse(final["truncated"])
+        self.assertEqual(report["created_receipts"].__len__(), 1)
+
+    def test_move_between_roots_is_tracked_under_the_new_root(self) -> None:
+        self.api.put(meta("proj-g", "Archive", mimeType=FOLDER, parents=["rootid"]))
+        self.collect(roots=["proj-f", "proj-g"])
+        self.api.put(
+            meta("file-1", "plan.pdf", parents=["proj-g"], size=str(len(PDF)), headRevisionId="rev1", md5Checksum=MD5)
+        )
+        moved = self.collect(roots=["proj-f", "proj-g"])
+        self.assertEqual(moved["created_receipts"], [])  # an unchanged move adds no receipt
+        self.assertEqual(moved["unobserved"], [])
+        self.api.remove("file-1")
+        gone = self.collect(roots=["proj-g"])  # only the new root is scanned
+        self.assertEqual([u["file_id"] for u in gone["unobserved"]], ["file-1"])
+
     def test_oversized_and_unsupported_native_files_are_skipped_visibly(self) -> None:
         self.api.put(meta("big-1", "huge.bin", parents=["proj-f"], size=str(10**12), headRevisionId="rb"))
         self.api.put(meta("form-1", "Survey", mimeType="application/vnd.google-apps.form", parents=["proj-f"]))
@@ -361,6 +383,18 @@ class CollectCliTests(CollectBase):
                 instance_root=self.root,
                 enforce_private=False,
             )
+
+    def test_sync_exits_nonzero_when_drive_collection_is_partial(self) -> None:
+        base = self.profile(["proj-f"])
+        self.api.contents["file-1"] = b"tampered"
+        summary = self.call([*base, "sync", "--connector", "gdrive"], expect=1)
+        self.assertEqual(summary["gdrive"][0]["scan_completeness"], "partial")
+        self.assertEqual(len(summary["gdrive"][0]["created_receipts"]), 2)  # written receipts stay valid
+        self.api.contents["file-1"] = PDF
+        self.api.put(meta("file-9", "extra.pdf", parents=["proj-f"], headRevisionId="r9a"))
+        self.api.contents["file-9"] = b"extra"
+        self.call([*base, "sync", "--connector", "gdrive", "--max", "1"], expect=1)  # truncated by the limit
+        self.call([*base, "sync", "--connector", "gdrive"])
 
     def test_no_write_flags_exist(self) -> None:
         text = __import__("collector.cli", fromlist=["build_parser"]).build_parser().format_help()
