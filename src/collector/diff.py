@@ -141,6 +141,16 @@ DEFAULT_EMAIL_TRIVIAL_FIELDS: frozenset[str] = frozenset(
     }
 )
 
+# ServiceNow bookkeeping that changes without a substantive edit: row stamps and CMDB discovery refresh times.
+DEFAULT_SERVICENOW_TRIVIAL_FIELDS: frozenset[str] = frozenset(
+    {
+        "last_discovered",
+        "sys_mod_count",
+        "sys_updated_by",
+        "sys_updated_on",
+    }
+)
+
 DEFAULT_GENERIC_TRIVIAL_FIELDS: frozenset[str] = frozenset(
     {
         "modified_time",
@@ -177,6 +187,7 @@ class DiffPolicy:
     jira_trivial_fields: frozenset[str] = field(default_factory=lambda: DEFAULT_JIRA_TRIVIAL_FIELDS)
     confluence_trivial_fields: frozenset[str] = field(default_factory=lambda: DEFAULT_CONFLUENCE_TRIVIAL_FIELDS)
     email_trivial_fields: frozenset[str] = field(default_factory=lambda: DEFAULT_EMAIL_TRIVIAL_FIELDS)
+    servicenow_trivial_fields: frozenset[str] = field(default_factory=lambda: DEFAULT_SERVICENOW_TRIVIAL_FIELDS)
     generic_trivial_fields: frozenset[str] = field(default_factory=lambda: DEFAULT_GENERIC_TRIVIAL_FIELDS)
     confluence_minor_edit_trivial: bool = True
     ignore_whitespace_and_macro_noise: bool = True
@@ -185,6 +196,7 @@ class DiffPolicy:
         object.__setattr__(self, "jira_trivial_fields", _clean_trivial_set(self.jira_trivial_fields))
         object.__setattr__(self, "confluence_trivial_fields", _clean_trivial_set(self.confluence_trivial_fields))
         object.__setattr__(self, "email_trivial_fields", _clean_trivial_set(self.email_trivial_fields))
+        object.__setattr__(self, "servicenow_trivial_fields", _clean_trivial_set(self.servicenow_trivial_fields))
         object.__setattr__(self, "generic_trivial_fields", _clean_trivial_set(self.generic_trivial_fields))
 
     @classmethod
@@ -210,6 +222,7 @@ class DiffPolicy:
             jira_trivial_fields=_merge(DEFAULT_JIRA_TRIVIAL_FIELDS, "jira_trivial_fields"),
             confluence_trivial_fields=_merge(DEFAULT_CONFLUENCE_TRIVIAL_FIELDS, "confluence_trivial_fields"),
             email_trivial_fields=_merge(DEFAULT_EMAIL_TRIVIAL_FIELDS, "email_trivial_fields"),
+            servicenow_trivial_fields=_merge(DEFAULT_SERVICENOW_TRIVIAL_FIELDS, "servicenow_trivial_fields"),
             generic_trivial_fields=_merge(DEFAULT_GENERIC_TRIVIAL_FIELDS, "generic_trivial_fields"),
             confluence_minor_edit_trivial=bool(data.get("confluence_minor_edit_trivial", True)),
             ignore_whitespace_and_macro_noise=bool(data.get("ignore_whitespace_and_macro_noise", True)),
@@ -227,6 +240,9 @@ class DiffPolicy:
             pool = self.confluence_trivial_fields | self.generic_trivial_fields
         elif conn in {"gmail", "eml", "email"}:
             pool = self.email_trivial_fields | self.generic_trivial_fields
+        elif conn == "servicenow":
+            # No generic pool: a knowledge article `version` or any unlisted field stays material.
+            pool = self.servicenow_trivial_fields
         else:
             pool = self.generic_trivial_fields
         return tok in pool or compact in {_compact_token(p) for p in pool}
@@ -955,6 +971,70 @@ def _diff_jira_snapshots(
     }
 
 
+def _servicenow_children(receipt: Mapping[str, Any], reader: BlobReader | None) -> dict[str, Any]:
+    record = _read_json_safe(reader, _find_rendition(receipt, "structured-record"))
+    children = (record or {}).get("children")
+    return children if isinstance(children, dict) else {}
+
+
+def _keyed_rows(rows: Any) -> dict[str, tuple[Any, ...]]:
+    if not isinstance(rows, list):
+        return {}
+    return {
+        str(r.get("sys_id")): tuple(sorted((k, str(v)) for k, v in r.items() if k != "sys_id"))
+        for r in rows
+        if isinstance(r, dict)
+    }
+
+
+def _diff_servicenow(
+    previous_receipt: Mapping[str, Any],
+    current_receipt: Mapping[str, Any],
+    reader: BlobReader | None,
+    policy: DiffPolicy,
+) -> dict[str, Any] | None:
+    """Diff the raw record fields and the child records (journals, approvals) of a ServiceNow receipt.
+
+    Unlisted fields are material (fail-closed). Row stamps and CMDB discovery refresh times are noise. A new or
+    edited journal entry is a comment change; an approval that changes state or comments is an approval change.
+    Attachment changes are classified from the receipt's attachment manifest by the caller.
+    """
+    prev_row = _read_json_safe(reader, previous_receipt["artifact"])
+    curr_row = _read_json_safe(reader, current_receipt["artifact"])
+    if prev_row is None or curr_row is None:
+        return None
+    changed: set[str] = set()
+    material: set[str] = set()
+    for key in sorted(set(prev_row) | set(curr_row)):
+        if prev_row.get(key) != curr_row.get(key):
+            token = _canonical_field_token(key)
+            changed.add(token)
+            if not policy.is_trivial_field("servicenow", key):
+                material.add(token)
+
+    prev_kids = _servicenow_children(previous_receipt, reader)
+    curr_kids = _servicenow_children(current_receipt, reader)
+    reasons: set[str] = set()
+    prev_j, curr_j = _keyed_rows(prev_kids.get("journals")), _keyed_rows(curr_kids.get("journals"))
+    added_comments = [jid for jid in curr_j if jid not in prev_j]
+    if added_comments or any(jid not in curr_j or curr_j[jid] != prev_j[jid] for jid in prev_j):
+        changed.add("comments")
+        material.add("comments")
+        reasons.add("comments_changed")
+    if _keyed_rows(prev_kids.get("approvals")) != _keyed_rows(curr_kids.get("approvals")):
+        changed.add("approvals")
+        material.add("approvals")
+        reasons.add("approvals_changed")
+    if material - {"comments", "approvals"}:
+        reasons.add("fields_changed")
+    return {
+        "changed_fields": changed,
+        "material_fields": material,
+        "material_reasons": reasons,
+        "added_comments_count": len(added_comments),
+    }
+
+
 def _extract_confluence_labels(page: Mapping[str, Any]) -> list[str]:
     labels: list[str] = []
     meta_labels = ((page.get("metadata") or {}).get("labels") or {}).get("results")
@@ -1311,6 +1391,17 @@ def classify_receipt_diff(
             material_reasons.update(c_diff["material_reasons"])
             if c_diff["material_fields"]:
                 material_reasons.add("fields_changed")
+    elif connector == "servicenow":
+        n_diff = _diff_servicenow(previous_receipt, current_receipt, reader, resolved_policy)
+        if n_diff is None:
+            changed_fields.add("artifact")
+            material_fields.add("artifact")
+            material_reasons.add("binary_artifact_changed")
+        else:
+            changed_fields.update(n_diff["changed_fields"])
+            material_fields.update(n_diff["material_fields"])
+            material_reasons.update(n_diff["material_reasons"])
+            added_comments_count = n_diff["added_comments_count"]
     elif connector in {"gmail", "eml"}:
         e_diff = _diff_email(previous_receipt, current_receipt, reader, resolved_policy)
         if e_diff is None:

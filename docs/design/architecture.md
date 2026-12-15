@@ -373,7 +373,8 @@ raise `VersionError` instead of guessing.
 
 5. **ServiceNow (`collector servicenow`, `hnqa`)**:
    - Strictly read-only Table API client (`GET` only; bearer token or basic auth from a `0600`
-     `servicenow.env` or environment). `servicenow.allow_tables` (`incident`, `kb_knowledge`), per-table
+     `servicenow.env` or environment). `servicenow.allow_tables` (`incident`, `problem`, `change_request`,
+     `kb_knowledge`, `cmdb_ci`, `cmdb_rel_ci`, and the child tables), per-table
      `servicenow.queries`, and `servicenow.include_drafts` bind each profile; a disallowed table is refused
      before any request. Profile and operator queries are AND-ed; `^OR`, `^NQ`, `^EQ`, ordering and
      grouping clauses are rejected.
@@ -390,6 +391,32 @@ raise `VersionError` instead of guessing.
      preflight hit (`created = false`).
    - Receipts carry raw record JSON, a `structured-record` rendition, and (for `kb_knowledge`) a `markdown`
      rendition and `metadata.kb_version`. Only the Markdown reaches prose exports.
+   - **Child records (`adw3`).** For `incident`, `problem`, and `change_request`, the allowlisted child tables
+     `sys_journal_field` (comments, work notes), `sysapproval_approver`, and `sys_attachment` are read per
+     ticket and embedded in the `structured-record` rendition under `children`. Their ACLs are independent
+     of the parent, so every child read records `complete`, `incomplete`, `denied`, or `failed`
+     (`children.status`, `metadata.child_status`); only an all-`complete` ticket is `complete`, otherwise the
+     receipt is `partial`, `metadata.errors` explains why, and the cursor does not advance. Attachment bytes
+     are fetched with `GET /api/now/attachment/<sys_id>/file`, checked against the declared length and
+     SHA-256, and stored as receipt `attachments` (`attachment_id` is the `sys_attachment` sys_id). The cursor
+     scope key carries the enabled child set, and incremental runs add tickets whose only change is a child
+     record. A ticket whose children changed gets a new receipt with the same `upstream_version`. Parent
+     lookups page to exhaustion and hold the cursor when incomplete. Profile queries scope the parent table
+     only (a child-table query is refused). An attachment needs a declared length and SHA-256 that match the
+     downloaded bytes, else the child is `incomplete`.
+   - **Materiality.** `collector.diff/v1` for `servicenow` receipts compares raw record fields (fail-closed:
+     unlisted fields are material; `sys_mod_count`, `sys_updated_on`, `sys_updated_by`, and CMDB
+     `last_discovered` are trivial), journals (`comments_changed`, `added_comments_count`), approvals
+     (`approvals_changed`), and the attachment manifest (`attachments_changed`).
+   - **CMDB topology.** `cmdb_ci` and `cmdb_rel_ci` require an explicit `servicenow.cmdb_classes` allowlist.
+     CIs are scoped by `sys_class_nameIN`; the original `sys_class_name` is kept in the record and in
+     `metadata.sys_class_name`. Edges require both endpoints in an allowed class. These receipts are
+     structured evidence for `the_librarian` Silver and leave through `export evidence-batch`; prose exports
+     never stage them.
+   - **Unobserved, not deleted.** A complete full scan reports retained records it no longer sees as
+     `unobserved` (rebuildable `state/servicenow-observed.json`). Receipts and blobs stay, no change event is
+     written, and bounded (`--max`), incremental, or partial runs never add a report; `collect --all` is the
+     unbounded scan.
 
 ## 6. Handoff Bridges to The Librarian and The Engineer
 

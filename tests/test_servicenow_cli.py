@@ -12,8 +12,9 @@ import unittest.mock
 from pathlib import Path
 from typing import Any
 
-from fake_servicenow import BASE, FakeServiceNow, make_incident, make_kb, sid
+from fake_servicenow import BASE, FakeServiceNow, make_ci, make_incident, make_journal, make_kb, sid
 
+from collector.bucket import CollectorBucket
 from collector.cli import run
 from collector.config import ConfigError, load_servicenow_config
 from collector.connectors.servicenow import ServiceNowClient
@@ -63,10 +64,31 @@ class ServiceNowProfileTests(unittest.TestCase):
             "query with NQ": {"allow_tables": ["incident"], "queries": {"incident": "a=1^NQb=2"}},
             "empty query": {"allow_tables": ["incident"], "queries": {"incident": " "}},
             "drafts not bool": {"allow_tables": ["incident"], "include_drafts": "yes"},
+            "query scoping a child table": {
+                "allow_tables": ["incident", "sys_journal_field"],
+                "queries": {"sys_journal_field": "element=comments"},
+            },
+            "cmdb table without classes": {"allow_tables": ["cmdb_ci"]},
+            "cmdb class is a query fragment": {"allow_tables": ["cmdb_ci"], "cmdb_classes": ["a^ORb"]},
+            "cmdb classes not a list": {"allow_tables": ["cmdb_ci"], "cmdb_classes": "cmdb_ci_server"},
         }
         for name, section in bad_cases.items():
             with self.subTest(name), self.assertRaises(ConfigError):
                 validate_profiles_payload(_payload(section), instance_root=self.root)
+
+
+class ServiceNowProfilePart2Tests(unittest.TestCase):
+    def test_child_tables_and_cmdb_classes_are_explicit_profile_opt_ins(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            section = {
+                "allow_tables": ["incident", "problem", "sys_journal_field", "sys_attachment", "cmdb_ci"],
+                "cmdb_classes": ["cmdb_ci_server", "cmdb_ci_server", "cmdb_ci_appl"],
+            }
+            profile = validate_profiles_payload(_payload(section), instance_root=Path(tmp)).profiles["alpha"]
+        self.assertEqual(profile.servicenow_child_tables, ("sys_journal_field", "sys_attachment"))
+        self.assertEqual(profile.servicenow_collect_tables, ("incident", "problem", "cmdb_ci"))
+        self.assertEqual(profile.servicenow_cmdb_classes, ("cmdb_ci_server", "cmdb_ci_appl"))
+        self.assertEqual(profile.to_dict()["servicenow"]["cmdb_classes"], ["cmdb_ci_server", "cmdb_ci_appl"])
 
 
 class ServiceNowConfigTests(unittest.TestCase):
@@ -145,6 +167,45 @@ class ServiceNowCliTests(unittest.TestCase):
         self.assertIn(sid(3), listing)
         markdown = self.call(["servicenow", "get", "kb_knowledge", sid(3)])
         self.assertIn("# Synthetic article 3", markdown)
+
+    def test_collect_child_tables_and_cmdb_classes_from_flags(self) -> None:
+        inc = self.fake.tables["incident"][0]
+        self.fake.tables["sys_journal_field"] = [
+            make_journal(40, inc, "incident", "work_notes", "Synthetic note", "2026-03-01 09:00:00")
+        ]
+        self.fake.tables["cmdb_ci"] = [make_ci(41, "cmdb_ci_server", "2026-03-01 10:00:00")]
+        rows = json.loads(
+            self.call(
+                ["servicenow", "collect", "incident", "--bucket", self.bucket, "--child-table", "sys_journal_field"]
+            )
+        )
+        self.assertEqual({r["scan_completeness"] for r in rows}, {"complete"})
+        kids = CollectorBucket(self.bucket).iter_receipts(connector="servicenow")[0]
+        self.assertEqual(kids["metadata"]["child_status"], {"sys_journal_field": "complete"})
+        self.assertIn("requires an explicit class allowlist", self.call(
+            ["servicenow", "collect", "cmdb_ci", "--bucket", self.bucket], expect=1
+        ))
+        cmdb = json.loads(
+            self.call(
+                ["servicenow", "collect", "cmdb_ci", "--bucket", self.bucket, "--cmdb-class", "cmdb_ci_server"]
+            )
+        )
+        self.assertEqual([r["record"] for r in cmdb], [f"cmdb_ci/{sid(41)}"])
+
+    def test_unbounded_full_scan_reports_unobserved_records_and_bounded_scans_cannot(self) -> None:
+        argv = ["servicenow", "collect", "incident", "--bucket", self.bucket]
+        self.call(argv)
+        gone = self.fake.tables["incident"].pop()
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(run(argv), 0)
+        self.assertNotIn("unobserved", err.getvalue(), "a --max bounded scan cannot prove absence")
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            self.assertEqual(run([*argv, "--all"]), 0)
+        self.assertIn("unobserved in scope (not deleted)", err.getvalue())
+        self.assertIn(gone["sys_id"], err.getvalue())
+        self.assertEqual(len(CollectorBucket(self.bucket).iter_receipts(connector="servicenow")), 2)
 
     def test_profile_binds_tables_and_scopes_queries(self) -> None:
         cfg = self.root / "config"

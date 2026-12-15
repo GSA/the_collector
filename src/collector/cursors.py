@@ -310,6 +310,7 @@ def build_scope_key(
     drive_scope: str | None = None,
     table: str | None = None,
     include_attachments: bool = True,
+    extra: str | None = None,
 ) -> str:
     """Derive a stable human-readable scope_key for a connector invocation."""
     parts: list[str] = []
@@ -336,6 +337,8 @@ def build_scope_key(
         parts.append(f"drive:{drive_scope.strip()}")
     if table and table.strip():
         parts.append(f"table:{table.strip()}")
+    if extra and extra.strip():
+        parts.append(extra.strip())
     if not include_attachments:
         parts.append("attachments:false")
     return "|".join(parts) if parts else f"{connector}:default"
