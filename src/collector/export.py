@@ -104,7 +104,15 @@ def _build_librarian_descriptor(
     reason: str,
     origin: dict[str, Any],
     expected_sha256: str,
+    receipt_identity: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
+    """Build a drop descriptor v1.
+
+    By default the output is the plain v1 shape that current Librarian readers accept (closed key sets).
+    When `receipt_identity` is `(receipt_id, upstream_key)`, four extra keys are added: root
+    `collector_receipt_id` and `upstream_key`, and `origin.upstream_id` and `origin.instance`.
+    Operator-supplied origins then carry `null` for all four. Only enable this for a reader that accepts them.
+    """
     kind = origin["kind"]
     if kind == "operator-supplied":
         lib_origin = {"kind": "operator-supplied", "system": None, "locator": None, "version": None}
@@ -122,6 +130,15 @@ def _build_librarian_descriptor(
             "locator": origin["locator"],
             "version": origin["upstream_version"],
         }
+    identity_fields: dict[str, Any] = {}
+    if receipt_identity is not None:
+        known = kind != "operator-supplied"
+        lib_origin["upstream_id"] = origin["upstream_id"] if known else None
+        lib_origin["instance"] = origin["instance"] if known else None
+        identity_fields = {
+            "collector_receipt_id": receipt_identity[0] if known else None,
+            "upstream_key": receipt_identity[1] if known else None,
+        }
     return {
         "version": 1,
         "submission_id": submission_id,
@@ -132,6 +149,7 @@ def _build_librarian_descriptor(
         "reason": reason,
         "origin": lib_origin,
         "expected_sha256": expected_sha256,
+        **identity_fields,
     }
 
 
@@ -180,8 +198,13 @@ def export_librarian_drop(
     material_only: bool = False,
     consumer: str | None = None,
     enforce_private: bool = True,
+    receipt_identity: bool = False,
 ) -> dict[str, Any]:
-    """Materialize a Librarian .librarian-drop directory with v1 .submission.json descriptors."""
+    """Materialize a Librarian .librarian-drop directory with v1 .submission.json descriptors.
+
+    `receipt_identity` (default off) adds the optional receipt identity keys to new descriptors. A reused
+    submission is re-staged in the shape it was first staged in, so its sidecar bytes never change.
+    """
     dest = _prepare_export_dir(out_dir, enforce_private=enforce_private)
     write_private_bytes(dest / LIBRARIAN_DROP_MARKER, b"")
 
@@ -258,7 +281,12 @@ def export_librarian_drop(
                 item_origin["locator"] = locator
                 if "upstream_version" in prev_tag:
                     item_origin["upstream_version"] = prev_tag["upstream_version"]
+                # A reused submission keeps the receipt that first staged it, as it keeps its version.
+                submission_receipt_id = str(prev_tag.get("receipt_id", receipt["receipt_id"]))
+                with_identity = prev_tag.get("receipt_identity") is True
             else:
+                submission_receipt_id = receipt["receipt_id"]
+                with_identity = receipt_identity
                 revision = (int(prev_tag.get("revision", 1)) + 1) if prev_tag is not None else 1
                 seed = f"{receipt['receipt_id']}\0{tag}\0{blob_ref['sha256']}"
                 if revision > 1:
@@ -282,11 +310,12 @@ def export_librarian_drop(
                 reason=reason,
                 origin=item_origin,
                 expected_sha256=blob_ref["sha256"],
+                receipt_identity=(submission_receipt_id, upstream_key) if with_identity else None,
             )
             write_private_bytes(dest / staged_name, bucket.read_blob(blob_ref))
             write_private_bytes(dest / f"{staged_name}{LIBRARIAN_DESCRIPTOR_SUFFIX}", canonical_json_bytes(descriptor))
             next_subs[tag] = {
-                "receipt_id": receipt["receipt_id"],
+                "receipt_id": submission_receipt_id,
                 "submission_id": submission_id,
                 "correction_of": correction_of,
                 "revision": revision,
@@ -295,6 +324,7 @@ def export_librarian_drop(
                 "locator": locator,
                 "upstream_version": item_origin["upstream_version"],
                 "staged_filename": staged_name,
+                **({"receipt_identity": True} if with_identity else {}),
             }
             exported += 1
             updated += 1

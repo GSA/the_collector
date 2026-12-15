@@ -486,7 +486,7 @@ churn):
 
 | Export command | Consumer | Output |
 | --- | --- | --- |
-| `collector export librarian-drop` | The Librarian (`drop-submit`) | Marked `.librarian-drop` folder with `.submission.json` v1 descriptors and `correction_of` revision chains |
+| `collector export librarian-drop` | The Librarian (`drop-submit`) | Marked `.librarian-drop` folder with `.submission.json` v1 descriptors and `correction_of` revision chains; opt-in `--receipt-identity` adds receipt ID and upstream key fields for a reader that accepts them |
 | `collector export cohort-inbox` | The Librarian (`cohort qualify`) | Deterministic `<system>/<upstream_id>/<filename>` folder tree |
 | `collector export jira-ticket` | Engineer (Jira-to-Kata) | Normalized ticket JSON + provenance receipt (and `previous-receipt.json` on updates) |
 | `collector export evidence-batch` | The Librarian (structured Silver intake) | `batch.json` (`collector.batch/v1`) + digest-verified blobs for a change-feed window, all revisions |

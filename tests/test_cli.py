@@ -96,6 +96,27 @@ class CliTests(unittest.TestCase):
             exp_data = self._run_json(["export", "librarian-drop", "--bucket", str(bucket_dir), "--out", str(drop_dir)])
             assert isinstance(exp_data, dict)
             self.assertEqual(exp_data["exported_submissions"], 1)
+            plain = json.loads(next(drop_dir.glob("*.submission.json")).read_text(encoding="utf-8"))
+            self.assertNotIn("collector_receipt_id", plain)
+            self.assertNotIn("upstream_id", plain["origin"])
+
+            identity_dir = root / "librarian-drop-identity"
+            self._run_json(
+                [
+                    "export",
+                    "librarian-drop",
+                    "--bucket",
+                    str(bucket_dir),
+                    "--out",
+                    str(identity_dir),
+                    "--receipt-identity",
+                    "--consumer",
+                    "identity-consumer",
+                ]
+            )
+            with_identity = json.loads(next(identity_dir.glob("*.submission.json")).read_text(encoding="utf-8"))
+            self.assertRegex(with_identity["collector_receipt_id"], r"^rcpt-[0-9a-f]{24}$")
+            self.assertEqual(with_identity["origin"]["upstream_id"], "guide.md")
 
             verify_data = self._run_json(["bucket", "verify", "--bucket", str(bucket_dir)])
             assert isinstance(verify_data, dict)
