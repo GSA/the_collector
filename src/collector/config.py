@@ -259,6 +259,22 @@ def resolve_rclone_bearer_token(
     return access_token
 
 
+def token_provider(
+    *,
+    bearer_token: str | None,
+    rclone_remote: str | None,
+    error_cls: type[Exception],
+    missing: str,
+    runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
+) -> Callable[[], str]:
+    """Build a bearer-token provider: direct token, else lazy rclone remote, else raise `error_cls(missing)`."""
+    if bearer_token:
+        return lambda: str(bearer_token)
+    if rclone_remote:
+        return lambda: resolve_rclone_bearer_token(str(rclone_remote), runner=runner, error_cls=error_cls)
+    raise error_cls(missing)
+
+
 def load_servicenow_config(
     *,
     config_file: Path | str | None = None,

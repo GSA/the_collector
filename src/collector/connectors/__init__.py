@@ -13,6 +13,14 @@ from typing import Any
 HttpOpener = Callable[[urllib.request.Request, int], bytes]
 
 
+class ConnectorError(RuntimeError):
+    """Base connector failure. `status` is the HTTP status when the failure was an HTTP error."""
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
 @dataclass(frozen=True)
 class HttpResponse:
     """A GET response body with lower-cased headers, for connectors that need response headers."""
@@ -34,10 +42,7 @@ def default_http_response_opener(req: urllib.request.Request, timeout: int) -> H
 
 
 def default_http_opener(req: urllib.request.Request, timeout: int) -> bytes:
-    if req.get_method() != "GET":
-        raise ValueError(f"Connectors are strictly read-only; refused HTTP {req.get_method()}")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
-        return resp.read()
+    return default_http_response_opener(req, timeout).body
 
 
 def http_get_bytes(
@@ -46,7 +51,7 @@ def http_get_bytes(
     headers: Mapping[str, str],
     opener: HttpOpener | None = None,
     timeout: int = 60,
-    error_cls: type[Exception] = RuntimeError,
+    error_cls: type[ConnectorError] = ConnectorError,
     http_error_hint: str | None = None,
 ) -> bytes:
     parsed = urllib.parse.urlparse(url)
@@ -62,7 +67,7 @@ def http_get_bytes(
         finally:
             exc.close()
         message = http_error_hint if http_error_hint is not None else detail
-        raise error_cls(f"HTTP {exc.code} GET {parsed.path}: {message}") from exc
+        raise error_cls(f"HTTP {exc.code} GET {parsed.path}: {message}", status=exc.code) from exc
     except urllib.error.URLError as exc:
         raise error_cls(f"Network error GET {parsed.path}: {exc.reason}") from exc
 
@@ -74,7 +79,7 @@ def http_get_json(
     headers: Mapping[str, str],
     opener: HttpOpener | None = None,
     timeout: int = 60,
-    error_cls: type[Exception] = RuntimeError,
+    error_cls: type[ConnectorError] = ConnectorError,
     http_error_hint: str | None = None,
     non_json_message: str | None = None,
 ) -> Any:

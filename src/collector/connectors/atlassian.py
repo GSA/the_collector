@@ -19,7 +19,7 @@ from collector.bucket import (
     canonical_json_bytes,
     read_regular_file_bytes,
 )
-from collector.connectors import HttpOpener, http_get_bytes, http_get_json
+from collector.connectors import ConnectorError, HttpOpener, http_get_bytes, http_get_json
 from collector.constants import DEFAULT_OVERLAP_SECONDS, JIRA_KEY_RE
 from collector.cursors import (
     CursorStore,
@@ -42,7 +42,7 @@ JIRA_SEARCH_FIELDS = (
 JIRA_DETAIL_FIELDS = JIRA_SEARCH_FIELDS + ",description,comment,issuelinks,attachment"
 
 
-class AtlassianError(RuntimeError):
+class AtlassianError(ConnectorError):
     """Raised on Atlassian transport, response, or XML parsing errors."""
 
 

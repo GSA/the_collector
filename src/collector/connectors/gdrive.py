@@ -7,13 +7,12 @@ calls `download` (`alt=media`) and `export` (native Docs, Sheets and Slides). Re
 
 from __future__ import annotations
 
-import re
 import urllib.parse
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
 from collector.config import ConfigError
-from collector.connectors import HttpOpener, http_get_bytes, http_get_json
+from collector.connectors import ConnectorError, HttpOpener, http_get_bytes, http_get_json
 from collector.constants import (
     GDRIVE_API_BASE,
     GDRIVE_FOLDER_MIME,
@@ -27,23 +26,11 @@ FILE_FIELDS = (
     "owners(displayName,emailAddress),shortcutDetails(targetId,targetMimeType),"
     "headRevisionId,md5Checksum,version"
 )
-_STATUS_RE = re.compile(r"^HTTP (\d{3}) ")
 MAX_PAGE_SIZE = 1000
 
 
-class DriveError(RuntimeError):
+class DriveError(ConnectorError):
     """Raised for Drive API failures. `status` is the HTTP status when the failure was an HTTP error."""
-
-    def __init__(self, message: str, *, status: int | None = None) -> None:
-        super().__init__(message)
-        self.status = status
-
-
-def _with_status(exc: DriveError) -> DriveError:
-    match = _STATUS_RE.match(str(exc))
-    if match and exc.status is None:
-        return DriveError(str(exc), status=int(match.group(1)))
-    return exc
 
 
 class DriveClient:
@@ -69,32 +56,26 @@ class DriveClient:
         return {"Authorization": f"Bearer {token}", "Accept": accept}
 
     def _get(self, path: str, params: Mapping[str, Any]) -> Any:
-        try:
-            return http_get_json(
-                f"{self.api_base}/{path.lstrip('/')}",
-                params=params,
-                headers=self._auth("application/json"),
-                opener=self._opener,
-                timeout=60,
-                error_cls=DriveError,
-                non_json_message=f"Non-JSON response from Drive {path}",
-            )
-        except DriveError as exc:
-            raise _with_status(exc) from exc
+        return http_get_json(
+            f"{self.api_base}/{path.lstrip('/')}",
+            params=params,
+            headers=self._auth("application/json"),
+            opener=self._opener,
+            timeout=60,
+            error_cls=DriveError,
+            non_json_message=f"Non-JSON response from Drive {path}",
+        )
 
     def _get_bytes(self, path: str, params: Mapping[str, Any]) -> bytes:
         clean = {k: v for k, v in params.items() if v is not None}
         url = f"{self.api_base}/{path.lstrip('/')}?{urllib.parse.urlencode(clean)}"
-        try:
-            return http_get_bytes(
-                url,
-                headers=self._auth("*/*"),
-                opener=self._opener,
-                timeout=300,
-                error_cls=DriveError,
-            )
-        except DriveError as exc:
-            raise _with_status(exc) from exc
+        return http_get_bytes(
+            url,
+            headers=self._auth("*/*"),
+            opener=self._opener,
+            timeout=300,
+            error_cls=DriveError,
+        )
 
     def _pages(self, path: str, params: dict[str, Any], key: str) -> Iterator[dict[str, Any]]:
         token: str | None = None
