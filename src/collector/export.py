@@ -104,16 +104,34 @@ def _build_librarian_descriptor(
     reason: str,
     origin: dict[str, Any],
     expected_sha256: str,
+    receipt_id: str,
+    upstream_key: str,
 ) -> dict[str, Any]:
+    """Build a drop descriptor v1.
+
+    `collector_receipt_id`, `upstream_key`, `origin.upstream_id` and `origin.instance` are additive optional
+    fields that let a consumer map the drop back to its Collector receipt. Operator-supplied origins carry none.
+    """
     kind = origin["kind"]
+    receipt_identity: dict[str, str | None] = {"collector_receipt_id": receipt_id, "upstream_key": upstream_key}
     if kind == "operator-supplied":
-        lib_origin = {"kind": "operator-supplied", "system": None, "locator": None, "version": None}
+        lib_origin = {
+            "kind": "operator-supplied",
+            "system": None,
+            "locator": None,
+            "version": None,
+            "upstream_id": None,
+            "instance": None,
+        }
+        receipt_identity = {"collector_receipt_id": None, "upstream_key": None}
     elif kind == "local-path":
         lib_origin = {
             "kind": "local-path",
             "system": origin["system"],
             "locator": origin["locator"],
             "version": None,
+            "upstream_id": origin["upstream_id"],
+            "instance": origin["instance"],
         }
     else:
         lib_origin = {
@@ -121,6 +139,8 @@ def _build_librarian_descriptor(
             "system": origin["system"],
             "locator": origin["locator"],
             "version": origin["upstream_version"],
+            "upstream_id": origin["upstream_id"],
+            "instance": origin["instance"],
         }
     return {
         "version": 1,
@@ -132,6 +152,7 @@ def _build_librarian_descriptor(
         "reason": reason,
         "origin": lib_origin,
         "expected_sha256": expected_sha256,
+        **receipt_identity,
     }
 
 
@@ -282,6 +303,8 @@ def export_librarian_drop(
                 reason=reason,
                 origin=item_origin,
                 expected_sha256=blob_ref["sha256"],
+                receipt_id=receipt["receipt_id"],
+                upstream_key=upstream_key,
             )
             write_private_bytes(dest / staged_name, bucket.read_blob(blob_ref))
             write_private_bytes(dest / f"{staged_name}{LIBRARIAN_DESCRIPTOR_SUFFIX}", canonical_json_bytes(descriptor))

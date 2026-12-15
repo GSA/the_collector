@@ -234,8 +234,11 @@ class BucketAndExportTests(unittest.TestCase):
                     "reason",
                     "origin",
                     "expected_sha256",
+                    "collector_receipt_id",
+                    "upstream_key",
                 },
             )
+            self.assertEqual(desc["collector_receipt_id"], stored.receipt["receipt_id"])
             self.assertEqual(desc["version"], 1)
             self.assertEqual(desc["origin"]["kind"], "declared-remote")
             self.assertEqual(desc["origin"]["system"], "jira")
