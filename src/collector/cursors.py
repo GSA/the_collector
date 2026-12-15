@@ -30,6 +30,7 @@ from collector.constants import (
     DEFAULT_OVERLAP_SECONDS,
     SOURCE_SCOPE_RANK,
 )
+from collector.orderby import split_order_by
 
 
 class CursorError(BucketError):
@@ -205,45 +206,20 @@ def format_servicenow_watermark(
     return parsed.strftime("%Y-%m-%d %H:%M:%S") if parsed is not None else None
 
 
-def _split_order_by(query: str) -> tuple[str, str | None]:
-    """Split a JQL/CQL query on the outermost unquoted ORDER BY clause."""
-    s = query.strip()
-    in_quote: str | None = None
-    escaped = False
-    paren_depth = 0
-    order_re = re.compile(r"^ORDER\s+BY\b", flags=re.IGNORECASE)
-    i = 0
-    while i < len(s):
-        ch = s[i]
-        if in_quote is not None:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == in_quote:
-                in_quote = None
-            i += 1
-            continue
-        if ch in ("'", '"'):
-            in_quote = ch
-            i += 1
-            continue
-        if ch == "(":
-            paren_depth += 1
-            i += 1
-            continue
-        if ch == ")":
-            paren_depth = max(0, paren_depth - 1)
-            i += 1
-            continue
-        if paren_depth == 0 and (i == 0 or not (s[i - 1].isalnum() or s[i - 1] == "_")):
-            m = order_re.match(s[i:])
-            if m:
-                filter_clause = s[:i].strip()
-                order_clause = s[i + m.end() :].strip() or None
-                return filter_clause, order_clause
-        i += 1
-    return s, None
+def _build_incremental(
+    base: str,
+    watermark_iso: str | int | float | dt.datetime | None,
+    field: str,
+    *,
+    overlap_seconds: int,
+) -> str:
+    """Append an overlap-adjusted ``field >= watermark`` filter and ``ORDER BY field ASC`` to a JQL/CQL query."""
+    filter_clause, _ = split_order_by(base)
+    effective_wm = format_atlassian_watermark(watermark_iso, overlap_seconds=overlap_seconds)
+    if effective_wm:
+        since = f'{field} >= "{effective_wm}"'
+        filter_clause = f"({filter_clause}) AND {since}" if filter_clause else since
+    return f"{filter_clause} ORDER BY {field} ASC".strip()
 
 
 def build_incremental_jql(
@@ -253,14 +229,7 @@ def build_incremental_jql(
     overlap_seconds: int = DEFAULT_OVERLAP_SECONDS,
 ) -> str:
     """Build an incremental Jira JQL query with clock-skew overlap and ascending update order."""
-    filter_clause, _ = _split_order_by(base_jql)
-    effective_wm = format_atlassian_watermark(watermark_iso, overlap_seconds=overlap_seconds)
-    if effective_wm:
-        if filter_clause:
-            filter_clause = f'({filter_clause}) AND updated >= "{effective_wm}"'
-        else:
-            filter_clause = f'updated >= "{effective_wm}"'
-    return f"{filter_clause} ORDER BY updated ASC".strip()
+    return _build_incremental(base_jql, watermark_iso, "updated", overlap_seconds=overlap_seconds)
 
 
 def build_incremental_cql(
@@ -270,14 +239,7 @@ def build_incremental_cql(
     overlap_seconds: int = DEFAULT_OVERLAP_SECONDS,
 ) -> str:
     """Build an incremental Confluence CQL query with clock-skew overlap and ascending lastModified order."""
-    filter_clause, _ = _split_order_by(base_cql)
-    effective_wm = format_atlassian_watermark(watermark_iso, overlap_seconds=overlap_seconds)
-    if effective_wm:
-        if filter_clause:
-            filter_clause = f'({filter_clause}) AND lastModified >= "{effective_wm}"'
-        else:
-            filter_clause = f'lastModified >= "{effective_wm}"'
-    return f"{filter_clause} ORDER BY lastModified ASC".strip()
+    return _build_incremental(base_cql, watermark_iso, "lastModified", overlap_seconds=overlap_seconds)
 
 
 def build_drive_modified_query(
