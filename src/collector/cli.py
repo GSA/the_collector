@@ -26,6 +26,7 @@ from collector.config import (
     load_mail_config,
     load_servicenow_config,
 )
+from collector.config import resolve_rclone_bearer_token as resolve_config_rclone_token
 from collector.connectors.atlassian import (
     AtlassianClient,
     AtlassianError,
@@ -355,7 +356,7 @@ def _build_gdrive_client(config_file: str | None, rclone_remote_override: str | 
     if direct_token:
         token_fn = lambda: str(direct_token)  # noqa: E731
     elif remote:
-        token_fn = lambda: resolve_rclone_bearer_token(str(remote))  # noqa: E731
+        token_fn = lambda: resolve_config_rclone_token(str(remote))  # noqa: E731
     else:
         raise ConfigError(
             "No Google Drive read-only token source configured. Set COLLECTOR_GDRIVE_RCLONE_REMOTE "
@@ -431,7 +432,7 @@ def _run_inventory(args: argparse.Namespace, profile: ProfileConfig | None) -> N
                         overlap_seconds=args.overlap_seconds,
                     )
                 )
-            except (DriveError, InventoryError) as exc:
+            except (ConfigError, DriveError, InventoryError) as exc:
                 errors.append(f"gdrive: {exc}")
         _print_json({"scans": report, "errors": errors})
         if errors or any(r["scan_completeness"] != "complete" for r in report):

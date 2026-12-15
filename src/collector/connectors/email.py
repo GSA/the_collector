@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import datetime as dt
 import email
 import email.policy
 import json
@@ -23,6 +22,7 @@ from collector.bucket import (
     read_regular_file_bytes,
 )
 from collector.config import primary_config_dir, write_private_env_file
+from collector.config import resolve_rclone_bearer_token as resolve_rclone_token
 from collector.connectors import HttpOpener, http_get_json
 from collector.constants import (
     DEFAULT_OVERLAP_SECONDS,
@@ -69,36 +69,8 @@ def resolve_rclone_bearer_token(
     *,
     runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
 ) -> str:
-    if not remote or not re.fullmatch(r"[A-Za-z0-9._-]+", remote):
-        raise EmailConnectorError(f"Invalid or missing rclone remote name: {remote!r}")
-    run_cmd = runner or (lambda cmd: subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=60))
-
-    def _read_token() -> dict[str, Any]:
-        proc = run_cmd(["rclone", "config", "dump"])
-        if proc.returncode != 0:
-            raise EmailConnectorError(f"rclone config dump failed: {proc.stderr.strip()}")
-        dump = json.loads(proc.stdout)
-        if remote not in dump or "token" not in dump[remote]:
-            raise EmailConnectorError(f"rclone remote {remote!r} has no OAuth token")
-        raw_tok = dump[remote]["token"]
-        return json.loads(raw_tok) if isinstance(raw_tok, str) else dict(raw_tok)
-
-    tok = _read_token()
-    expiry_raw = str(tok.get("expiry") or "")
-    if expiry_raw:
-        trimmed = re.sub(r"(\.\d{6})\d+", r"\1", expiry_raw)
-        expiry = dt.datetime.fromisoformat(trimmed)
-        if expiry.tzinfo is None:
-            expiry = expiry.replace(tzinfo=dt.UTC)
-        if expiry < dt.datetime.now(dt.UTC) + dt.timedelta(minutes=2):
-            refresh = run_cmd(["rclone", "lsd", f"{remote}:", "--max-depth", "1", "-q"])
-            if refresh.returncode != 0:
-                raise EmailConnectorError(f"Google OAuth token refresh failed. Run: rclone config reconnect {remote}:")
-            tok = _read_token()
-    access_token = str(tok.get("access_token") or "").strip()
-    if not access_token:
-        raise EmailConnectorError(f"rclone remote {remote!r} token has no access_token")
-    return access_token
+    """Gmail wrapper over the shared resolver; failures raise `EmailConnectorError`."""
+    return resolve_rclone_token(remote, runner=runner, error_cls=EmailConnectorError)
 
 
 def save_mail_setup(
