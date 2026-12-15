@@ -1,7 +1,7 @@
 # The Collector
 
 The Collector copies records and files from your team's external tools (Jira,
-Confluence, Gmail, `.eml` mail exports, Google Drive, and local dropbox folders) into a
+Confluence, Gmail, `.eml` mail exports, Google Drive, ServiceNow, and local dropbox folders) into a
 private local bucket. Every item is stored once by SHA-256 hash alongside a
 provenance receipt (`collector.receipt/v1`) that records its origin, version,
 and handling markings.
@@ -78,14 +78,10 @@ consumer outboxes. Validate and sync:
 .venv/bin/collector --profile alpha-program bucket verify
 ```
 
-`collector sync` prints one JSON summary. It exits `1` when any Gmail, Jira, Confluence, ServiceNow, or
-Drive receipt in the summary has `scan_completeness` other than `complete` (a partial run). Receipts already
-written stay valid, and the next run retries the missing items. It exits `0` otherwise. A scheduler that
-treats non-zero as failure therefore alerts on partial runs, and `collector-container loop` stops on one.
-The summary lists `servicenow_unobserved`: retained ServiceNow records that a complete scan no longer
-shows (not deletions; see [ServiceNow](#6-servicenow-collector-servicenow)). Sync scans are bounded and
-incremental, so the list shows records that an earlier `servicenow collect --all` found missing. Unobserved
-records do not change the exit code.
+`collector sync` prints one JSON summary and exits `1` when any receipt in it is partial, so a
+scheduler that treats non-zero as failure alerts on partial runs. Receipts already written stay valid and
+the next run retries the missing items. See the
+[sync exit contract](docs/design/architecture.md#5-connector-contracts).
 
 To upgrade an existing instance later:
 
@@ -200,23 +196,13 @@ collector --profile alpha-program bucket restore-verify \
   --dest "$HOME/restore-drill" --expect-manifest-sha256 <manifest_sha256 from backup>
 ```
 
-- **What is copied:** `blobs/sha256/` and `receipts/` objects (put-if-absent),
-  plus `index/`, `state/` (cursors, consumer state) and `collector-bucket.json`
-  as hash-named files named in a `collector.backup/v1` snapshot manifest. The
-  bucket is read under its lock, so no live file is copied piecemeal. The `.bucket.lock` file is never copied.
-- **Snapshot publication:** snapshot ids carry a publication ordinal (`snap-000002-...`) so the latest snapshot is unambiguous. The manifest is written last. A snapshot with no
-  manifest is invisible to restore. Pin `--expect-manifest-sha256` (store it
-  outside the remote) to detect a replaced manifest.
-- **Refusals:** backup stops if a local blob fails its SHA-256 name check, a
-  receipt or index/change-feed entry references a missing item, or an existing
-  remote object differs from the local bytes; it never publishes an unrestorable
-  snapshot. Restore stops on any remote object whose SHA-256 differs, a missing
-  object, a non-empty destination, a destination inside the live bucket or
-  the remote, or cursors from another profile. A failed restore removes what it
-  wrote.
-- **Verification:** restore runs the full byte-level `bucket verify`, checks
-  that index history and the change feed reference only restored receipts, and
-  audits that every restored directory is `0700` and every file `0600`.
+- **What is copied:** blobs, receipts, `index/`, `state/` and `collector-bucket.json`, put-if-absent, with a
+  `collector.backup/v1` snapshot manifest written last. Pin `--expect-manifest-sha256` (store it outside the
+  remote) to detect a replaced manifest.
+- **Refusals and verification:** backup refuses to publish an unrestorable snapshot, and restore refuses a
+  non-empty destination, any digest mismatch, or a missing object, then runs the full byte-level
+  `bucket verify` and removes a failed restore. Details:
+  [Off-Host Backup](docs/design/architecture.md#off-host-backup-collectorbackupv1).
 - **Remotes:** a local directory (private `0700`/`0600`) or `s3://bucket/prefix`
   through the `aws` CLI (credentials from the normal AWS environment). S3
   uploads use `--if-none-match "*"` and SSE-KMS (`--kms-key-id`).
@@ -322,27 +308,13 @@ collector --profile alpha-program sync --connector gdrive --export --material-on
 collector gdrive collect --bucket B --folder 1SyntheticFolderId --drive-id 0ASyntheticDriveA1 --max 200
 ```
 
-- **Scope.** Only files below a listed root are read. With a profile, `--folder` and `--drive-id` must be
-  among its `gdrive.collect_roots`. Trashed files and shortcuts are not collected (shortcuts are listed as
-  skipped). Run `collector inventory scan` first to see what exists and where.
-- **Renditions.** Binary files keep their exact bytes, checked against Drive's `md5Checksum`. Google Docs,
-  Sheets and Slides are exported to `.docx`, `.xlsx` and `.pptx`. Docs and Slides also keep a `plain-text`
-  rendition. A file that changes while it is exported is not recorded and is retried on the next run.
-- **Identity and versions.** Receipts key on the durable Drive file ID, so a rename or move is not a new
-  item. `upstream_version` is `rev:<headRevisionId>;md5:<md5Checksum>` for binary files and
-  `v<version>;export=<MIME>` for native files.
-- **Re-runs.** The collector compares the upstream version before it fetches bytes. Unchanged items cost one
-  metadata read and add no receipt. A changed revision adds a new receipt and keeps the old one. `--max`
-  limits fetched files per run, not unchanged ones, so repeated runs finish a large tree.
-- **Not seen is not deleted.** After a complete run, items retained from a root that Drive no longer lists
-  appear under `unobserved` in the report. Receipts and blobs stay. A partial run never reports `unobserved`.
-  Membership per root is kept in rebuildable `state/gdrive-observed.json`, so a file moved between approved
-  roots is tracked under its new root without a new receipt.
-- **Exit code.** `1` when the run is partial (errors, or the `--max` limit was reached), for `gdrive collect`
-  and for `sync`. Receipts already written stay valid.
-- **Handling.** Receipts take the profile's handling floor (`--cui`, `--marking`) and detect CUI banners in
-  text. Handoff uses the normal exports: `collector export librarian-drop` or `cohort-inbox`. The Librarian
-  reviews and selects; this connector sets no review or selection state.
+- Only files below the profile's `gdrive.collect_roots` are read. With a profile, `--folder` and `--drive-id`
+  must be among them. Run `collector inventory scan` first to see what exists and where.
+- The command exits `1` when the run is partial (errors, or the `--max` limit was reached), for
+  `gdrive collect` and for `sync`. Receipts already written stay valid; rerun to finish a large tree.
+- Handoff uses `collector export librarian-drop` or `cohort-inbox`. Renditions, identity and versions, re-runs,
+  `unobserved` reporting, and handling:
+  [Google Drive](docs/design/architecture.md#5-connector-contracts).
 
 ### 5. Other collectors (`collector peers`, `collector locate`)
 
@@ -391,56 +363,16 @@ collector servicenow collect problem --child-table sys_journal_field --child-tab
 collector servicenow collect cmdb_ci --cmdb-class cmdb_ci_server --cmdb-class cmdb_ci_appl --bucket B
 ```
 
-- **Allowlist.** A profile lists `servicenow.allow_tables` (ticket, knowledge, CMDB, and child tables), optional per-table
-  `servicenow.queries` (encoded queries, AND-ed with any `--query`), and `servicenow.include_drafts`
-  (default `false`: `kb_knowledge` collects only `workflow_state=published`). Any other table is refused
-  before a request is sent. `get` and `collect --sys-id` apply the same profile query, so a record outside
-  the scope is refused. Queries may not contain `^OR`, `^NQ`, `^EQ`, `ORDERBY`, or `GROUPBY`.
-- **Stable values.** Requests always send `sysparm_display_value=false`, so records keep raw values and
-  internal UTC timestamps. Identity is `(instance, table, sys_id)`; the version is
-  `<sys_mod_count>@<sys_updated_on UTC>`.
-- **Keyset pagination.** Pages follow `ORDER BY sys_updated_on, sys_id`, never offsets. Ties on one
-  timestamp wider than a page continue by `sys_id`. `--incremental` resumes from the cursor watermark minus
-  the overlap window. Records already retained at the same version do not count toward `--max`, so bounded runs
-  always make progress.
-- **Rate limits.** HTTP 429 backs off (honoring `Retry-After`), halves the page size down to a floor of 10,
-  and fails after five retries.
-- **ACL row drops.** ServiceNow silently omits rows an account cannot read. The scan compares the rows it
-  saw with `X-Total-Count` and records the envelope in `metadata.visibility`. A shortfall, or a missing
-  count (even when `--max` cuts the scan short), marks the receipts `scan_completeness: "partial"` and holds the cursor back. Field-level masking
-  cannot be detected.
-- **Outputs.** Each receipt keeps the raw record JSON plus a `structured-record` rendition (the
-  normalized record for `the_librarian` structured intake). `kb_knowledge` also gets a `markdown`
-  rendition and `metadata.kb_version`. Re-collecting an unchanged `sys_mod_count` and `sys_updated_on`
-  returns the existing receipt (`created: false`). Incident JSON is never staged as prose by
-  `export librarian-drop` or `export cohort-inbox`.
-- **Child records.** List `sys_journal_field`, `sysapproval_approver`, and `sys_attachment` in `allow_tables`
-  (or pass `--child-table`) to read comments and work notes, approvals, and attachments for every collected
-  `incident`, `problem`, and `change_request`. They have their own ACLs, so each read reports one status in
-  the record's `children.status` and `metadata.child_status`: `complete` (an empty list is still complete),
-  `incomplete` (rows hidden by ACLs, an unavailable count, or bytes that fail the length or SHA-256 check),
-  `denied` (HTTP 401/403), or `failed`. Any status other than `complete` makes the receipt `partial` and holds
-  the cursor, so a denied work-note table never looks like a quiet ticket. Attachment bytes come from
-  `/api/now/attachment/<sys_id>/file` into the receipt's `attachments`. A change that touches only a child
-  (a new comment or attachment) writes a new receipt classified `material`, because incremental runs also
-  look for tickets whose child records changed.
-- **Materiality.** `problem` and `change_request` follow the incident rules. Row stamps (`sys_mod_count`,
-  `sys_updated_on`, `sys_updated_by`) and CMDB `last_discovered` are `trivial`. Any other field, a journal
-  entry, an approval, or an attachment change is `material`.
-- **CMDB topology.** `cmdb_ci` and `cmdb_rel_ci` need an explicit class allowlist (`servicenow.cmdb_classes` or
-  `--cmdb-class`; a CMDB table without one is refused before any request). `cmdb_ci` keeps `sys_class_name`
-  for inheritance; a `cmdb_rel_ci` edge is collected only when both its parent and child are in the allowed
-  classes. This JSON reaches `the_librarian` through `collector export evidence-batch`, never through
-  `export librarian-drop` or `export cohort-inbox`, which stage prose and document formats only (a PDF
-  attachment on a ticket is a document and is still staged).
-- **Child scope and integrity.** Child reads are bound to the parent ticket (`servicenow.queries` scopes the
-  parent table, and a query on a child table is refused). An attachment is kept only when its row declares
-  `size_bytes` and a SHA-256 `hash` and the downloaded bytes match both; otherwise the child status is
-  `incomplete`.
-- **Missing records.** A complete, unbounded, non-incremental scan (`collect --all`, with no `--max` budget) that
-  no longer shows a retained record prints `unobserved in scope (not deleted)`. ServiceNow hides retired, reclassified, and unreadable
-  records the same way, and `sys_audit_delete` is usually restricted, so nothing is removed or marked deleted.
-  State lives in `state/servicenow-observed.json` and can be rebuilt.
+- A profile lists `servicenow.allow_tables`, optional per-table `servicenow.queries`, `servicenow.include_drafts`,
+  and `servicenow.cmdb_classes` (required for `cmdb_ci` and `cmdb_rel_ci`). Any other table is refused before a
+  request is sent.
+- A scan that shows fewer rows than `X-Total-Count`, or any child read other than `complete`, makes the receipt
+  `partial` and holds the cursor; rerun to finish. Retained records that a complete `collect --all` no longer
+  shows print `unobserved in scope (not deleted)` and never change the exit code.
+- Structured JSON reaches `the_librarian` through `collector export evidence-batch`; `librarian-drop` and
+  `cohort-inbox` stage prose and documents only.
+- Pagination, rate limits, ACL row drops, child records, materiality, CMDB topology, and missing records:
+  [ServiceNow](docs/design/architecture.md#5-connector-contracts).
 
 ## Inventory: what exists upstream and where (`collector inventory`)
 
@@ -461,22 +393,13 @@ collector inventory get gdrive <file-id> --bucket B
 collector inventory list   --bucket B --collected     # items that already have a receipt
 ```
 
-- **Credentials.** `COLLECTOR_GDRIVE_RCLONE_REMOTE` (an rclone remote with a read-only `drive.readonly`
-  token) or `COLLECTOR_GDRIVE_BEARER_TOKEN`, from the environment or a `0600` `gdrive.env`.
-  Never pass a token on the command line.
-- **Identity.** Items key on the durable Drive file ID. A rename or move updates the location of the
-  same item. Revisions follow the `upstream_version` rules (`rev:<id>;md5:<md5>` for binary files,
-  `v<version>` for Docs, Sheets and Slides).
-- **Lost access is not deletion.** An item a complete full scan no longer sees, or that the changes
-  feed removes, becomes `state: unobserved`. A partial scan never changes state.
-- **Incremental scans.** After one complete full scan, later scans read the Drive changes feed through
-  the `collector.cursors/v1` cursor (`inventory:gdrive` connector). An expired token or lost scope
-  falls back to a full scan. `--full-rescan` forces one.
-- **Profile scope.** A profile's `gdrive.collections` and `gdrive.allow_drives` list what may be scanned.
-  Shared drives outside the list are refused. Items inherit the profile's handling floor.
-- **CUI.** Items are CUI when the scan or a joined receipt says so. CUI items appear only with
-  `--include-cui` (an authorized local audience).
-- **Receipt join.** `collected` holds the receipt ID when the item already has a receipt in the bucket.
+- Credentials are the Drive credentials above. Never pass a token on the command line.
+- An item a complete full scan no longer sees becomes `state: unobserved` (lost access is not deletion).
+  `--full-rescan` forces a full scan; later scans read the Drive changes feed.
+- A profile's `gdrive.collections` and `gdrive.allow_drives` list what may be scanned. CUI items appear only
+  with `--include-cui`.
+- Identity, scope, incremental cursors and the receipt join:
+  [Derived Inventory](docs/design/architecture.md#derived-inventory-indexinventorysqlite-collectorinventoryv1).
 
 ## Exporting to The Librarian and Engineer
 
