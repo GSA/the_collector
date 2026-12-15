@@ -438,16 +438,21 @@ raise `VersionError` instead of guessing.
   `locator`, `version`) and `expected_sha256`, and chaining
   `correction_of: <previous_submission_id>` across updated revisions while
   skipping `trivial` churn when `--material-only` is set.
-  Each descriptor also carries optional, additive identity fields so a
-  consumer can map a drop back to its receipt: `collector_receipt_id`
-  (`rcpt-...`), `upstream_key` (`compute_upstream_key`, the 24-hex upstream
-  index key), `origin.upstream_id`, and `origin.instance` (`null` for
-  local-path origins). Attachment descriptors share the parent receipt's
-  values. Operator-supplied origins set all four to `null`. Readers of
-  descriptor v1 ignore unknown fields. The same receipt always yields the same
-  identity fields. Unchanged items keep their already staged descriptors on
-  re-export; use a fresh drop directory to stage the new fields for them. `scripts/eval_drop_identity.py` measures recovery on a
-  synthetic bucket (0% before, 100% after for non-operator origins).
+  The default output is plain v1, byte-identical to earlier releases. The
+  Librarian reader validates descriptors against closed key sets, so extra keys
+  are rejected until its reader accepts them (`the_librarian#0ga7` adds the
+  reader side). Enable the extra identity fields only for such a reader, with
+  `--receipt-identity` or `"receipt_identity": true` on a `librarian-drop`
+  consumer: `collector_receipt_id` (`rcpt-...`), `upstream_key`
+  (`compute_upstream_key`, the 24-hex upstream index key), `origin.upstream_id`,
+  and `origin.instance` (`null` for local-path origins). Attachment descriptors
+  share the parent receipt's values. Operator-supplied origins set all four to
+  `null`. A submission keeps the shape it was first staged in: its sidecar bytes
+  never change on re-export, so the Librarian's byte-identical sidecar check
+  (`submission_conflict`) is not triggered. To stage identity fields for items
+  already exported, use a new `--consumer` name or a fresh drop directory.
+  `scripts/eval_drop_identity.py` measures recovery on a synthetic bucket
+  (0% by default, 100% with identity enabled, for non-operator origins).
 - **`collector export cohort-inbox --bucket B --out DIR [--material-only] [--consumer NAME]`**:
   Materializes a deterministic `<system>/<upstream_id>/<filename>` tree for
   `python -m tools.intake.cohort classify|ingest|qualify --inbox DIR`, keeping

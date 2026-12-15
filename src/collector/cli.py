@@ -208,6 +208,12 @@ def _resolve_export_out(
     return out_path, actor, reason, include_att
 
 
+def _profile_receipt_identity(profile: ProfileConfig | None) -> bool:
+    """Whether the profile's librarian-drop consumer enables receipt identity descriptor fields."""
+    consumer = next((c for c in profile.consumers if c.kind == "librarian-drop"), None) if profile else None
+    return consumer is not None and consumer.receipt_identity
+
+
 def _add_profile_args(parser: argparse.ArgumentParser, *, root_only: bool = False) -> None:
     parser.add_argument(
         "--root",
@@ -921,6 +927,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     x_drop.add_argument("--actor", default=None, help="Actor recorded in Librarian descriptors")
     x_drop.add_argument("--reason", default=None, help="Submission reason")
+    x_drop.add_argument(
+        "--receipt-identity",
+        action="store_true",
+        help="Add collector_receipt_id, upstream_key, origin.upstream_id and origin.instance to new descriptors "
+        "(only for a Librarian reader that accepts them; default output is plain v1)",
+    )
 
     x_cohort = x_sub.add_parser("cohort-inbox", help="Export a deterministic --inbox cohort tree for The Librarian")
     for x_parser in (x_drop, x_cohort):
@@ -1144,6 +1156,7 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
                     reason=consumer.reason,
                     include_attachments=consumer.include_attachments and include_attachments,
                     material_only=args.material_only,
+                    receipt_identity=consumer.receipt_identity,
                 )
             else:
                 exp_res = export_cohort_inbox(
@@ -1735,6 +1748,7 @@ def run(argv: list[str] | None = None) -> int:
                         include_attachments=include_att,
                         material_only=args.material_only,
                         consumer=args.consumer,
+                        receipt_identity=args.receipt_identity or _profile_receipt_identity(active_profile),
                     )
                 )
             elif args.action == "cohort-inbox":

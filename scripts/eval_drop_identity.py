@@ -3,6 +3,8 @@
 
 Usage: PYTHONPATH=src python3 scripts/eval_drop_identity.py
 
+Reports the default export (plain v1) and the opt-in `receipt_identity` export.
+
 Builds a synthetic bucket (Jira, Confluence, Gmail, EML, dropbox, plus one operator-supplied receipt),
 exports a Librarian drop, and reports the share of descriptors from non-operator origins that carry
 the true receipt ID and upstream key. Operator-supplied descriptors are excluded from the score.
@@ -57,11 +59,11 @@ def build_bucket(bucket: CollectorBucket) -> dict[str, dict[str, Any]]:
     return origins
 
 
-def measure(root: Path) -> dict[str, Any]:
+def measure(root: Path, *, receipt_identity: bool = True) -> dict[str, Any]:
     bucket = CollectorBucket(root / "bucket")
     origins = build_bucket(bucket)
     drop = root / "drop"
-    export_librarian_drop(bucket, drop, actor="eval", reason="Synthetic eval")
+    export_librarian_drop(bucket, drop, actor="eval", reason="Synthetic eval", receipt_identity=receipt_identity)
     scored = recoverable = 0
     expected_keys = {compute_upstream_key(o) for o in origins.values() if o["kind"] != "operator-supplied"}
     receipt_ids = {rid for rid, o in origins.items() if o["kind"] != "operator-supplied"}
@@ -80,9 +82,11 @@ def measure(root: Path) -> dict[str, Any]:
 
 
 def main() -> int:
-    with tempfile.TemporaryDirectory() as tmp:
-        result = measure(Path(tmp))
-    print(json.dumps(result, sort_keys=True))
+    results = {}
+    for label, enabled in (("default", False), ("receipt_identity", True)):
+        with tempfile.TemporaryDirectory() as tmp:
+            results[label] = measure(Path(tmp), receipt_identity=enabled)
+    print(json.dumps(results, sort_keys=True))
     return 0
 
 

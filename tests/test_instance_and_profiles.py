@@ -464,6 +464,29 @@ class InstanceAndProfilesTests(unittest.TestCase):
             ["--root", str(clone), "--profile", "service-desk", "export", "librarian-drop"]
         )
         self.assertEqual(json.loads(sd_exp_out)["exported_submissions"], 1)
+        sd_drop = next(Path(json.loads(sd_exp_out)["drop_dir"]).glob("*.submission.json"))
+        self.assertNotIn("collector_receipt_id", json.loads(sd_drop.read_text(encoding="utf-8")))
+
+        # A consumer opts in to receipt identity fields with `receipt_identity: true`.
+        cfg_data["profiles"]["service-desk"]["consumers"]["service-desk-librarian"]["receipt_identity"] = True
+        local_cfg_path.write_text(json.dumps(cfg_data, indent=2) + "\n", encoding="utf-8")
+        os.chmod(local_cfg_path, 0o600)
+        sd_id_out, _ = run_cli(
+            [
+                "--root",
+                str(clone),
+                "--profile",
+                "service-desk",
+                "export",
+                "librarian-drop",
+                "--consumer",
+                "identity-consumer",
+                "--out",
+                str(Path(json.loads(sd_exp_out)["drop_dir"]).parent / "identity-drop"),
+            ]
+        )
+        sd_id_drop = next(Path(json.loads(sd_id_out)["drop_dir"]).glob("*.submission.json"))
+        self.assertEqual(json.loads(sd_id_drop.read_text(encoding="utf-8"))["collector_receipt_id"], sd_rcpt_id)
 
         # Running `collector sync --profile alpha-program --export` collects dropbox and stages exports
         # exclusively in alpha-program's bucket and outbox.

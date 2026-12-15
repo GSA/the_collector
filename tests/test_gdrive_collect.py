@@ -304,9 +304,8 @@ class HandoffTests(CollectBase):
         self.assertEqual({d["format"] for d in descriptors}, {"pdf", "docx", "xlsx"})
         self.assertTrue(all(d["origin"]["system"] == "gdrive" for d in descriptors))
         fields = {"version", "submission_id", "correction_of", "format", "name", "actor", "reason", "origin"}
-        # Only v1 descriptor fields plus receipt identity: no review or selection state, so selection stays human.
-        expected = fields | {"expected_sha256", "collector_receipt_id", "upstream_key"}
-        self.assertTrue(all(set(d) == expected for d in descriptors))
+        # Only the existing v1 descriptor fields: no review or selection state, so selection stays human.
+        self.assertTrue(all(set(d) == fields | {"expected_sha256"} for d in descriptors))
         versions = {d["origin"]["version"] for d in descriptors}
         self.assertIn(f"v7;export={DOCX_MIME}", versions)
 

@@ -33,9 +33,9 @@ class LibrarianDropIdentityTests(unittest.TestCase):
         defaults.update(params)
         return self.bucket.record(**defaults)
 
-    def _export(self, name: str = "drop") -> dict[str, dict[str, Any]]:
+    def _export(self, name: str = "drop", *, identity: bool = True) -> dict[str, dict[str, Any]]:
         out = self.root / name
-        export_librarian_drop(self.bucket, out, actor="unit-test", reason="Synthetic test")
+        export_librarian_drop(self.bucket, out, actor="unit-test", reason="Synthetic test", receipt_identity=identity)
         return {
             path.name: json.loads(path.read_text(encoding="utf-8")) for path in sorted(out.glob("*.submission.json"))
         }
@@ -106,6 +106,34 @@ class LibrarianDropIdentityTests(unittest.TestCase):
             self.assertEqual(desc["origin"]["instance"], origin["instance"], name)
             self.assertEqual(desc["origin"]["system"], origin["system"], name)
             self.assertEqual(desc["origin"]["locator"], origin["locator"], name)
+
+    def test_default_export_is_plain_v1_the_librarian_accepts(self) -> None:
+        self._record_all_origin_kinds()
+        root_keys = {
+            "version", "submission_id", "correction_of", "format", "name", "actor", "reason", "origin",
+            "expected_sha256",
+        }  # fmt: skip
+        descriptors = self._export("plain", identity=False)
+        self.assertEqual(len(descriptors), 5)
+        for desc in descriptors.values():
+            self.assertEqual(set(desc), root_keys)
+            self.assertEqual(set(desc["origin"]), {"kind", "system", "locator", "version"})
+
+    def test_default_re_export_after_identity_export_is_byte_identical_per_submission(self) -> None:
+        self._record_all_origin_kinds()
+        self._export("mixed", identity=True)
+        before = {p.name: p.read_bytes() for p in (self.root / "mixed").glob("*.submission.json")}
+        self._export("mixed", identity=False)
+        after = {p.name: p.read_bytes() for p in (self.root / "mixed").glob("*.submission.json")}
+        self.assertEqual(before, after)
+
+    def test_identity_enabled_after_plain_export_keeps_staged_sidecars_byte_identical(self) -> None:
+        self._record_all_origin_kinds()
+        self._export("upgrade", identity=False)
+        before = {p.name: p.read_bytes() for p in (self.root / "upgrade").glob("*.submission.json")}
+        self._export("upgrade", identity=True)
+        after = {p.name: p.read_bytes() for p in (self.root / "upgrade").glob("*.submission.json")}
+        self.assertEqual(before, after)
 
     def test_golden_jira_descriptor(self) -> None:
         stored = self._receipt_for_golden_jira()
@@ -194,16 +222,6 @@ class LibrarianDropIdentityTests(unittest.TestCase):
         self.assertEqual(first, again)
         self.assertEqual(first, fresh)
 
-    def test_unchanged_re_export_does_not_rewrite_existing_descriptors(self) -> None:
-        self._record_all_origin_kinds()
-        self._export("kept")
-        paths = sorted((self.root / "kept").glob("*.submission.json"))
-        for path in paths:
-            path.write_text('{"sentinel": true}', encoding="utf-8")
-        result = export_librarian_drop(self.bucket, self.root / "kept", actor="unit-test", reason="Synthetic test")
-        self.assertEqual(result["skipped_unchanged"], len(paths))
-        self.assertTrue(all(p.read_text(encoding="utf-8") == '{"sentinel": true}' for p in paths))
-
     def test_attachment_descriptor_shares_the_parent_receipt_identity(self) -> None:
         stored = self._record(
             connector="jira",
@@ -245,7 +263,9 @@ class LibrarianDropIdentityTests(unittest.TestCase):
         existing = self._export("existing")
         second = self._record(upstream_version="2", payload=b"# Synthetic v2\n", **common)
         self.assertNotEqual(first.receipt["receipt_id"], second.receipt["receipt_id"])
-        export_librarian_drop(self.bucket, self.root / "existing", actor="unit-test", reason="Synthetic test")
+        export_librarian_drop(
+            self.bucket, self.root / "existing", actor="unit-test", reason="Synthetic test", receipt_identity=True
+        )
         fresh = self._export("fresh")
 
         def pdf_descriptors(drop: str) -> list[dict[str, Any]]:
@@ -274,6 +294,8 @@ class LibrarianDropIdentityTests(unittest.TestCase):
         result = eval_drop_identity.measure(self.root / "eval")
         self.assertEqual(result["non_operator_descriptors"], 6)
         self.assertEqual(result["percent"], 100.0)
+        default = eval_drop_identity.measure(self.root / "eval-default", receipt_identity=False)
+        self.assertEqual(default["percent"], 0.0)
 
 
 if __name__ == "__main__":

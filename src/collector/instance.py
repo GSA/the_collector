@@ -90,6 +90,7 @@ class ConsumerConfig:
     actor: str
     reason: str
     include_attachments: bool = True
+    receipt_identity: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -99,6 +100,7 @@ class ConsumerConfig:
             "actor": self.actor,
             "reason": self.reason,
             "include_attachments": self.include_attachments,
+            "receipt_identity": self.receipt_identity,
         }
 
 
@@ -883,6 +885,7 @@ def validate_profiles_payload(
                     actor=str(cspec.get("actor") or f"collector:{raw_name}").strip(),
                     reason=str(cspec.get("reason") or f"Profile export for {raw_name}").strip(),
                     include_attachments=bool(cspec.get("include_attachments", True)),
+                    receipt_identity=cspec.get("receipt_identity", False) is True,
                 )
             )
 
