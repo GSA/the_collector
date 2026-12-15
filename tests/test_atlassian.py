@@ -14,13 +14,13 @@ from pathlib import Path
 
 from collector.bucket import CollectorBucket
 from collector.connectors import default_http_opener, http_get_bytes
-from collector.handling import adf_to_text, user_display_name
 from collector.connectors.atlassian import (
     AtlassianClient,
     AtlassianError,
     collect_jira_xml,
     parse_jira_xml_export,
 )
+from collector.handling import adf_to_text, user_display_name
 
 
 class SharedAtlassianHelperTests(unittest.TestCase):
