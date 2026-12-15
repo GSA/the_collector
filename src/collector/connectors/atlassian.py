@@ -336,6 +336,16 @@ def confluence_page_to_markdown(page: dict[str, Any], confluence_base: str) -> s
     return "\n".join(lines).rstrip() + "\n"
 
 
+def assert_jira_issue_allowed(
+    issue_key: str, project_key: object, allow_projects: Sequence[str]
+) -> None:
+    """Refuse an issue whose key prefix or declared project key is outside the allowlist."""
+    assert_jira_key_allowed(issue_key, allow_projects, error_cls=AtlassianError)
+    declared = str(project_key or "").strip()
+    if declared:
+        assert_jira_key_allowed(f"{declared}-1", allow_projects, error_cls=AtlassianError)
+
+
 class AtlassianClient:
     """Strictly read-only Atlassian HTTP client (GET requests only)."""
 
@@ -381,11 +391,11 @@ class AtlassianClient:
     def _verify_jira_issue_allowed(self, issue: dict[str, Any], allow_projects: Sequence[str] | None) -> None:
         if allow_projects is None:
             return
-        issue_key = str(issue.get("key") or "")
-        assert_jira_key_allowed(issue_key, allow_projects, error_cls=AtlassianError)
-        proj_key = str(((issue.get("fields") or {}).get("project") or {}).get("key") or "").strip()
-        if proj_key:
-            assert_jira_key_allowed(f"{proj_key}-1", allow_projects, error_cls=AtlassianError)
+        assert_jira_issue_allowed(
+            str(issue.get("key") or ""),
+            ((issue.get("fields") or {}).get("project") or {}).get("key"),
+            allow_projects,
+        )
 
     def search_jira(
         self,
@@ -1164,10 +1174,7 @@ def collect_jira_xml(
         parsed = parse_jira_xml_export(raw_bytes)
         key = parsed["key"]
         if allow_projects is not None:
-            assert_jira_key_allowed(key, allow_projects, error_cls=AtlassianError)
-            xml_proj = str(parsed.get("project_key") or "").strip()
-            if xml_proj:
-                assert_jira_key_allowed(f"{xml_proj}-1", allow_projects, error_cls=AtlassianError)
+            assert_jira_issue_allowed(key, (parsed.get("project") or {}).get("key"), allow_projects)
         renditions = build_jira_ticket_renditions(key, normalized_ticket=parsed)
         handling = detect_handling(
             raw_bytes,

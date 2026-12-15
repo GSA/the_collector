@@ -261,6 +261,25 @@ class CollectTests(CollectBase):
         self.assertEqual(self.collect()["scan_completeness"], "partial")
 
 
+class TokenFailureTests(CollectBase):
+    def test_token_failure_is_a_drive_error_and_records_nothing(self) -> None:
+        from collector.config import ConfigError
+        from collector.connectors.gdrive import DriveClient, DriveError
+
+        def failing() -> str:
+            raise ConfigError("Google OAuth token refresh failed.")
+
+        client = DriveClient(token_provider=failing, api_base="https://drive.example.test/drive/v3")
+        with self.assertRaises(DriveError):
+            client.get_file("any-id")
+        with self.assertRaises(DriveError):
+            client.download("any-id")
+        report = collect_gdrive(self.bucket, client, roots=["rootid"], allowed_roots=None, handling=HANDLING)
+        self.assertNotEqual(report["scan_completeness"], "complete")
+        self.assertTrue(any("token refresh failed" in e for e in report["errors"]), report["errors"])
+        self.assertEqual(list(self.bucket.iter_receipts(connector="gdrive", latest_only=True)), [])
+
+
 class ScopeTests(unittest.TestCase):
     def test_roots_are_validated_and_allowlist_is_fail_closed(self) -> None:
         self.assertEqual(validate_collect_roots(["abcde", "abcde"], allowed=None), ["abcde"])

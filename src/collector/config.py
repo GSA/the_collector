@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import datetime as dt
+import json
 import os
+import re
 import stat
+import subprocess
 import urllib.parse
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
+from typing import Any
 
 from collector.bucket import BucketError, write_private_bytes
 from collector.constants import (
@@ -204,6 +209,54 @@ def load_gdrive_config(
         "rclone_remote": _first_set(ENV_GDRIVE_RCLONE_REMOTE, env, file_vals),
         "config_path": str(source_path) if source_path else None,
     }
+
+
+def resolve_rclone_bearer_token(
+    remote: str,
+    *,
+    runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
+    error_cls: type[Exception] = ConfigError,
+) -> str:
+    """Read (and refresh when near expiry) the OAuth access token of an rclone remote."""
+    if not remote or not re.fullmatch(r"[A-Za-z0-9._-]+", remote):
+        raise error_cls(f"Invalid or missing rclone remote name: {remote!r}")
+    raw_run = runner or (lambda cmd: subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=60))
+
+    def run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        try:
+            return raw_run(cmd)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise error_cls(f"rclone {cmd[1]} could not run ({type(exc).__name__})") from exc
+
+    def _read_token() -> dict[str, Any]:
+        proc = run_cmd(["rclone", "config", "dump"])
+        if proc.returncode != 0:
+            raise error_cls(f"rclone config dump failed: {proc.stderr.strip()}")
+        try:
+            dump = json.loads(proc.stdout)
+            if remote not in dump or "token" not in dump[remote]:
+                raise error_cls(f"rclone remote {remote!r} has no OAuth token")
+            raw_tok = dump[remote]["token"]
+            return json.loads(raw_tok) if isinstance(raw_tok, str) else dict(raw_tok)
+        except (ValueError, TypeError) as exc:
+            raise error_cls(f"rclone remote {remote!r} has an unreadable OAuth token") from exc
+
+    tok = _read_token()
+    expiry_raw = str(tok.get("expiry") or "")
+    if expiry_raw:
+        trimmed = re.sub(r"(\.\d{6})\d+", r"\1", expiry_raw)
+        expiry = dt.datetime.fromisoformat(trimmed)
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=dt.UTC)
+        if expiry < dt.datetime.now(dt.UTC) + dt.timedelta(minutes=2):
+            refresh = run_cmd(["rclone", "lsd", f"{remote}:", "--max-depth", "1", "-q"])
+            if refresh.returncode != 0:
+                raise error_cls(f"Google OAuth token refresh failed. Run: rclone config reconnect {remote}:")
+            tok = _read_token()
+    access_token = str(tok.get("access_token") or "").strip()
+    if not access_token:
+        raise error_cls(f"rclone remote {remote!r} token has no access_token")
+    return access_token
 
 
 def load_servicenow_config(
