@@ -279,7 +279,10 @@ def export_librarian_drop(
                 item_origin["locator"] = locator
                 if "upstream_version" in prev_tag:
                     item_origin["upstream_version"] = prev_tag["upstream_version"]
+                # A reused submission keeps the receipt that first staged it, as it keeps its version.
+                submission_receipt_id = str(prev_tag.get("receipt_id", receipt["receipt_id"]))
             else:
+                submission_receipt_id = receipt["receipt_id"]
                 revision = (int(prev_tag.get("revision", 1)) + 1) if prev_tag is not None else 1
                 seed = f"{receipt['receipt_id']}\0{tag}\0{blob_ref['sha256']}"
                 if revision > 1:
@@ -303,13 +306,13 @@ def export_librarian_drop(
                 reason=reason,
                 origin=item_origin,
                 expected_sha256=blob_ref["sha256"],
-                receipt_id=receipt["receipt_id"],
+                receipt_id=submission_receipt_id,
                 upstream_key=upstream_key,
             )
             write_private_bytes(dest / staged_name, bucket.read_blob(blob_ref))
             write_private_bytes(dest / f"{staged_name}{LIBRARIAN_DESCRIPTOR_SUFFIX}", canonical_json_bytes(descriptor))
             next_subs[tag] = {
-                "receipt_id": receipt["receipt_id"],
+                "receipt_id": submission_receipt_id,
                 "submission_id": submission_id,
                 "correction_of": correction_of,
                 "revision": revision,

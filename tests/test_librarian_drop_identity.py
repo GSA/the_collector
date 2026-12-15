@@ -227,6 +227,42 @@ class LibrarianDropIdentityTests(unittest.TestCase):
             self.assertEqual(desc["upstream_key"], compute_upstream_key(stored.receipt["origin"]))
             self.assertEqual(desc["origin"]["upstream_id"], "PROJ-2")
 
+    def test_reused_attachment_submission_keeps_its_original_receipt_in_every_destination(self) -> None:
+        attachment = AttachmentInput(
+            attachment_id="9", filename="spec.pdf", data=b"%PDF-1.4 synthetic", mime="application/pdf"
+        )
+        common: dict[str, Any] = {
+            "connector": "jira",
+            "origin_kind": "declared-remote",
+            "system": "jira",
+            "instance": "https://example.atlassian.net",
+            "upstream_id": "PROJ-3",
+            "locator": "https://example.atlassian.net/browse/PROJ-3",
+            "artifact_filename": "PROJ-3.md",
+            "attachments": [attachment],
+        }
+        first = self._record(upstream_version="1", payload=b"# Synthetic v1\n", **common)
+        existing = self._export("existing")
+        second = self._record(upstream_version="2", payload=b"# Synthetic v2\n", **common)
+        self.assertNotEqual(first.receipt["receipt_id"], second.receipt["receipt_id"])
+        export_librarian_drop(self.bucket, self.root / "existing", actor="unit-test", reason="Synthetic test")
+        fresh = self._export("fresh")
+
+        def pdf_descriptors(drop: str) -> list[dict[str, Any]]:
+            found = [
+                json.loads(p.read_text(encoding="utf-8")) for p in (self.root / drop).glob("*.submission.json")
+            ]
+            return [d for d in found if d["format"] == "pdf"]
+
+        (existing_pdf,) = pdf_descriptors("existing")
+        (fresh_pdf,) = pdf_descriptors("fresh")
+        self.assertEqual(existing_pdf, fresh_pdf)
+        self.assertEqual(fresh_pdf["collector_receipt_id"], first.receipt["receipt_id"])
+        self.assertEqual(fresh_pdf["origin"]["version"], "1")
+        text_ids = {d["collector_receipt_id"] for d in fresh.values() if d["format"] == "text"}
+        self.assertEqual(text_ids, {second.receipt["receipt_id"]})
+        self.assertEqual(len(existing), 2)
+
     def test_eval_script_reports_full_recovery(self) -> None:
         import sys
 
