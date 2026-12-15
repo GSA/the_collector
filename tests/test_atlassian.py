@@ -188,6 +188,20 @@ class AtlassianConnectorTests(unittest.TestCase):
         self.assertEqual(stored[0].receipt["origin"]["upstream_id"], "OPS-9")
         self.assertEqual(stored[0].receipt["origin"]["kind"], "declared-remote")
 
+    def test_jira_xml_refuses_project_key_outside_allowlist(self) -> None:
+        xml = (
+            b'<?xml version="1.0"?><rss><channel><link>https://example.atlassian.net</link>'
+            b'<item><key>OPS-9</key><project key="HR">Synthetic</project>'
+            b"<summary>Mismatched project</summary></item></channel></rss>"
+        )
+        xml_path = self.root / "OPS-9-mismatch.xml"
+        xml_path.write_bytes(xml)
+        with self.assertRaises(AtlassianError):
+            collect_jira_xml(self.bucket, xml_path, allow_projects=["OPS"])
+        self.assertEqual(self.bucket.iter_receipts(connector="jira"), [])
+        stored = collect_jira_xml(self.bucket, xml_path, allow_projects=["OPS", "HR"])
+        self.assertEqual(len(stored), 1)
+
     def test_confluence_spaces_and_attachment_pagination_plus_partial_error(self) -> None:
         fail_third_att_page = {"enabled": False}
 
