@@ -80,7 +80,7 @@ clean in both the product repo and instance clones:
    - **Jira**: `jira.allow_projects` restricts `jira search`, `jira get`,
      `jira collect`, and `jira collect-xml` under `--profile <name>`. JQL
      queries are rejected if they reference disallowed project or issue keys
-     and are wrapped with `project IN (...)`; fetched and XML-parsed issues are
+     verified against `allow_projects` (issue-key prefix and the XML `<project key>`) before bucket recording.
      verified against `allow_projects` before bucket recording.
    - **ServiceNow**: `servicenow.allow_tables` restricts `servicenow search`, `get`, `collect`, and
      `sync --connector servicenow` to the listed tables (`incident`, `kb_knowledge`); see section 5.
