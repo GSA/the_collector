@@ -77,6 +77,16 @@ class EmailConnectorTests(unittest.TestCase):
             resolve_rclone_bearer_token("synth-remote", runner=failing_runner)
         with self.assertRaises(ConfigError):
             shared("synth-remote", runner=failing_runner)
+        def timing_out(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            raise subprocess.TimeoutExpired(cmd, 60)
+
+        def missing(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            raise FileNotFoundError("rclone")
+
+        with self.assertRaises(EmailConnectorError):
+            resolve_rclone_bearer_token("synth-remote", runner=timing_out)
+        with self.assertRaises(ConfigError):
+            shared("synth-remote", runner=missing)
         with self.assertRaises(EmailConnectorError):
             resolve_rclone_bearer_token("bad remote!", runner=failing_runner)
 

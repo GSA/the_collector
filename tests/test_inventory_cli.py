@@ -172,6 +172,23 @@ class InventoryCliTests(unittest.TestCase):
         self.assertNotEqual(report["scans"][0]["scan_completeness"], "complete")
         self.assertTrue(any("token refresh failed" in e for e in report["scans"][0]["errors"]))
 
+    def test_rclone_timeout_is_reported_in_json(self) -> None:
+        import subprocess
+
+        from collector.config import resolve_rclone_bearer_token
+
+        def timing_out(cmd: list[str]) -> Any:
+            raise subprocess.TimeoutExpired(cmd, 60)
+
+        self.builder.return_value = self._client_with_token(
+            lambda: resolve_rclone_bearer_token("synth", runner=timing_out)
+        )
+        out = self.call(
+            ["inventory", "scan", "--bucket", self.bucket, "--platform", "gdrive", "--collection", "my-drive"], expect=1
+        )
+        report = json.loads(out)
+        self.assertTrue(any("could not run" in e for e in report["scans"][0]["errors"]))
+
     def test_missing_token_source_is_reported_in_json(self) -> None:
         self.builder.side_effect = ConfigError("No Google Drive read-only token source configured.")
         out = self.call(

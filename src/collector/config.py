@@ -220,17 +220,26 @@ def resolve_rclone_bearer_token(
     """Read (and refresh when near expiry) the OAuth access token of an rclone remote."""
     if not remote or not re.fullmatch(r"[A-Za-z0-9._-]+", remote):
         raise error_cls(f"Invalid or missing rclone remote name: {remote!r}")
-    run_cmd = runner or (lambda cmd: subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=60))
+    raw_run = runner or (lambda cmd: subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=60))
+
+    def run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        try:
+            return raw_run(cmd)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise error_cls(f"rclone {cmd[1]} could not run ({type(exc).__name__})") from exc
 
     def _read_token() -> dict[str, Any]:
         proc = run_cmd(["rclone", "config", "dump"])
         if proc.returncode != 0:
             raise error_cls(f"rclone config dump failed: {proc.stderr.strip()}")
-        dump = json.loads(proc.stdout)
-        if remote not in dump or "token" not in dump[remote]:
-            raise error_cls(f"rclone remote {remote!r} has no OAuth token")
-        raw_tok = dump[remote]["token"]
-        return json.loads(raw_tok) if isinstance(raw_tok, str) else dict(raw_tok)
+        try:
+            dump = json.loads(proc.stdout)
+            if remote not in dump or "token" not in dump[remote]:
+                raise error_cls(f"rclone remote {remote!r} has no OAuth token")
+            raw_tok = dump[remote]["token"]
+            return json.loads(raw_tok) if isinstance(raw_tok, str) else dict(raw_tok)
+        except (ValueError, TypeError) as exc:
+            raise error_cls(f"rclone remote {remote!r} has an unreadable OAuth token") from exc
 
     tok = _read_token()
     expiry_raw = str(tok.get("expiry") or "")
