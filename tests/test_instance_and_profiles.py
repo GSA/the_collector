@@ -163,6 +163,14 @@ class InstanceAndProfilesTests(unittest.TestCase):
             scope_jira_jql(None, alpha.jira_allow_projects),
             "project IN (ALPHA, PLAT) ORDER BY updated DESC",
         )
+        with self.assertRaisesRegex(ConfigError, "cannot appear inside parentheses"):
+            scope_jira_jql("(status = Open ORDER BY created)", alpha.jira_allow_projects)
+        with self.assertRaisesRegex(ConfigError, "cannot appear inside parentheses"):
+            scope_confluence_cql("(type = page ORDER BY id)", alpha.confluence_allow_spaces)
+        self.assertEqual(
+            scope_jira_jql('(summary ~ "x ORDER BY y") ORDER BY created', alpha.jira_allow_projects),
+            'project IN (ALPHA, PLAT) AND ((summary ~ "x ORDER BY y")) ORDER BY created',
+        )
         with self.assertRaisesRegex(ConfigError, "disallowed Jira project"):
             scope_jira_jql("project = SD ORDER BY updated DESC", alpha.jira_allow_projects)
         with self.assertRaisesRegex(ConfigError, "disallowed Jira project"):

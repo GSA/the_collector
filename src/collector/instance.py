@@ -44,6 +44,7 @@ from collector.constants import (
     SOURCE_SCOPE_RANK,
     SOURCE_SCOPES,
 )
+from collector.cursors import _split_order_by as split_order_by
 
 _ORDER_BY_SPLIT_RE = re.compile(r"\bORDER\s+BY\b", re.IGNORECASE)
 _JIRA_EQ_PROJECT_RE = re.compile(
@@ -419,12 +420,12 @@ def _mask_quoted_literals(query: str) -> str:
     return "".join(chars)
 
 
-def _split_order_by(query: str) -> tuple[str, str]:
-    masked = _mask_quoted_literals(query)
-    match = _ORDER_BY_SPLIT_RE.search(masked)
-    if match is None:
-        return query.strip(), ""
-    return query[: match.start()].strip(), query[match.end() :].strip()
+def _split_order_by(query: str, *, error_cls: type[Exception] = ConfigError) -> tuple[str, str]:
+    """Split on the outermost ORDER BY; reject an ORDER BY nested in parentheses."""
+    where_part, order_part = split_order_by(query)
+    if _ORDER_BY_SPLIT_RE.search(_mask_quoted_literals(where_part)):
+        raise error_cls("ORDER BY must be the final clause and cannot appear inside parentheses")
+    return where_part, order_part or ""
 
 
 def scope_jira_jql(
@@ -480,7 +481,7 @@ def scope_jira_jql(
     if not raw:
         return f"{proj_clause} ORDER BY updated DESC"
 
-    where_part, order_part = _split_order_by(raw)
+    where_part, order_part = _split_order_by(raw, error_cls=error_cls)
 
     if not where_part or where_part.upper() == proj_clause.upper():
         scoped_where = proj_clause
@@ -540,7 +541,7 @@ def scope_confluence_cql(
     if not raw:
         return f"{space_clause} AND type = page ORDER BY id ASC"
 
-    where_part, order_part = _split_order_by(raw)
+    where_part, order_part = _split_order_by(raw, error_cls=error_cls)
 
     if not where_part or where_part.upper() == space_clause.upper():
         scoped_where = space_clause
