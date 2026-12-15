@@ -853,8 +853,12 @@ def build_parser() -> argparse.ArgumentParser:
     g_collect = g_sub.add_parser(
         "collect", help="Collect files under approved folders or shared drives into the bucket"
     )
-    g_collect.add_argument("--folder", action="append", default=[], dest="roots", help="Drive folder ID (repeatable)")
-    g_collect.add_argument("--drive-id", action="append", default=[], dest="roots", help="Shared-drive ID (repeatable)")
+    g_collect.add_argument(
+        "--folder", action="append", default=[], dest="roots", help="Drive folder ID (repeatable)"
+    )
+    g_collect.add_argument(
+        "--drive-id", action="append", default=[], dest="roots", help="Shared-drive ID (repeatable)"
+    )
     g_collect.add_argument(
         "--max",
         type=int,
