@@ -7,7 +7,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from collector.backup import backup_bucket, parse_remote, restore_verify
 from collector.bucket import (
@@ -314,6 +314,138 @@ def _resolve_cursor_store(
     return CursorStore(bucket)
 
 
+# Ordered sync domains: parser choices, the default set, and summary keys all derive from this tuple.
+SYNC_DOMAINS = ("dropbox", "email", "jira", "confluence", "gdrive", "servicenow", "collector")
+# Domains whose summary rows report `scan_completeness`.
+_SYNC_SCANNED_DOMAINS = ("email", "jira", "confluence", "servicenow", "gdrive")
+
+# Per-connector receipt row shapes shared by `sync` summaries and leaf `collect` output.
+_GMAIL_ROWS: dict[str, Any] = {}
+_EML_ROWS: dict[str, Any] = {"include_completeness": False, "include_attachments": True}
+_JIRA_ROWS: dict[str, Any] = {"id_field": "key"}
+_CONFLUENCE_ROWS: dict[str, Any] = {"id_field": "page_id", "include_version": True}
+_SERVICENOW_ROWS: dict[str, Any] = {"id_field": "record", "include_version": True}
+
+
+class HandlingFloor(NamedTuple):
+    """Effective handling after merging the profile floor with explicit CLI flags."""
+
+    cui: bool
+    markings: list[str]
+    source_scope: str
+
+    @property
+    def kwargs(self) -> dict[str, Any]:
+        """Keyword arguments the connector `collect_*` entry points take."""
+        return {"explicit_cui": self.cui, "explicit_markings": self.markings, "source_scope": self.source_scope}
+
+    @property
+    def handling(self) -> dict[str, Any]:
+        return {"cui": self.cui, "markings": self.markings, "source_scope": self.source_scope}
+
+
+class CollectContext(NamedTuple):
+    """`(bucket, cursor_store, floor)`, built once per CLI invocation for `sync` and leaf `collect`."""
+
+    bucket: CollectorBucket
+    cursor_store: CursorStore | None
+    floor: HandlingFloor
+
+
+def _collect_context(
+    args: argparse.Namespace, profile: ProfileConfig | None, *, cursors: bool = True
+) -> CollectContext:
+    """Resolve the bucket, cursor store, and handling floor shared by every collect path.
+
+    `sync` carries no handling or `--bucket` flags; absent arguments mean "profile floor only".
+    """
+    bucket = _resolve_bucket(getattr(args, "bucket", None), profile=profile)
+    store = _resolve_cursor_store(bucket, getattr(args, "cursor_state", None), profile=profile) if cursors else None
+    floor = HandlingFloor(
+        *merge_handling_floor(
+            profile,
+            explicit_cui=getattr(args, "cui", False),
+            explicit_markings=getattr(args, "marking", ()),
+            source_scope=getattr(args, "source_scope", None),
+        )
+    )
+    return CollectContext(bucket, store, floor)
+
+
+def _scan_kwargs(
+    args: argparse.Namespace, ctx: CollectContext, profile_name: str, *, incremental: bool
+) -> dict[str, Any]:
+    """Handling floor and cursor settings common to the cursor-aware connector collectors."""
+    return {
+        **ctx.floor.kwargs,
+        "incremental": incremental,
+        "full_rescan": args.full_rescan,
+        "overlap_seconds": args.overlap_seconds,
+        "profile": profile_name,
+        "cursor_store": ctx.cursor_store,
+    }
+
+
+def _collect_gmail(
+    client: GmailWebAppClient,
+    ctx: CollectContext,
+    args: argparse.Namespace,
+    profile_name: str,
+    *,
+    incremental: bool,
+    **scope: Any,
+) -> list[StoredReceipt]:
+    """Gmail collection shared by `sync` and `email collect`."""
+    return client.collect_messages(
+        ctx.bucket,
+        include_attachments=not args.no_attachments,
+        **scope,
+        **_scan_kwargs(args, ctx, profile_name, incremental=incremental),
+    )
+
+
+def _collect_jira(
+    client: AtlassianClient,
+    ctx: CollectContext,
+    args: argparse.Namespace,
+    profile: ProfileConfig | None,
+    profile_name: str,
+    *,
+    incremental: bool,
+    **scope: Any,
+) -> list[StoredReceipt]:
+    """Jira collection shared by `sync` and `jira collect`; projects stay bound to the profile allowlist."""
+    return client.collect_jira_issues(
+        ctx.bucket,
+        limit=args.limit,
+        include_attachments=not args.no_attachments,
+        allow_projects=profile.jira_allow_projects if profile is not None else None,
+        **scope,
+        **_scan_kwargs(args, ctx, profile_name, incremental=incremental),
+    )
+
+
+def _collect_confluence(
+    client: AtlassianClient,
+    ctx: CollectContext,
+    args: argparse.Namespace,
+    profile: ProfileConfig | None,
+    profile_name: str,
+    *,
+    incremental: bool,
+    **scope: Any,
+) -> list[StoredReceipt]:
+    """Confluence collection shared by `sync` and `confluence collect`; spaces stay bound to the profile allowlist."""
+    return client.collect_confluence(
+        ctx.bucket,
+        limit=args.limit,
+        include_attachments=not args.no_attachments,
+        allow_spaces=profile.confluence_allow_spaces if profile is not None else None,
+        **scope,
+        **_scan_kwargs(args, ctx, profile_name, incremental=incremental),
+    )
+
+
 def _build_gmail_client(config_file: str | None, rclone_remote_override: str | None) -> GmailWebAppClient:
     cfg = load_mail_config(config_file=config_file)
     webapp_url = cfg.get("webapp_url")
@@ -505,7 +637,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument(
         "--connector",
         action="append",
-        choices=("dropbox", "email", "jira", "confluence", "gdrive", "servicenow", "collector"),
+        choices=SYNC_DOMAINS,
         default=[],
         dest="connectors",
         help="Restrict sync to specific connector(s) (repeatable)",
@@ -721,12 +853,8 @@ def build_parser() -> argparse.ArgumentParser:
     g_collect = g_sub.add_parser(
         "collect", help="Collect files under approved folders or shared drives into the bucket"
     )
-    g_collect.add_argument(
-        "--folder", action="append", default=[], dest="roots", help="Drive folder ID (repeatable)"
-    )
-    g_collect.add_argument(
-        "--drive-id", action="append", default=[], dest="roots", help="Shared-drive ID (repeatable)"
-    )
+    g_collect.add_argument("--folder", action="append", default=[], dest="roots", help="Drive folder ID (repeatable)")
+    g_collect.add_argument("--drive-id", action="append", default=[], dest="roots", help="Shared-drive ID (repeatable)")
     g_collect.add_argument(
         "--max",
         type=int,
@@ -981,36 +1109,26 @@ def build_parser() -> argparse.ArgumentParser:
 def _sync_is_partial(summary: dict[str, Any]) -> bool:
     """True when any connector row that reports `scan_completeness` is not complete."""
     return any(
-        row.get("scan_completeness", "complete") != "complete"
-        for key in ("email", "jira", "confluence", "servicenow", "gdrive")
-        for row in summary[key]
+        row.get("scan_completeness", "complete") != "complete" for key in _SYNC_SCANNED_DOMAINS for row in summary[key]
     )
 
 
 def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
     profile = _resolve_active_profile(args, required=True)
     assert profile is not None
-    bucket = CollectorBucket(profile.bucket_dir)
+    ctx = _collect_context(args, profile)
+    bucket, floor = ctx.bucket, ctx.floor
     bucket.initialize()
 
-    requested = set(
-        args.connectors or ("dropbox", "email", "jira", "confluence", "gdrive", "servicenow", "collector")
-    )
-    cui, markings, source_scope = merge_handling_floor(profile)
+    requested = set(args.connectors or SYNC_DOMAINS)
     include_attachments = not args.no_attachments
 
     summary: dict[str, Any] = {
         "profile": profile.name,
         "audience": profile.audience,
         "bucket": str(profile.bucket_dir),
-        "dropbox": [],
-        "email": [],
-        "jira": [],
-        "confluence": [],
-        "servicenow": [],
+        **{domain: [] for domain in SYNC_DOMAINS},
         "servicenow_unobserved": [],
-        "gdrive": [],
-        "collector": [],
         "exports": [],
     }
 
@@ -1021,9 +1139,7 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
                     bucket,
                     drop_path,
                     system=profile.dropbox_system,
-                    explicit_cui=cui,
-                    explicit_markings=markings,
-                    source_scope=source_scope,
+                    **floor.kwargs,
                 )
             )
 
@@ -1033,72 +1149,30 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
                 bucket,
                 eml_path,
                 include_attachments=include_attachments,
-                explicit_cui=cui,
-                explicit_markings=markings,
-                source_scope=source_scope,
+                **floor.kwargs,
             )
-            summary["email"].extend(
-                _stored_receipt_rows(stored_eml, include_completeness=False, include_attachments=True)
-            )
+            summary["email"].extend(_stored_receipt_rows(stored_eml, **_EML_ROWS))
         if profile.email_queries:
             gmail_client = _build_gmail_client(args.mail_config, args.rclone_remote)
             for query in profile.email_queries:
-                stored_gmail = gmail_client.collect_messages(
-                    bucket,
-                    query=query,
-                    max_results=args.limit,
-                    include_attachments=include_attachments,
-                    explicit_cui=cui,
-                    explicit_markings=markings,
-                    source_scope=source_scope,
-                    incremental=True,
-                    full_rescan=args.full_rescan,
-                    overlap_seconds=args.overlap_seconds,
-                    profile=profile.name,
+                stored_gmail = _collect_gmail(
+                    gmail_client, ctx, args, profile.name, incremental=True, query=query, max_results=args.limit
                 )
-                summary["email"].extend(_stored_receipt_rows(stored_gmail))
+                summary["email"].extend(_stored_receipt_rows(stored_gmail, **_GMAIL_ROWS))
 
     atl_client: AtlassianClient | None = None
     if "jira" in requested and profile.jira_jql_scopes:
         atl_client = _build_atlassian_client(args.config)
         for jql in profile.jira_jql_scopes:
-            stored_jira = atl_client.collect_jira_issues(
-                bucket,
-                jql=jql,
-                limit=args.limit,
-                include_attachments=include_attachments,
-                explicit_cui=cui,
-                explicit_markings=markings,
-                source_scope=source_scope,
-                allow_projects=profile.jira_allow_projects,
-                incremental=True,
-                full_rescan=args.full_rescan,
-                overlap_seconds=args.overlap_seconds,
-                profile=profile.name,
-            )
-            summary["jira"].extend(_stored_receipt_rows(stored_jira, id_field="key"))
+            stored_jira = _collect_jira(atl_client, ctx, args, profile, profile.name, incremental=True, jql=jql)
+            summary["jira"].extend(_stored_receipt_rows(stored_jira, **_JIRA_ROWS))
 
     if "confluence" in requested and profile.confluence_cql_scopes:
         if atl_client is None:
             atl_client = _build_atlassian_client(args.config)
         for cql in profile.confluence_cql_scopes:
-            stored_conf = atl_client.collect_confluence(
-                bucket,
-                cql=cql,
-                limit=args.limit,
-                include_attachments=include_attachments,
-                explicit_cui=cui,
-                explicit_markings=markings,
-                source_scope=source_scope,
-                allow_spaces=profile.confluence_allow_spaces,
-                incremental=True,
-                full_rescan=args.full_rescan,
-                overlap_seconds=args.overlap_seconds,
-                profile=profile.name,
-            )
-            summary["confluence"].extend(
-                _stored_receipt_rows(stored_conf, id_field="page_id", include_version=True)
-            )
+            stored_conf = _collect_confluence(atl_client, ctx, args, profile, profile.name, incremental=True, cql=cql)
+            summary["confluence"].extend(_stored_receipt_rows(stored_conf, **_CONFLUENCE_ROWS))
 
     if "gdrive" in requested and profile.gdrive_collect_roots:
         drive_client = _build_gdrive_client(args.gdrive_config, args.rclone_remote)
@@ -1108,7 +1182,7 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
                 drive_client,
                 roots=profile.gdrive_collect_roots,
                 allowed_roots=_gdrive_allowed_roots(profile),
-                handling={"cui": cui, "markings": markings, "source_scope": source_scope},
+                handling=floor.handling,
                 limit=args.limit,
             )
         )
@@ -1121,21 +1195,13 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
                 table,
                 query=profile.servicenow_query(table),
                 limit=args.limit,
-                explicit_cui=cui,
-                explicit_markings=markings,
-                source_scope=source_scope,
                 allow_tables=profile.servicenow_allow_tables,
                 include_drafts=profile.servicenow_include_drafts,
                 child_tables=profile.servicenow_child_tables,
                 cmdb_classes=profile.servicenow_cmdb_classes,
-                incremental=True,
-                full_rescan=args.full_rescan,
-                overlap_seconds=args.overlap_seconds,
-                profile=profile.name,
+                **_scan_kwargs(args, ctx, profile.name, incremental=True),
             )
-            summary["servicenow"].extend(
-                _stored_receipt_rows(snow_report.stored, id_field="record", include_version=True)
-            )
+            summary["servicenow"].extend(_stored_receipt_rows(snow_report.stored, **_SERVICENOW_ROWS))
             # Not deletions: the records left the collected scope (see `servicenow collect`).
             summary["servicenow_unobserved"].extend(snow_report.unobserved)
 
@@ -1203,33 +1269,22 @@ def _run_servicenow(args: argparse.Namespace, profile: ProfileConfig | None, cur
                 f"{row.get('short_description', '')}"
             )
         return
-    bucket = _resolve_bucket(args.bucket, profile=profile)
-    store = _resolve_cursor_store(bucket, args.cursor_state, profile=profile)
-    cui, markings, source_scope = merge_handling_floor(
-        profile, explicit_cui=args.cui, explicit_markings=args.marking
-    )
+    ctx = _collect_context(args, profile)
     child_tables = profile.servicenow_child_tables if profile is not None else tuple(args.child_tables)
     report = client.collect_table_report(
-        bucket,
+        ctx.bucket,
         args.table,
         query=query,
         sys_ids=args.sys_ids,
         limit=None if args.unbounded else args.limit,
         page_size=args.page_size,
-        explicit_cui=cui,
-        explicit_markings=markings,
-        source_scope=source_scope,
         allow_tables=allow_tables,
         include_drafts=include_drafts,
-        incremental=args.incremental,
-        full_rescan=args.full_rescan,
-        overlap_seconds=args.overlap_seconds,
-        profile=cursor_profile_name,
-        cursor_store=store,
         child_tables=child_tables,
         cmdb_classes=cmdb_classes,
+        **_scan_kwargs(args, ctx, cursor_profile_name, incremental=args.incremental),
     )
-    _print_stored_receipts(report.stored, id_field="record", include_version=True)
+    _print_stored_receipts(report.stored, **_SERVICENOW_ROWS)
     if report.unobserved:
         # Not deletions: the records left the collected scope (retired, reclassified, or no longer readable).
         print(f"unobserved in scope (not deleted): {json.dumps(report.unobserved)}", file=sys.stderr)
@@ -1464,35 +1519,19 @@ def run(argv: list[str] | None = None) -> int:
             return 0
 
         if args.domain == "dropbox":
-            bucket = _resolve_bucket(args.bucket, profile=active_profile)
-            cui, markings, source_scope = merge_handling_floor(
-                active_profile,
-                explicit_cui=args.cui,
-                explicit_markings=args.marking,
-                source_scope=args.source_scope,
-            )
-            summary = scan_dropbox(
-                bucket,
-                args.dropbox_dir,
-                system=args.system,
-                explicit_cui=cui,
-                explicit_markings=markings,
-                source_scope=source_scope,
-            )
+            ctx = _collect_context(args, active_profile, cursors=False)
+            summary = scan_dropbox(ctx.bucket, args.dropbox_dir, system=args.system, **ctx.floor.kwargs)
             _print_json(summary)
             return 0
 
         if args.domain == "gdrive":
-            bucket = _resolve_bucket(args.bucket, profile=active_profile)
-            cui, markings, source_scope = merge_handling_floor(
-                active_profile, explicit_cui=args.cui, explicit_markings=args.marking
-            )
+            ctx = _collect_context(args, active_profile, cursors=False)
             report = collect_gdrive(
-                bucket,
+                ctx.bucket,
                 _build_gdrive_client(args.gdrive_config, args.rclone_remote),
                 roots=args.roots,
                 allowed_roots=_gdrive_allowed_roots(active_profile),
-                handling={"cui": cui, "markings": markings, "source_scope": source_scope},
+                handling=ctx.floor.handling,
                 limit=args.limit,
             )
             _print_json(report)
@@ -1519,22 +1558,15 @@ def run(argv: list[str] | None = None) -> int:
                 print(message_to_markdown(parsed), end="")
                 return 0
             if args.action == "eml-collect":
-                bucket = _resolve_bucket(args.bucket, profile=active_profile)
-                cui, markings, source_scope = merge_handling_floor(
-                    active_profile,
-                    explicit_cui=args.cui,
-                    explicit_markings=args.marking,
-                )
+                ctx = _collect_context(args, active_profile, cursors=False)
                 stored = collect_local_eml(
-                    bucket,
+                    ctx.bucket,
                     args.source_path,
                     system=args.system,
                     include_attachments=not args.no_attachments,
-                    explicit_cui=cui,
-                    explicit_markings=markings,
-                    source_scope=source_scope,
+                    **ctx.floor.kwargs,
                 )
-                _print_stored_receipts(stored, include_completeness=False, include_attachments=True)
+                _print_stored_receipts(stored, **_EML_ROWS)
                 return 0
 
             client = _build_gmail_client(args.config, rclone_remote)
@@ -1554,47 +1586,26 @@ def run(argv: list[str] | None = None) -> int:
             elif args.action == "collect":
                 if not args.message_ids and not args.query:
                     raise EmailConnectorError("Specify --id <ID> or --query <QUERY> for email collect")
-                bucket = _resolve_bucket(args.bucket, profile=active_profile)
-                store = _resolve_cursor_store(bucket, args.cursor_state, profile=active_profile)
-                cui, markings, source_scope = merge_handling_floor(
-                    active_profile,
-                    explicit_cui=args.cui,
-                    explicit_markings=args.marking,
-                )
-                stored = client.collect_messages(
-                    bucket,
+                ctx = _collect_context(args, active_profile)
+                stored = _collect_gmail(
+                    client,
+                    ctx,
+                    args,
+                    cursor_profile_name,
+                    incremental=args.incremental,
                     message_ids=args.message_ids,
                     query=args.query,
                     max_results=args.max_results,
-                    include_attachments=not args.no_attachments,
-                    explicit_cui=cui,
-                    explicit_markings=markings,
-                    source_scope=source_scope,
-                    incremental=args.incremental,
-                    full_rescan=args.full_rescan,
-                    overlap_seconds=args.overlap_seconds,
-                    profile=cursor_profile_name,
-                    cursor_store=store,
                 )
-                _print_stored_receipts(stored)
+                _print_stored_receipts(stored, **_GMAIL_ROWS)
             return 0
 
         if args.domain == "jira":
             allow_projects = active_profile.jira_allow_projects if active_profile is not None else None
             if args.action == "collect-xml":
-                bucket = _resolve_bucket(args.bucket, profile=active_profile)
-                cui, markings, source_scope = merge_handling_floor(
-                    active_profile,
-                    explicit_cui=args.cui,
-                    explicit_markings=args.marking,
-                )
+                ctx = _collect_context(args, active_profile, cursors=False)
                 stored = collect_jira_xml(
-                    bucket,
-                    args.source_path,
-                    explicit_cui=cui,
-                    explicit_markings=markings,
-                    source_scope=source_scope,
-                    allow_projects=allow_projects,
+                    ctx.bucket, args.source_path, allow_projects=allow_projects, **ctx.floor.kwargs
                 )
                 _print_stored_receipts(stored, id_field="key", include_completeness=False)
                 return 0
@@ -1620,30 +1631,18 @@ def run(argv: list[str] | None = None) -> int:
             elif args.action == "collect":
                 if not args.keys and not args.jql:
                     raise AtlassianError("Specify --key <KEY> or --jql <JQL> for jira collect")
-                bucket = _resolve_bucket(args.bucket, profile=active_profile)
-                store = _resolve_cursor_store(bucket, args.cursor_state, profile=active_profile)
-                cui, markings, source_scope = merge_handling_floor(
+                ctx = _collect_context(args, active_profile)
+                stored = _collect_jira(
+                    client,
+                    ctx,
+                    args,
                     active_profile,
-                    explicit_cui=args.cui,
-                    explicit_markings=args.marking,
-                )
-                stored = client.collect_jira_issues(
-                    bucket,
+                    cursor_profile_name,
+                    incremental=args.incremental,
                     keys=args.keys,
                     jql=args.jql,
-                    limit=args.limit,
-                    include_attachments=not args.no_attachments,
-                    explicit_cui=cui,
-                    explicit_markings=markings,
-                    source_scope=source_scope,
-                    allow_projects=allow_projects,
-                    incremental=args.incremental,
-                    full_rescan=args.full_rescan,
-                    overlap_seconds=args.overlap_seconds,
-                    profile=cursor_profile_name,
-                    cursor_store=store,
                 )
-                _print_stored_receipts(stored, id_field="key")
+                _print_stored_receipts(stored, **_JIRA_ROWS)
             return 0
 
         if args.domain == "confluence":
@@ -1653,9 +1652,7 @@ def run(argv: list[str] | None = None) -> int:
                 for sp in client.list_confluence_spaces(limit=args.limit, allow_spaces=allow_spaces):
                     print(f"{sp.get('key', '-')}\t{sp.get('type', '-')}\t{sp.get('name', '')}")
             elif args.action == "search":
-                for page in client.search_confluence_pages(
-                    args.cql, limit=args.limit, allow_spaces=allow_spaces
-                ):
+                for page in client.search_confluence_pages(args.cql, limit=args.limit, allow_spaces=allow_spaces):
                     ver = (page.get("version") or {}).get("number", "-")
                     sp = (page.get("space") or {}).get("key", "-")
                     print(f"{page.get('id')}\t{sp}\tv{ver}\t{page.get('title', '')}")
@@ -1665,31 +1662,19 @@ def run(argv: list[str] | None = None) -> int:
             elif args.action == "collect":
                 if not args.page_ids and not args.space_key and not args.cql:
                     raise AtlassianError("Specify --page-id, --space, or --cql for confluence collect")
-                bucket = _resolve_bucket(args.bucket, profile=active_profile)
-                store = _resolve_cursor_store(bucket, args.cursor_state, profile=active_profile)
-                cui, markings, source_scope = merge_handling_floor(
+                ctx = _collect_context(args, active_profile)
+                stored = _collect_confluence(
+                    client,
+                    ctx,
+                    args,
                     active_profile,
-                    explicit_cui=args.cui,
-                    explicit_markings=args.marking,
-                )
-                stored = client.collect_confluence(
-                    bucket,
+                    cursor_profile_name,
+                    incremental=args.incremental,
                     page_ids=args.page_ids,
                     space_key=args.space_key,
                     cql=args.cql,
-                    limit=args.limit,
-                    include_attachments=not args.no_attachments,
-                    explicit_cui=cui,
-                    explicit_markings=markings,
-                    source_scope=source_scope,
-                    allow_spaces=allow_spaces,
-                    incremental=args.incremental,
-                    full_rescan=args.full_rescan,
-                    overlap_seconds=args.overlap_seconds,
-                    profile=cursor_profile_name,
-                    cursor_store=store,
                 )
-                _print_stored_receipts(stored, id_field="page_id", include_version=True)
+                _print_stored_receipts(stored, **_CONFLUENCE_ROWS)
             return 0
 
         if args.domain == "servicenow":

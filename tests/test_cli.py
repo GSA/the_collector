@@ -11,7 +11,7 @@ import unittest.mock
 from pathlib import Path
 
 from collector.bucket import StoredReceipt
-from collector.cli import run
+from collector.cli import SYNC_DOMAINS, build_parser, run
 from collector.cursors import CursorStore, ScopeCursor
 
 
@@ -68,6 +68,109 @@ class SyncExitContractTests(unittest.TestCase):
                 rc, summary = self._sync(connector, "complete")
                 self.assertEqual(rc, 0)
                 self.assertEqual(summary["servicenow_unobserved"], [])
+
+
+class CollectContextTests(unittest.TestCase):
+    """`sync` and leaf `collect` hand each connector the same bucket, cursor store, and handling floor."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        (self.root / "config").mkdir()
+        path = self.root / "config" / "profiles.local.json"
+        spec = {
+            "audience": "synthetic-audience",
+            "handling": {"source_scope": "internal", "cui": True, "markings": ["SYN//FLOOR"]},
+            "bucket": ".local/bucket/alpha",
+            "state_dir": ".local/state/alpha",
+            "outbox_dir": ".local/outbox/alpha",
+            "jira": {"allow_projects": ["SYN"], "jql_scopes": ["project = SYN"]},
+            "confluence": {"allow_spaces": ["SYN"], "cql_scopes": ["space = SYN"]},
+            "email": {"queries": ["label:synthetic"]},
+        }
+        path.write_text(json.dumps({"schema": "collector.profiles/v1", "profiles": {"alpha": spec}}))
+        path.chmod(0o600)
+
+    def _call(self, argv: list[str], method: str, builder: str) -> dict[str, object]:
+        client = unittest.mock.MagicMock()
+        getattr(client, method).return_value = _stored("complete")
+        with (
+            unittest.mock.patch(f"collector.cli.{builder}", return_value=client),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(run([*argv, "--profile", "alpha", "--root", str(self.root)]), 0)
+        return dict(getattr(client, method).call_args.kwargs) | {"bucket": getattr(client, method).call_args.args[0]}
+
+    def test_sync_and_leaf_collect_share_floor_cursor_store_and_allowlists(self) -> None:
+        cases = {
+            "jira": (
+                ["jira", "collect", "--jql", "project = SYN", "--incremental"],
+                "collect_jira_issues",
+                "_build_atlassian_client",
+                "allow_projects",
+            ),
+            "confluence": (
+                ["confluence", "collect", "--cql", "space = SYN", "--incremental"],
+                "collect_confluence",
+                "_build_atlassian_client",
+                "allow_spaces",
+            ),
+            "email": (
+                ["email", "collect", "--query", "label:synthetic", "--incremental"],
+                "collect_messages",
+                "_build_gmail_client",
+                None,
+            ),
+        }
+        for connector, (leaf, method, builder, allow) in cases.items():
+            with self.subTest(connector=connector):
+                synced = self._call(["sync", "--connector", connector], method, builder)
+                leafed = self._call(leaf, method, builder)
+                keys = [
+                    "explicit_cui",
+                    "explicit_markings",
+                    "source_scope",
+                    "include_attachments",
+                    "incremental",
+                    "full_rescan",
+                    "overlap_seconds",
+                    "profile",
+                ]
+                if allow:
+                    keys.append(allow)
+                for key in keys:
+                    self.assertEqual(synced[key], leafed[key], key)
+                self.assertTrue(synced["explicit_cui"])
+                self.assertEqual(synced["explicit_markings"], ["SYN//FLOOR"])
+                self.assertEqual(synced["source_scope"], "internal")
+                self.assertEqual(synced["bucket"].root, leafed["bucket"].root)
+                self.assertEqual(synced["cursor_store"].state_path, leafed["cursor_store"].state_path)
+                self.assertEqual(synced["profile"], "alpha")
+
+    def test_leaf_collect_cannot_lower_the_profile_floor(self) -> None:
+        got = self._call(
+            ["jira", "collect", "--key", "SYN-1", "--marking", "SYN//EXTRA"],
+            "collect_jira_issues",
+            "_build_atlassian_client",
+        )
+        self.assertTrue(got["explicit_cui"])
+        self.assertEqual(got["explicit_markings"], ["SYN//FLOOR", "SYN//EXTRA"])
+        self.assertEqual(got["source_scope"], "internal")
+
+    def test_sync_domain_tuple_drives_parser_choices_and_summary_keys(self) -> None:
+        sync_parser = next(
+            action
+            for action in build_parser()._subparsers._group_actions[0].choices["sync"]._actions
+            if action.dest == "connectors"
+        )
+        self.assertEqual(tuple(sync_parser.choices), SYNC_DOMAINS)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            run(["sync", "--root", str(self.root), "--profile", "alpha", "--connector", "dropbox"])
+        summary = json.loads(out.getvalue())
+        for domain in SYNC_DOMAINS:
+            self.assertIn(domain, summary)
 
 
 class CliTests(unittest.TestCase):
