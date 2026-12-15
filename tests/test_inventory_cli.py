@@ -13,8 +13,12 @@ from typing import Any
 
 from fake_drive import FOLDER, FakeDrive, meta
 
+from collector.bucket import CollectorBucket
 from collector.cli import run
+from collector.config import ConfigError
 from collector.connectors.gdrive import DriveClient
+from collector.cursors import CursorStore, build_scope_key
+from collector.inventory_scan import GDRIVE_INSTANCE
 
 PROFILE = {
     "audience": "synthetic-audience",
@@ -150,6 +154,76 @@ class InventoryCliTests(unittest.TestCase):
             ["inventory", "scan", "--bucket", self.bucket, "--platform", "gdrive", "--collection", "my-drive"], expect=1
         )
         self.assertEqual(json.loads(out)["scans"][0]["scan_completeness"], "partial")
+
+    def _client_with_token(self, provider: Any) -> DriveClient:
+        return DriveClient(
+            token_provider=provider, api_base="https://drive.example.test/drive/v3", opener=self.api.opener
+        )
+
+    def test_token_failure_is_reported_in_json_not_aborted(self) -> None:
+        def failing() -> str:
+            raise ConfigError("Google OAuth token refresh failed. Run: rclone config reconnect synth:")
+
+        self.builder.return_value = self._client_with_token(failing)
+        out = self.call(
+            ["inventory", "scan", "--bucket", self.bucket, "--platform", "gdrive", "--collection", "my-drive"], expect=1
+        )
+        report = json.loads(out)
+        self.assertNotEqual(report["scans"][0]["scan_completeness"], "complete")
+        self.assertTrue(any("token refresh failed" in e for e in report["scans"][0]["errors"]))
+
+    def test_rclone_timeout_is_reported_in_json(self) -> None:
+        import subprocess
+
+        from collector.config import resolve_rclone_bearer_token
+
+        def timing_out(cmd: list[str]) -> Any:
+            raise subprocess.TimeoutExpired(cmd, 60)
+
+        self.builder.return_value = self._client_with_token(
+            lambda: resolve_rclone_bearer_token("synth", runner=timing_out)
+        )
+        out = self.call(
+            ["inventory", "scan", "--bucket", self.bucket, "--platform", "gdrive", "--collection", "my-drive"], expect=1
+        )
+        report = json.loads(out)
+        self.assertTrue(any("could not run" in e for e in report["scans"][0]["errors"]))
+
+    def test_missing_token_source_is_reported_in_json(self) -> None:
+        self.builder.side_effect = ConfigError("No Google Drive read-only token source configured.")
+        out = self.call(
+            ["inventory", "scan", "--bucket", self.bucket, "--platform", "gdrive", "--collection", "my-drive"], expect=1
+        )
+        report = json.loads(out)
+        self.assertEqual(report["scans"], [])
+        self.assertEqual(len(report["errors"]), 1)
+        self.assertIn("gdrive: No Google Drive read-only token source", report["errors"][0])
+
+    def test_mid_run_token_failure_does_not_advance_cursor(self) -> None:
+        self.scan()
+        store = CursorStore(CollectorBucket(self.bucket))
+        before = store.get_cursor("inventory:gdrive", self._cursor_key(), profile="default")
+        self.assertIsNotNone(before)
+        calls = {"n": 0}
+
+        def flaky() -> str:
+            calls["n"] += 1
+            if calls["n"] > 1:
+                raise ConfigError("Google OAuth token refresh failed.")
+            return "synthetic-token"
+
+        self.builder.return_value = self._client_with_token(flaky)
+        self.api.put(meta("file-3", "new.pdf", parents=["fold-1"]))
+        out = self.call(
+            ["inventory", "scan", "--bucket", self.bucket, "--platform", "gdrive", "--collection", "my-drive"], expect=1
+        )
+        self.assertNotEqual(json.loads(out)["scans"][0]["scan_completeness"], "complete")
+        after = store.get_cursor("inventory:gdrive", self._cursor_key(), profile="default")
+        self.assertEqual(after.page_token, before.page_token)
+
+    @staticmethod
+    def _cursor_key() -> str:
+        return build_scope_key("gdrive", instance=GDRIVE_INSTANCE, drive_scope="gdrive:my-drive")
 
     def test_no_collection_is_an_error(self) -> None:
         self.call(["inventory", "scan", "--bucket", self.bucket, "--platform", "gdrive"], expect=1)

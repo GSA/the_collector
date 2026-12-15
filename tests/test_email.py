@@ -66,6 +66,30 @@ class EmailConnectorTests(unittest.TestCase):
         self.assertEqual(token, "refreshed-token")
         self.assertEqual(calls[1][:3], ["rclone", "lsd", "synth-remote:"])
 
+    def test_rclone_token_failures_keep_each_caller_error_class(self) -> None:
+        from collector.config import ConfigError
+        from collector.config import resolve_rclone_bearer_token as shared
+
+        def failing_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="boom")
+
+        with self.assertRaises(EmailConnectorError):
+            resolve_rclone_bearer_token("synth-remote", runner=failing_runner)
+        with self.assertRaises(ConfigError):
+            shared("synth-remote", runner=failing_runner)
+        def timing_out(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            raise subprocess.TimeoutExpired(cmd, 60)
+
+        def missing(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            raise FileNotFoundError("rclone")
+
+        with self.assertRaises(EmailConnectorError):
+            resolve_rclone_bearer_token("synth-remote", runner=timing_out)
+        with self.assertRaises(ConfigError):
+            shared("synth-remote", runner=missing)
+        with self.assertRaises(EmailConnectorError):
+            resolve_rclone_bearer_token("bad remote!", runner=failing_runner)
+
     def test_gmail_webapp_collect_and_partial_attachment_reporting(self) -> None:
         att_bytes = b"synthetic attachment payload"
         att_b64 = base64.urlsafe_b64encode(att_bytes).decode("ascii").rstrip("=")

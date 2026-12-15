@@ -12,6 +12,7 @@ import urllib.parse
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
+from collector.config import ConfigError
 from collector.connectors import HttpOpener, http_get_bytes, http_get_json
 from collector.constants import (
     GDRIVE_API_BASE,
@@ -59,12 +60,20 @@ class DriveClient:
         self.api_base = api_base.rstrip("/")
         self._opener = opener
 
+    def _auth(self, accept: str) -> dict[str, str]:
+        """Request headers; a token-provider failure becomes a `DriveError` so reports carry it."""
+        try:
+            token = self._token_provider()
+        except ConfigError as exc:
+            raise DriveError(f"Drive authentication failed: {exc}") from exc
+        return {"Authorization": f"Bearer {token}", "Accept": accept}
+
     def _get(self, path: str, params: Mapping[str, Any]) -> Any:
         try:
             return http_get_json(
                 f"{self.api_base}/{path.lstrip('/')}",
                 params=params,
-                headers={"Authorization": f"Bearer {self._token_provider()}", "Accept": "application/json"},
+                headers=self._auth("application/json"),
                 opener=self._opener,
                 timeout=60,
                 error_cls=DriveError,
@@ -79,7 +88,7 @@ class DriveClient:
         try:
             return http_get_bytes(
                 url,
-                headers={"Authorization": f"Bearer {self._token_provider()}", "Accept": "*/*"},
+                headers=self._auth("*/*"),
                 opener=self._opener,
                 timeout=300,
                 error_cls=DriveError,

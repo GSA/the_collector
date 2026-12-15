@@ -310,6 +310,8 @@ collector email eml-collect ~/mail-inbox
 Collects files under folders or shared drives that the owner approved, with read-only `GET` requests
 (`drive.readonly`). Put `COLLECTOR_GDRIVE_RCLONE_REMOTE` (an rclone remote holding a read-only token) or
 `COLLECTOR_GDRIVE_BEARER_TOKEN` in the environment or a `0600` `gdrive.env`. Never pass a token as an argument.
+A token failure (for example, an expired rclone login) is listed under `errors` in the JSON report of
+`collector inventory scan` and `collector gdrive collect`. It does not advance a cursor or write a receipt.
 
 ```bash
 # Approve the scope in the profile first (gdrive.collect_roots: folder or shared-drive IDs):
