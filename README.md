@@ -78,6 +78,15 @@ consumer outboxes. Validate and sync:
 .venv/bin/collector --profile alpha-program bucket verify
 ```
 
+`collector sync` prints one JSON summary. It exits `1` when any Gmail, Jira, Confluence, ServiceNow, or
+Drive receipt in the summary has `scan_completeness` other than `complete` (a partial run). Receipts already
+written stay valid, and the next run retries the missing items. It exits `0` otherwise. A scheduler that
+treats non-zero as failure therefore alerts on partial runs, and `collector-container loop` stops on one.
+The summary lists `servicenow_unobserved`: retained ServiceNow records that a complete scan no longer
+shows (not deletions; see [ServiceNow](#6-servicenow-collector-servicenow)). Sync scans are bounded and
+incremental, so the list shows records that an earlier `servicenow collect --all` found missing. Unobserved
+records do not change the exit code.
+
 To upgrade an existing instance later:
 
 ```bash

@@ -965,6 +965,15 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _sync_is_partial(summary: dict[str, Any]) -> bool:
+    """True when any connector row that reports `scan_completeness` is not complete."""
+    return any(
+        row.get("scan_completeness", "complete") != "complete"
+        for key in ("email", "jira", "confluence", "servicenow", "gdrive")
+        for row in summary[key]
+    )
+
+
 def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
     profile = _resolve_active_profile(args, required=True)
     assert profile is not None
@@ -986,6 +995,7 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
         "jira": [],
         "confluence": [],
         "servicenow": [],
+        "servicenow_unobserved": [],
         "gdrive": [],
         "collector": [],
         "exports": [],
@@ -1093,7 +1103,7 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
     if "servicenow" in requested and profile.servicenow_allow_tables:
         snow_client = _build_servicenow_client(args.servicenow_config)
         for table in profile.servicenow_collect_tables:
-            stored_snow = snow_client.collect_table(
+            snow_report = snow_client.collect_table_report(
                 bucket,
                 table,
                 query=profile.servicenow_query(table),
@@ -1111,8 +1121,10 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
                 profile=profile.name,
             )
             summary["servicenow"].extend(
-                _stored_receipt_rows(stored_snow, id_field="record", include_version=True)
+                _stored_receipt_rows(snow_report.stored, id_field="record", include_version=True)
             )
+            # Not deletions: the records left the collected scope (see `servicenow collect`).
+            summary["servicenow_unobserved"].extend(snow_report.unobserved)
 
     registry = load_peer_registry(profile)
     if "collector" in requested and registry.peers:
@@ -1325,8 +1337,7 @@ def run(argv: list[str] | None = None) -> int:
         if args.domain == "sync":
             sync_summary = _run_profile_sync(args)
             _print_json(sync_summary)
-            partial = any(r["scan_completeness"] != "complete" for r in sync_summary["gdrive"])
-            return 1 if partial else 0
+            return 1 if _sync_is_partial(sync_summary) else 0
 
         if args.domain in {"manifest", "peers", "locate", "resolve"}:
             _run_federation_command(args)

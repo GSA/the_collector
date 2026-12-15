@@ -7,10 +7,67 @@ import io
 import json
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
+from collector.bucket import StoredReceipt
 from collector.cli import run
 from collector.cursors import CursorStore, ScopeCursor
+
+
+def _stored(completeness: str) -> list[StoredReceipt]:
+    receipt = {
+        "receipt_id": "r-synthetic",
+        "origin": {"upstream_id": "SYN-1", "upstream_version": "1"},
+        "scan_completeness": completeness,
+    }
+    return [StoredReceipt(receipt=receipt, receipt_path=Path("synthetic"), created=True)]
+
+
+class SyncExitContractTests(unittest.TestCase):
+    """`collector sync` exits 1 when any connector reports a partial scan (exit contract, see README)."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        cfg = self.root / "config"
+        cfg.mkdir()
+        path = cfg / "profiles.local.json"
+        spec = {
+            "audience": "synthetic-audience",
+            "handling": {"source_scope": "internal", "cui": False, "markings": []},
+            "bucket": ".local/bucket/alpha",
+            "state_dir": ".local/state/alpha",
+            "outbox_dir": ".local/outbox/alpha",
+            "jira": {"allow_projects": ["SYN"], "jql_scopes": ["project = SYN"]},
+            "confluence": {"allow_spaces": ["SYN"], "cql_scopes": ["space = SYN"]},
+            "email": {"queries": ["label:synthetic"]},
+        }
+        path.write_text(json.dumps({"schema": "collector.profiles/v1", "profiles": {"alpha": spec}}))
+        path.chmod(0o600)
+
+    def _sync(self, connector: str, completeness: str) -> tuple[int, dict[str, object]]:
+        client = unittest.mock.MagicMock()
+        client.collect_jira_issues.return_value = _stored(completeness)
+        client.collect_confluence.return_value = _stored(completeness)
+        client.collect_messages.return_value = _stored(completeness)
+        out = io.StringIO()
+        with (
+            unittest.mock.patch("collector.cli._build_atlassian_client", return_value=client),
+            unittest.mock.patch("collector.cli._build_gmail_client", return_value=client),
+            contextlib.redirect_stdout(out),
+        ):
+            rc = run(["sync", "--root", str(self.root), "--profile", "alpha", "--connector", connector])
+        return rc, json.loads(out.getvalue())
+
+    def test_partial_jira_confluence_and_gmail_runs_exit_nonzero(self) -> None:
+        for connector in ("jira", "confluence", "email"):
+            with self.subTest(connector=connector):
+                self.assertEqual(self._sync(connector, "partial")[0], 1)
+                rc, summary = self._sync(connector, "complete")
+                self.assertEqual(rc, 0)
+                self.assertEqual(summary["servicenow_unobserved"], [])
 
 
 class CliTests(unittest.TestCase):

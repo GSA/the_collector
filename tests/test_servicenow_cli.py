@@ -14,10 +14,10 @@ from typing import Any
 
 from fake_servicenow import BASE, FakeServiceNow, make_ci, make_incident, make_journal, make_kb, sid
 
-from collector.bucket import CollectorBucket
+from collector.bucket import CollectorBucket, StoredReceipt
 from collector.cli import run
 from collector.config import ConfigError, load_servicenow_config
-from collector.connectors.servicenow import ServiceNowClient
+from collector.connectors.servicenow import CollectReport, ServiceNowClient
 from collector.instance import validate_profiles_payload
 
 PROFILE = {
@@ -244,6 +244,46 @@ class ServiceNowCliTests(unittest.TestCase):
         second = json.loads(self.call(argv))
         self.assertFalse(any(r["created"] for r in second["servicenow"]))
         self.assertEqual(os.environ.get("COLLECTOR_SERVICENOW_PASSWORD"), None)
+        self.assertEqual(summary["servicenow_unobserved"], [])
+
+    def _sync_profile_argv(self) -> list[str]:
+        cfg = self.root / "config"
+        cfg.mkdir(exist_ok=True)
+        manifest = cfg / "profiles.local.json"
+        manifest.write_text(json.dumps(_payload({"allow_tables": ["incident"]})), encoding="utf-8")
+        manifest.chmod(0o600)
+        return ["sync", "--root", str(self.root), "--profile", "alpha", "--connector", "servicenow"]
+
+    def test_sync_lists_unobserved_records_found_by_a_complete_scan(self) -> None:
+        argv = self._sync_profile_argv()
+        self.assertEqual(json.loads(self.call(argv))["servicenow_unobserved"], [])
+        gone = self.fake.tables["incident"].pop()
+        # Only an unbounded scan proves absence; sync then keeps reporting the record until it reappears.
+        self.call(["--root", str(self.root), "--profile", "alpha", "servicenow", "collect", "incident", "--all"])
+        summary = json.loads(self.call(argv))
+        self.assertEqual([r["upstream_id"] for r in summary["servicenow_unobserved"]], [f"incident/{gone['sys_id']}"])
+
+    def test_sync_exits_nonzero_when_servicenow_receipts_are_partial(self) -> None:
+        argv = self._sync_profile_argv()
+        partial = StoredReceipt(
+            receipt={
+                "receipt_id": "r-synthetic",
+                "origin": {"upstream_id": "incident/x", "upstream_version": "1"},
+                "scan_completeness": "partial",
+            },
+            receipt_path=Path("synthetic"),
+            created=True,
+        )
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            unittest.mock.patch.object(
+                ServiceNowClient, "collect_table_report", return_value=CollectReport(stored=[partial], unobserved=[])
+            ),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(run(argv), 1, err.getvalue())
+        self.assertEqual(json.loads(out.getvalue())["servicenow"][0]["scan_completeness"], "partial")
 
 
 if __name__ == "__main__":
