@@ -3,6 +3,11 @@
 - Read `docs/design/architecture.md` and `schemas/collector-receipt-v1.schema.json`
   before editing code. Keep documentation concise, affirmative, and aligned with
   shipped behavior.
+- Document a new connector, export or command in a new file under `docs/`
+  named for it, with one link line in its sorted position in `README.md` or
+  `docs/design/architecture.md`. In those shared docs, change only the lines the
+  change makes wrong and keep all other text byte-identical, so parallel
+  workspaces merge cleanly.
 - Centralize product names, environment variable prefixes, and configuration
   paths in `src/collector/constants.py` and `src/collector/config.py` with
   explicit fallback support; never hard-code product/project names, internal
