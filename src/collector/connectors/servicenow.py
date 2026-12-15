@@ -1,22 +1,8 @@
 """Strictly read-only ServiceNow Table API connector (GET only; stdlib HTTP).
 
-Safeguards:
-
-* Fail-closed table allowlist (`servicenow.allow_tables`) and an optional per-table encoded-query scope.
-* `sysparm_display_value=false` always, so stored records hold internal UTC timestamps and raw values that
-  never drift with user locale or renamed labels. Identity is `(instance, table, sys_id)`.
-* Keyset pagination on `ORDER BY sys_updated_on, sys_id` with overlap handling for tied timestamps
-  (never offset pagination), and HTTP 429 recovery by backing off and halving the page size.
-* Silent ACL row-drop detection: the Table API omits rows the account cannot read. A scan compares the
-  rows it retrieved with `X-Total-Count` and marks receipts `partial` when rows are hidden or the count is
-  unavailable. Field-level ACL masking cannot be detected.
-* Child records (`sys_journal_field`, `sysapproval_approver`, `sys_attachment`) have ACLs independent of the
-  parent ticket. Each child read reports `complete`, `incomplete` (rows hidden or unverifiable bytes), `denied`
-  (HTTP 401/403) or `failed`; anything but `complete` makes the receipt `partial` and holds the cursor, while an
-  empty child list on a readable table is simply `complete`. Attachment bytes are length- and SHA-256-verified.
-* CMDB topology (`cmdb_ci`, `cmdb_rel_ci`) is always bounded by an explicit class allowlist; a relationship is
-  collected only when both endpoints are in the allowed classes. Records that disappear from a later complete
-  scan are reported as unobserved, never as deleted (`sys_audit_delete` is typically restricted).
+Allowlist, keyset pagination, rate-limit recovery, ACL row-drop detection, child records, CMDB topology,
+and unobserved reporting are specified once in `docs/design/architecture.md` (section 5, ServiceNow).
+Records are fetched with `sysparm_display_value=false`; identity is `(instance, table, sys_id)`.
 """
 
 from __future__ import annotations

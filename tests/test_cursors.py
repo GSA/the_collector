@@ -12,7 +12,6 @@ from collector.cursors import (
     CursorError,
     CursorStore,
     ScopeCursor,
-    _split_order_by,
     build_incremental_cql,
     build_incremental_jql,
     build_scope_key,
@@ -86,11 +85,6 @@ class CursorAndPreflightTests(unittest.TestCase):
             ),
             '(space = "ENG" AND type = page) AND lastModified >= "2026-12-09 13:55" ORDER BY lastModified ASC',
         )
-
-        # A parenthesized ORDER BY is not the outermost clause and is kept in the filter.
-        nested = "(status = Open ORDER BY created)"
-        self.assertEqual(_split_order_by(nested), (nested, None))
-        self.assertEqual(_split_order_by("(a = 1) ORDER BY b"), ("(a = 1)", "b"))
 
         # Quoted "ORDER BY" inside filter literals must not be truncated
         self.assertEqual(

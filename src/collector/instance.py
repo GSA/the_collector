@@ -44,7 +44,7 @@ from collector.constants import (
     SOURCE_SCOPE_RANK,
     SOURCE_SCOPES,
 )
-from collector.cursors import _split_order_by as split_order_by
+from collector.orderby import mask_quoted_literals, split_order_by
 
 _ORDER_BY_SPLIT_RE = re.compile(r"\bORDER\s+BY\b", re.IGNORECASE)
 _JIRA_EQ_PROJECT_RE = re.compile(
@@ -399,33 +399,10 @@ def _parse_token_list(raw_group: str) -> list[str]:
     return tokens
 
 
-def _mask_quoted_literals(query: str) -> str:
-    """Replace the interior of single- or double-quoted literals with spaces, preserving indices."""
-    chars = list(query)
-    quote_char: str | None = None
-    escaped = False
-    for idx, ch in enumerate(chars):
-        if quote_char is None:
-            if ch in ("'", '"'):
-                quote_char = ch
-        else:
-            if escaped:
-                chars[idx] = " "
-                escaped = False
-            elif ch == "\\":
-                chars[idx] = " "
-                escaped = True
-            elif ch == quote_char:
-                quote_char = None
-            else:
-                chars[idx] = " "
-    return "".join(chars)
-
-
 def _split_order_by(query: str, *, error_cls: type[Exception] = ConfigError) -> tuple[str, str]:
     """Split on the outermost ORDER BY; reject an ORDER BY nested in parentheses."""
     where_part, order_part = split_order_by(query)
-    if _ORDER_BY_SPLIT_RE.search(_mask_quoted_literals(where_part)):
+    if _ORDER_BY_SPLIT_RE.search(mask_quoted_literals(where_part)):
         raise error_cls("ORDER BY must be the final clause and cannot appear inside parentheses")
     return where_part, order_part or ""
 
@@ -443,7 +420,7 @@ def scope_jira_jql(
 
     raw = (jql or "").strip()
     if raw:
-        masked = _mask_quoted_literals(raw)
+        masked = mask_quoted_literals(raw)
         for match in _JIRA_EQ_PROJECT_RE.finditer(raw):
             proj = (match.group(1) or match.group(2) or match.group(3) or "").strip().upper()
             if proj and proj not in allowed_set:
