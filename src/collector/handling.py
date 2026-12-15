@@ -8,6 +8,7 @@ import re
 from collections.abc import Iterable
 from html.parser import HTMLParser
 from pathlib import Path
+from typing import Any
 
 from collector.constants import SAFE_NAME_RE, SOURCE_SCOPES
 
@@ -159,3 +160,33 @@ def html_to_text(markup: str | None) -> str:
     parser.feed(markup)
     parser.close()
     return parser.get_text()
+
+
+def adf_to_text(node: Any) -> str:
+    """Flatten Atlassian Document Format (v3) or plain strings into readable text."""
+    if node is None:
+        return ""
+    if isinstance(node, str):
+        return node
+    if isinstance(node, list):
+        return "".join(adf_to_text(item) for item in node)
+    if not isinstance(node, dict):
+        return str(node)
+    node_type = node.get("type")
+    if node_type == "text":
+        return str(node.get("text") or "")
+    if node_type == "hardBreak":
+        return "\n"
+    children = adf_to_text(node.get("content") or [])
+    if node_type in {"paragraph", "heading", "blockquote", "codeBlock", "panel"}:
+        return children.strip() + "\n\n"
+    if node_type == "listItem":
+        return "- " + children.strip() + "\n"
+    return children
+
+
+def user_display_name(user: Any, *, default: str = "") -> str:
+    """Return an Atlassian user's display name, name or email; `default` when none is available."""
+    if isinstance(user, dict):
+        return str(user.get("displayName") or user.get("name") or user.get("emailAddress") or default)
+    return str(user) if user else default

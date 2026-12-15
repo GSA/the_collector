@@ -127,7 +127,6 @@ _ITEM_COLUMNS = (
     "via",
 )
 _SEARCH_COLUMNS = ("name", "path", "item_id", "container", "owner")
-_FILTER_TRISTATE = ("trashed", "collected")
 
 
 class InventoryError(BucketError):

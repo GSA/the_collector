@@ -14,12 +14,35 @@ from pathlib import Path
 
 from collector.bucket import CollectorBucket
 from collector.connectors import default_http_opener, http_get_bytes
+from collector.handling import adf_to_text, user_display_name
 from collector.connectors.atlassian import (
     AtlassianClient,
     AtlassianError,
     collect_jira_xml,
     parse_jira_xml_export,
 )
+
+
+class SharedAtlassianHelperTests(unittest.TestCase):
+    def test_adf_to_text_flattens_blocks_lists_and_breaks(self) -> None:
+        doc = {
+            "type": "doc",
+            "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": "a"}, {"type": "hardBreak"}]},
+                {"type": "listItem", "content": [{"type": "text", "text": "b"}]},
+            ],
+        }
+        self.assertEqual(adf_to_text(doc), "a\n\n- b\n")
+        self.assertEqual(adf_to_text(None), "")
+        self.assertEqual(adf_to_text("plain"), "plain")
+
+    def test_user_display_name_fallbacks_are_caller_chosen(self) -> None:
+        self.assertEqual(user_display_name({"displayName": "Pat", "name": "p"}), "Pat")
+        self.assertEqual(user_display_name({"emailAddress": "p@example.test"}), "p@example.test")
+        self.assertEqual(user_display_name(None), "")
+        self.assertEqual(user_display_name({}, default="-"), "-")
+        self.assertEqual(user_display_name(None, default="-"), "-")
+        self.assertEqual(user_display_name("legacy-name"), "legacy-name")
 
 
 class AtlassianConnectorTests(unittest.TestCase):

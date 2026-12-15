@@ -13,16 +13,13 @@ from collector.cursors import (
     CursorStore,
     ScopeCursor,
     _split_order_by,
-    build_drive_modified_query,
     build_incremental_cql,
     build_incremental_jql,
     build_scope_key,
     compute_effective_watermark,
     format_atlassian_watermark,
-    format_drive_watermark,
     normalize_watermark_iso,
     parse_upstream_timestamp,
-    preflight_drive_item,
     preflight_upstream_version,
 )
 
@@ -68,10 +65,6 @@ class CursorAndPreflightTests(unittest.TestCase):
             format_atlassian_watermark("2026-12-09T12:00:00Z", overlap_seconds=300),
             "2026-12-09 11:55",
         )
-        self.assertEqual(
-            format_drive_watermark("2026-12-09T12:00:00Z", overlap_seconds=300),
-            "2026-12-09T11:55:00Z",
-        )
 
     def test_incremental_jql_and_cql_builders_inject_watermark_before_order_by(self) -> None:
         # No watermark yet -> ensures deterministic ascending order
@@ -92,15 +85,6 @@ class CursorAndPreflightTests(unittest.TestCase):
                 overlap_seconds=300,
             ),
             '(space = "ENG" AND type = page) AND lastModified >= "2026-12-09 13:55" ORDER BY lastModified ASC',
-        )
-        # Drive modifiedTime query builder
-        self.assertEqual(
-            build_drive_modified_query(
-                "'folder-123' in parents and trashed = false",
-                "2026-12-09T14:00:00Z",
-                overlap_seconds=300,
-            ),
-            "('folder-123' in parents and trashed = false) and modifiedTime >= '2026-12-09T13:55:00Z'",
         )
 
         # A parenthesized ORDER BY is not the outermost clause and is kept in the filter.
@@ -244,7 +228,7 @@ class CursorAndPreflightTests(unittest.TestCase):
         self.assertEqual(c2.page_cursor, "cur-1")
         self.assertEqual(c2.status, "partial")
 
-    def test_preflight_upstream_version_and_drive_preflight(self) -> None:
+    def test_preflight_upstream_version(self) -> None:
         stored = self.bucket.record(
             connector="jira",
             origin_kind="declared-remote",
@@ -340,76 +324,6 @@ class CursorAndPreflightTests(unittest.TestCase):
                 upstream_id="PROJ-1",
                 upstream_version="2026-12-09T11:00:00.000+0000",
                 explicit_cui=True,
-            )
-        )
-
-        # Drive item preflight using modifiedTime + md5Checksum/version
-        drive_rcpt = self.bucket.record(
-            connector="human-dropbox",
-            origin_kind="declared-remote",
-            system="gdrive",
-            instance="drive-shared-1",
-            upstream_id="file-abc",
-            upstream_version="2026-12-09T14:00:00Z#md5:deadbeef",
-            locator="https://drive.google.com/file/d/file-abc/view",
-            artifact_bytes=b"drive doc bytes",
-            artifact_filename="doc.pdf",
-            artifact_mime="application/pdf",
-            handling={"cui": False, "markings": [], "detected_banner": None, "source_scope": "restricted"},
-            metadata={"modifiedTime": "2026-12-09T14:00:00Z", "md5Checksum": "deadbeef", "version": "7"},
-            scan_completeness="complete",
-        )
-        drive_hit = preflight_drive_item(
-            self.bucket,
-            connector="human-dropbox",
-            system="gdrive",
-            instance="drive-shared-1",
-            file_id="file-abc",
-            modified_time="2026-12-09T14:00:00Z",
-            md5_checksum="deadbeef",
-            version="7",
-        )
-        assert drive_hit is not None
-        self.assertEqual(drive_hit.receipt["receipt_id"], drive_rcpt.receipt["receipt_id"])
-        self.assertIsNone(
-            preflight_drive_item(
-                self.bucket,
-                connector="human-dropbox",
-                system="gdrive",
-                instance="drive-shared-1",
-                file_id="file-abc",
-                modified_time="2026-12-09T14:00:00Z",
-                md5_checksum="changed-md5",
-                version="8",
-            )
-        )
-
-        # Stored receipt without Drive comparison metadata must miss when caller supplies metadata
-        no_meta_rcpt = self.bucket.record(
-            connector="human-dropbox",
-            origin_kind="declared-remote",
-            system="gdrive",
-            instance="drive-shared-1",
-            upstream_id="file-nometa",
-            upstream_version="v1",
-            locator="https://drive.google.com/file/d/file-nometa/view",
-            artifact_bytes=b"initial bytes",
-            artifact_filename="nometa.pdf",
-            artifact_mime="application/pdf",
-            handling={"cui": False, "markings": [], "detected_banner": None, "source_scope": "restricted"},
-            metadata={},
-            scan_completeness="complete",
-        )
-        self.assertIsNotNone(no_meta_rcpt)
-        self.assertIsNone(
-            preflight_drive_item(
-                self.bucket,
-                connector="human-dropbox",
-                system="gdrive",
-                instance="drive-shared-1",
-                file_id="file-nometa",
-                modified_time="2026-12-09T16:00:00Z",
-                md5_checksum="new-checksum",
             )
         )
 

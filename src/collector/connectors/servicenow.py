@@ -226,11 +226,6 @@ def validate_encoded_query(query: str | None, *, error_cls: type[Exception] = Se
     return cleaned
 
 
-def compose_servicenow_query(*parts: str | None) -> str:
-    """AND-join validated encoded-query fragments (profile scope first, then operator scope)."""
-    return "^".join(v for v in (validate_encoded_query(p) for p in parts) if v)
-
-
 def _scalar(value: Any) -> str:
     if isinstance(value, Mapping):
         value = value.get("value")

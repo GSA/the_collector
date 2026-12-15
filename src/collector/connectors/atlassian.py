@@ -20,7 +20,7 @@ from collector.bucket import (
     read_regular_file_bytes,
 )
 from collector.connectors import HttpOpener, http_get_bytes, http_get_json
-from collector.constants import DEFAULT_OVERLAP_SECONDS, JIRA_KEY_RE
+from collector.constants import CONFLUENCE_CONNECTOR, DEFAULT_OVERLAP_SECONDS, JIRA_CONNECTOR, JIRA_KEY_RE
 from collector.cursors import (
     CursorStore,
     build_incremental_cql,
@@ -28,7 +28,14 @@ from collector.cursors import (
     build_scope_key,
     preflight_upstream_version,
 )
-from collector.handling import detect_handling, guess_mime, html_to_text, sanitize_filename
+from collector.handling import (
+    adf_to_text,
+    detect_handling,
+    guess_mime,
+    html_to_text,
+    sanitize_filename,
+    user_display_name,
+)
 from collector.instance import (
     assert_confluence_space_allowed,
     assert_jira_key_allowed,
@@ -44,35 +51,6 @@ JIRA_DETAIL_FIELDS = JIRA_SEARCH_FIELDS + ",description,comment,issuelinks,attac
 
 class AtlassianError(RuntimeError):
     """Raised on Atlassian transport, response, or XML parsing errors."""
-
-
-def _user_display_name(user: Any) -> str:
-    if isinstance(user, dict):
-        return str(user.get("displayName") or user.get("name") or user.get("emailAddress") or "-")
-    return "-"
-
-
-def _adf_to_text(node: Any) -> str:
-    """Flatten Atlassian Document Format (v3) or plain strings into readable text."""
-    if node is None:
-        return ""
-    if isinstance(node, str):
-        return node
-    if isinstance(node, list):
-        return "".join(_adf_to_text(item) for item in node)
-    if not isinstance(node, dict):
-        return str(node)
-    node_type = node.get("type")
-    if node_type == "text":
-        return str(node.get("text") or "")
-    if node_type == "hardBreak":
-        return "\n"
-    children = _adf_to_text(node.get("content") or [])
-    if node_type in {"paragraph", "heading", "blockquote", "codeBlock", "panel"}:
-        return children.strip() + "\n\n"
-    if node_type == "listItem":
-        return "- " + children.strip() + "\n"
-    return children
 
 
 def _xml_text(element: ET.Element, xpath: str) -> str:
@@ -205,7 +183,7 @@ def build_jira_ticket_renditions(
 def jira_issue_to_normalized(issue: dict[str, Any], base_url: str) -> dict[str, Any]:
     fields = issue.get("fields") or {}
     key = str(issue["key"])
-    desc_text = _adf_to_text(fields.get("description")).strip()
+    desc_text = adf_to_text(fields.get("description")).strip()
     parent_obj = fields.get("parent")
     parent_key = parent_obj.get("key") if isinstance(parent_obj, dict) else None
     project_obj = fields.get("project") if isinstance(fields.get("project"), dict) else {}
@@ -214,9 +192,9 @@ def jira_issue_to_normalized(issue: dict[str, Any], base_url: str) -> dict[str, 
         comments_list.append(
             {
                 "id": str(item.get("id") or ""),
-                "author": _user_display_name(item.get("author")),
+                "author": user_display_name(item.get("author"), default="-"),
                 "created": str(item.get("created") or ""),
-                "body_text": _adf_to_text(item.get("body")).strip(),
+                "body_text": adf_to_text(item.get("body")).strip(),
             }
         )
     resolution_obj = fields.get("resolution")
@@ -250,8 +228,8 @@ def jira_issue_to_normalized(issue: dict[str, Any], base_url: str) -> dict[str, 
         "status": str((fields.get("status") or {}).get("name") or ""),
         "resolution": resolution_name,
         "priority": str((fields.get("priority") or {}).get("name") or "-"),
-        "assignee": _user_display_name(fields.get("assignee")),
-        "reporter": _user_display_name(fields.get("reporter")),
+        "assignee": user_display_name(fields.get("assignee"), default="-"),
+        "reporter": user_display_name(fields.get("reporter"), default="-"),
         "parent": parent_key,
         "project": {
             "key": project_obj.get("key") or key.split("-", 1)[0],
@@ -456,7 +434,7 @@ class AtlassianClient:
         source_scope: str,
         seen_keys: set[str],
         allow_projects: Sequence[str] | None = None,
-    ) -> tuple[list[dict[str, Any]], dict[str, StoredReceipt], bool]:
+    ) -> tuple[list[dict[str, Any]], dict[str, StoredReceipt]]:
         """Paginate Jira search until `limit` unretained issues are found or results are exhausted."""
         effective_jql = (
             scope_jira_jql(jql, allow_projects, error_cls=AtlassianError)
@@ -464,13 +442,12 @@ class AtlassianClient:
             else jql
         )
         if limit <= 0:
-            return [], {}, True
+            return [], {}
         issues: list[dict[str, Any]] = []
         preflight_hits: dict[str, StoredReceipt] = {}
         unretained_count = 0
         next_token: str | None = None
         seen_tokens: set[str] = set()
-        exhausted = True
 
         while unretained_count < limit:
             req_size = min(100, max(limit - unretained_count, limit))
@@ -483,7 +460,7 @@ class AtlassianClient:
                 params["nextPageToken"] = next_token
             page = self._get_json(self.base_url, "/rest/api/3/search/jql", params)
             batch = page.get("issues") or []
-            for idx, item in enumerate(batch):
+            for item in batch:
                 self._verify_jira_issue_allowed(item, allow_projects)
                 k = str(item["key"])
                 if k in seen_keys:
@@ -512,7 +489,7 @@ class AtlassianClient:
                     )
                     hit = preflight_upstream_version(
                         bucket,
-                        connector="jira",
+                        connector=JIRA_CONNECTOR,
                         system="jira",
                         instance=self.base_url,
                         upstream_id=k,
@@ -531,8 +508,6 @@ class AtlassianClient:
                 else:
                     unretained_count += 1
                     if unretained_count >= limit:
-                        if idx + 1 < len(batch) or (page.get("nextPageToken") and not page.get("isLast", True)):
-                            exhausted = False
                         break
 
             if unretained_count >= limit:
@@ -543,7 +518,7 @@ class AtlassianClient:
                 break
             seen_tokens.add(next_token)
 
-        return issues, preflight_hits, exhausted
+        return issues, preflight_hits
 
     def collect_jira_issues(
         self,
@@ -591,7 +566,7 @@ class AtlassianClient:
                     prior_cursor.watermark_updated_at if prior_cursor else None,
                     overlap_seconds=overlap_seconds,
                 )
-                search_items, preflight_hits, _ = self._search_jira_incremental(
+                search_items, preflight_hits = self._search_jira_incremental(
                     bucket,
                     effective_jql,
                     limit=limit,
@@ -642,7 +617,7 @@ class AtlassianClient:
                 exp_comms = [str(c.get("id") or "") for c in ((fields.get("comment") or {}).get("comments") or [])]
                 hit = preflight_upstream_version(
                     bucket,
-                    connector="jira",
+                    connector=JIRA_CONNECTOR,
                     system="jira",
                     instance=self.base_url,
                     upstream_id=key,
@@ -710,7 +685,7 @@ class AtlassianClient:
 
             stored.append(
                 bucket.record(
-                    connector="jira",
+                    connector=JIRA_CONNECTOR,
                     origin_kind="declared-remote",
                     system="jira",
                     instance=self.base_url,
@@ -896,7 +871,7 @@ class AtlassianClient:
                 if ver_str is not None:
                     hit = preflight_upstream_version(
                         bucket,
-                        connector="confluence",
+                        connector=CONFLUENCE_CONNECTOR,
                         system="confluence",
                         instance=self.confluence_base,
                         upstream_id=pid,
@@ -1026,7 +1001,7 @@ class AtlassianClient:
             if use_preflight and upstream_version is not None:
                 hit = preflight_upstream_version(
                     bucket,
-                    connector="confluence",
+                    connector=CONFLUENCE_CONNECTOR,
                     system="confluence",
                     instance=self.confluence_base,
                     upstream_id=canonical_id,
@@ -1121,7 +1096,7 @@ class AtlassianClient:
 
             stored.append(
                 bucket.record(
-                    connector="confluence",
+                    connector=CONFLUENCE_CONNECTOR,
                     origin_kind="declared-remote",
                     system="confluence",
                     instance=self.confluence_base,
@@ -1190,7 +1165,7 @@ def collect_jira_xml(
 
         stored.append(
             bucket.record(
-                connector="jira",
+                connector=JIRA_CONNECTOR,
                 origin_kind=origin_kind,
                 system="jira",
                 instance=site if origin_kind == "declared-remote" else None,
