@@ -24,8 +24,10 @@ from collector.config import primary_config_dir, write_private_env_file
 from collector.connectors import ConnectorError, HttpOpener, http_get_json
 from collector.constants import (
     DEFAULT_OVERLAP_SECONDS,
+    EML_CONNECTOR,
     ENV_MAIL_RCLONE_REMOTE,
     ENV_MAIL_WEBAPP_URL,
+    GMAIL_CONNECTOR,
     MAIL_ENV_FILENAMES,
 )
 from collector.cursors import CursorStore, build_scope_key, preflight_upstream_version
@@ -204,7 +206,7 @@ class GmailWebAppClient:
                     continue
                 hit = preflight_upstream_version(
                     bucket,
-                    connector="gmail",
+                    connector=GMAIL_CONNECTOR,
                     system="gmail",
                     instance=instance,
                     upstream_id=mid,
@@ -348,7 +350,7 @@ class GmailWebAppClient:
                 )
                 exact_hit = preflight_upstream_version(
                     bucket,
-                    connector="gmail",
+                    connector=GMAIL_CONNECTOR,
                     system="gmail",
                     instance=instance,
                     upstream_id=mid,
@@ -367,7 +369,7 @@ class GmailWebAppClient:
                     continue
                 prior_complete = preflight_upstream_version(
                     bucket,
-                    connector="gmail",
+                    connector=GMAIL_CONNECTOR,
                     system="gmail",
                     instance=instance,
                     upstream_id=mid,
@@ -437,7 +439,7 @@ class GmailWebAppClient:
 
             stored.append(
                 bucket.record(
-                    connector="gmail",
+                    connector=GMAIL_CONNECTOR,
                     origin_kind="declared-remote",
                     system="gmail",
                     instance=instance,
@@ -574,7 +576,7 @@ def collect_local_eml(
         safe_stem = sanitize_filename(eml_file.stem, fallback="message")
         stored.append(
             bucket.record(
-                connector="eml",
+                connector=EML_CONNECTOR,
                 origin_kind="local-path",
                 system=system,
                 instance=None,

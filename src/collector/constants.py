@@ -6,6 +6,14 @@ APP_NAME = "the_collector"
 APP_SLUG = "collector"
 APP_VERSION = "0.1.0"
 
+# Receipt `origin.connector` values. Not sync domains: `email` covers both Gmail and EML.
+DROPBOX_CONNECTOR = "human-dropbox"
+GMAIL_CONNECTOR = "gmail"
+EML_CONNECTOR = "eml"
+JIRA_CONNECTOR = "jira"
+CONFLUENCE_CONNECTOR = "confluence"
+GDRIVE_CONNECTOR = "gdrive"
+
 BUCKET_SCHEMA = "collector.bucket/v1"
 BUCKET_MANIFEST = "collector-bucket.json"
 RECEIPT_SCHEMA = "collector.receipt/v1"
@@ -98,7 +106,6 @@ SERVICENOW_MAX_RETRIES = 5
 SERVICENOW_PUBLISHED_STATE = "published"
 SERVICENOW_MAX_QUERY_LENGTH = 2000
 SERVICENOW_MAX_BACKOFF_SECONDS = 60
-SERVICENOW_CURSOR_KEY_SEPARATOR = "|"
 
 PROFILES_LOCAL_RELATIVE = "config/profiles.local.json"
 PROFILES_EXAMPLE_RELATIVE = "config/profiles.example.json"
@@ -163,7 +170,16 @@ ATLASSIAN_ENV_FILENAMES = ("atlassian.env", "jira.env")
 # Readers fail closed on values outside their own set, so upgrade readers before ingesting new connectors.
 # Keep these sets identical to the enums in schemas/collector-receipt-v1.schema.json (enforced by tests).
 CONNECTORS = frozenset(
-    {"human-dropbox", "gmail", "eml", "jira", "confluence", "gdrive", "servicenow", FEDERATION_CONNECTOR}
+    {
+        DROPBOX_CONNECTOR,
+        GMAIL_CONNECTOR,
+        EML_CONNECTOR,
+        JIRA_CONNECTOR,
+        CONFLUENCE_CONNECTOR,
+        GDRIVE_CONNECTOR,
+        SERVICENOW_CONNECTOR,
+        FEDERATION_CONNECTOR,
+    }
 )
 ORIGIN_KINDS = frozenset({"declared-remote", "local-path", "operator-supplied"})
 # Connectors whose canonical JSON artifact is structured evidence, never prose for .librarian-drop or cohort inboxes.

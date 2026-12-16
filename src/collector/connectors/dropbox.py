@@ -19,7 +19,7 @@ from collector.connectors.atlassian import (
     build_jira_ticket_renditions,
     parse_jira_xml_export,
 )
-from collector.constants import IGNORED_EXACT_NAMES, IGNORED_SUFFIXES
+from collector.constants import DROPBOX_CONNECTOR, IGNORED_EXACT_NAMES, IGNORED_SUFFIXES
 from collector.handling import detect_handling, guess_mime, sanitize_filename
 
 
@@ -99,7 +99,7 @@ def scan_dropbox(
             )
             renditions, extra_meta = _maybe_jira_xml_renditions(entry.name, raw_bytes)
             stored: StoredReceipt = bucket.record(
-                connector="human-dropbox",
+                connector=DROPBOX_CONNECTOR,
                 origin_kind="local-path",
                 system=system,
                 instance=None,
