@@ -184,15 +184,6 @@ def format_atlassian_watermark(
     return parsed.strftime("%Y-%m-%d %H:%M") if parsed is not None else None
 
 
-def format_drive_watermark(
-    watermark_iso: str | int | float | dt.datetime | None,
-    *,
-    overlap_seconds: int = DEFAULT_OVERLAP_SECONDS,
-) -> str | None:
-    """Format an overlap-adjusted watermark as RFC 3339 UTC for Google Drive modifiedTime queries."""
-    return compute_effective_watermark(watermark_iso, overlap_seconds=overlap_seconds)
-
-
 def format_servicenow_watermark(
     watermark_iso: str | int | float | dt.datetime | None,
     *,
@@ -240,22 +231,6 @@ def build_incremental_cql(
 ) -> str:
     """Build an incremental Confluence CQL query with clock-skew overlap and ascending lastModified order."""
     return _build_incremental(base_cql, watermark_iso, "lastModified", overlap_seconds=overlap_seconds)
-
-
-def build_drive_modified_query(
-    base_query: str,
-    watermark_iso: str | int | float | dt.datetime | None,
-    *,
-    overlap_seconds: int = DEFAULT_OVERLAP_SECONDS,
-) -> str:
-    """Build an incremental Google Drive query filtering by modifiedTime with overlap."""
-    cleaned = base_query.strip()
-    effective_wm = format_drive_watermark(watermark_iso, overlap_seconds=overlap_seconds)
-    if not effective_wm:
-        return cleaned
-    if cleaned:
-        return f"({cleaned}) and modifiedTime >= '{effective_wm}'"
-    return f"modifiedTime >= '{effective_wm}'"
 
 
 def build_scope_key(
@@ -631,47 +606,3 @@ def preflight_upstream_version(
         return StoredReceipt(receipt=receipt, receipt_path=receipt_path, created=False)
 
     return None
-
-
-def preflight_drive_item(
-    bucket: CollectorBucket,
-    *,
-    connector: str = "human-dropbox",
-    system: str = "gdrive",
-    instance: str | None,
-    file_id: str,
-    modified_time: str | None = None,
-    md5_checksum: str | None = None,
-    version: str | int | None = None,
-    upstream_version: str | None = None,
-    explicit_cui: bool = False,
-    explicit_markings: Iterable[str] = (),
-    source_scope: str | None = None,
-) -> StoredReceipt | None:
-    """Preflight a Google Drive item using upstream_version or metadata (modifiedTime + md5Checksum/version)."""
-    candidate = preflight_upstream_version(
-        bucket,
-        connector=connector,
-        system=system,
-        instance=instance,
-        upstream_id=file_id,
-        upstream_version=upstream_version,
-        allow_unversioned_immutable=True,
-        explicit_cui=explicit_cui,
-        explicit_markings=explicit_markings,
-        source_scope=source_scope,
-    )
-    if candidate is None:
-        return None
-    meta = candidate.receipt.get("metadata") or {}
-    if modified_time is not None and meta.get("modifiedTime") != str(modified_time):
-        return None
-    if md5_checksum is not None and meta.get("md5Checksum") != str(md5_checksum):
-        return None
-    if version is not None:
-        stored_ver = meta.get("version")
-        if stored_ver is None or str(stored_ver) != str(version):
-            return None
-    if upstream_version is None and modified_time is None and md5_checksum is None and version is None:
-        return None
-    return candidate

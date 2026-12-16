@@ -14,7 +14,6 @@ from collector.bucket import CollectorBucket, validate_receipt
 from collector.connectors.servicenow import (
     ServiceNowClient,
     ServiceNowError,
-    compose_servicenow_query,
     record_to_markdown,
     validate_encoded_query,
 )
@@ -136,7 +135,6 @@ class ServiceNowScanTests(unittest.TestCase):
         for bad in ("a=1^NQb=2", "a=1^ORb=2", "a=1^ORDERBYname", "a=1^^b=2", "a=1^EQ", "a=\x001", "x" * 2001):
             with self.assertRaises(ServiceNowError, msg=bad):
                 validate_encoded_query(bad)
-        self.assertEqual(compose_servicenow_query("a=1", None, "b=2"), "a=1^b=2")
 
 
 class ServiceNowCollectTests(unittest.TestCase):

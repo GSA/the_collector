@@ -19,6 +19,7 @@ from typing import Any
 from collector.bucket import CollectorBucket, RenditionInput, StoredReceipt, canonical_json_bytes, write_private_bytes
 from collector.connectors.gdrive import DriveClient, DriveError, is_folder, is_shortcut
 from collector.constants import (
+    GDRIVE_CONNECTOR,
     GDRIVE_DEFAULT_COLLECT_LIMIT,
     GDRIVE_ID_RE,
     GDRIVE_INSTANCE,
@@ -182,7 +183,7 @@ class _Collector:
             return None
         return preflight_upstream_version(
             self.bucket,
-            connector="gdrive",
+            connector=GDRIVE_CONNECTOR,
             system="gdrive",
             instance=GDRIVE_INSTANCE,
             upstream_id=str(meta["id"]),
@@ -216,7 +217,7 @@ class _Collector:
         if errors:
             metadata["errors"] = errors
         stored = self.bucket.record(
-            connector="gdrive",
+            connector=GDRIVE_CONNECTOR,
             origin_kind="declared-remote",
             system="gdrive",
             instance=GDRIVE_INSTANCE,
@@ -392,7 +393,8 @@ def _reconcile(
         missing: list[dict[str, str]] = []
         if complete:
             latest = {
-                str(r["origin"]["upstream_id"]): r for r in bucket.iter_receipts(connector="gdrive", latest_only=True)
+                str(r["origin"]["upstream_id"]): r
+                for r in bucket.iter_receipts(connector=GDRIVE_CONNECTOR, latest_only=True)
             }
             held = set().union(*current.values()) if current else set()
             for root in seen_by_root:

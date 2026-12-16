@@ -10,7 +10,7 @@ from html.parser import HTMLParser
 from typing import TYPE_CHECKING, Any
 
 from collector.constants import DIFF_CLASSIFICATIONS, DIFF_SCHEMA, RECEIPT_ID_RE
-from collector.handling import html_to_text, sha256_hex
+from collector.handling import adf_to_text, html_to_text, sha256_hex, user_display_name
 
 if TYPE_CHECKING:
     from collector.bucket import CollectorBucket
@@ -639,34 +639,6 @@ def _diff_section_lists(
     return sorted(changed)
 
 
-def _adf_or_str(node: Any) -> str:
-    if node is None:
-        return ""
-    if isinstance(node, str):
-        return node
-    if isinstance(node, list):
-        return "".join(_adf_or_str(x) for x in node)
-    if not isinstance(node, dict):
-        return str(node)
-    ntype = node.get("type")
-    if ntype == "text":
-        return str(node.get("text") or "")
-    if ntype == "hardBreak":
-        return "\n"
-    children = _adf_or_str(node.get("content") or [])
-    if ntype in {"paragraph", "heading", "blockquote", "codeBlock", "panel"}:
-        return children.strip() + "\n\n"
-    if ntype == "listItem":
-        return "- " + children.strip() + "\n"
-    return children
-
-
-def _user_name(user: Any) -> str:
-    if isinstance(user, dict):
-        return str(user.get("displayName") or user.get("name") or user.get("emailAddress") or "")
-    return str(user or "")
-
-
 def _extract_named_items(val: Any) -> list[str]:
     if not isinstance(val, list):
         return []
@@ -747,7 +719,7 @@ def _extract_jira_snapshot(
     if security_val is None and security_raw is not None:
         security_val = security_raw.get("name") if isinstance(security_raw, dict) else str(security_raw)
 
-    description_text = str(norm.get("description_text") or _adf_or_str(fields.get("description"))).strip()
+    description_text = str(norm.get("description_text") or adf_to_text(fields.get("description"))).strip()
     acceptance_text = str(norm.get("acceptance_criteria_text") or "").strip()
 
     standard_fields: dict[str, Any] = {
@@ -758,8 +730,8 @@ def _extract_jira_snapshot(
         "resolution": str(resolution_val or "").strip(),
         "priority": str(norm.get("priority") or (fields.get("priority") or {}).get("name") or "").strip(),
         "type": str(norm.get("type") or (fields.get("issuetype") or {}).get("name") or "").strip(),
-        "assignee": str(norm.get("assignee") or _user_name(fields.get("assignee")) or "-").strip(),
-        "reporter": str(norm.get("reporter") or _user_name(fields.get("reporter")) or "-").strip(),
+        "assignee": str(norm.get("assignee") or user_display_name(fields.get("assignee")) or "-").strip(),
+        "reporter": str(norm.get("reporter") or user_display_name(fields.get("reporter")) or "-").strip(),
         "parent": str(norm.get("parent") or (fields.get("parent") or {}).get("key") or "").strip(),
         "labels": sorted(str(x) for x in (norm.get("labels") or fields.get("labels") or [])),
         "fix_versions": _extract_named_items(norm.get("fix_versions") or fields.get("fixVersions")),
@@ -823,8 +795,8 @@ def _extract_jira_snapshot(
         for idx, c in enumerate(fields["comment"]["comments"], start=1):
             if isinstance(c, dict):
                 cid = str(c.get("id") or f"idx-{idx}:{c.get('created', '')}")
-                cauthor = _user_name(c.get("author"))
-                cbody = " ".join(_adf_or_str(c.get("body")).split())
+                cauthor = user_display_name(c.get("author"))
+                cbody = " ".join(adf_to_text(c.get("body")).split())
                 comments.append((cid, cauthor, cbody))
 
     # Extract changelog history items
