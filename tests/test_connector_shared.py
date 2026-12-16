@@ -66,7 +66,9 @@ class TokenProviderTests(unittest.TestCase):
 
     def test_missing_source_raises_caller_error_with_message(self) -> None:
         with self.assertRaisesRegex(EmailConnectorError, "no source here"):
-            token_provider(bearer_token=None, rclone_remote=None, error_cls=EmailConnectorError, missing="no source here")
+            token_provider(
+                bearer_token=None, rclone_remote=None, error_cls=EmailConnectorError, missing="no source here"
+            )
 
 
 if __name__ == "__main__":
