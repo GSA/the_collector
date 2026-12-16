@@ -66,7 +66,8 @@ def config_search_dirs(environ: Mapping[str, str] | None = None) -> list[Path]:
     return dirs
 
 
-def parse_env_file(path: Path | str, *, require_private_mode: bool = True) -> dict[str, str]:
+def _checked_config_file(path: Path | str, *, require_private_mode: bool = True) -> Path:
+    """Return `path` expanded once it is a regular, non-symlink file (owner-only unless relaxed)."""
     file_path = Path(path).expanduser()
     try:
         st = file_path.stat(follow_symlinks=False)
@@ -76,6 +77,11 @@ def parse_env_file(path: Path | str, *, require_private_mode: bool = True) -> di
         raise ConfigError(f"Configuration file must be a regular non-symlink file: {file_path}")
     if require_private_mode and (st.st_mode & (stat.S_IRWXG | stat.S_IRWXO)):
         raise ConfigError(f"{file_path} must have 0600 permissions (run: chmod 600 {file_path})")
+    return file_path
+
+
+def parse_env_file(path: Path | str, *, require_private_mode: bool = True) -> dict[str, str]:
+    file_path = _checked_config_file(path, require_private_mode=require_private_mode)
     values: dict[str, str] = {}
     for raw_line in file_path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
