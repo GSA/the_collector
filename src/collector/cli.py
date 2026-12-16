@@ -25,8 +25,8 @@ from collector.config import (
     load_gdrive_config,
     load_mail_config,
     load_servicenow_config,
+    token_provider,
 )
-from collector.config import resolve_rclone_bearer_token as resolve_config_rclone_token
 from collector.connectors.atlassian import (
     AtlassianClient,
     AtlassianError,
@@ -43,7 +43,6 @@ from collector.connectors.email import (
     list_local_eml,
     message_to_markdown,
     parse_eml_bytes,
-    resolve_rclone_bearer_token,
     save_mail_setup,
 )
 from collector.connectors.gdrive import DriveClient, DriveError
@@ -453,17 +452,15 @@ def _build_gmail_client(config_file: str | None, rclone_remote_override: str | N
         raise EmailConnectorError(
             "Gmail web app not configured. Run: collector email setup <https://script.google.com/.../exec>"
         )
-    direct_token = cfg.get("bearer_token")
-    remote = rclone_remote_override or cfg.get("rclone_remote")
-    if direct_token:
-        token_fn = lambda: str(direct_token)  # noqa: E731
-    elif remote:
-        token_fn = lambda: resolve_rclone_bearer_token(str(remote))  # noqa: E731
-    else:
-        raise EmailConnectorError(
+    token_fn = token_provider(
+        bearer_token=cfg.get("bearer_token"),
+        rclone_remote=rclone_remote_override or cfg.get("rclone_remote"),
+        error_cls=EmailConnectorError,
+        missing=(
             "No Gmail OAuth token source configured. Set COLLECTOR_MAIL_RCLONE_REMOTE (or MAIL_RCLONE_REMOTE) "
             "or COLLECTOR_MAIL_BEARER_TOKEN."
-        )
+        ),
+    )
     return GmailWebAppClient(webapp_url=webapp_url, token_provider=token_fn)
 
 
@@ -489,17 +486,15 @@ def _build_servicenow_client(config_file: str | None) -> ServiceNowClient:
 
 def _build_gdrive_client(config_file: str | None, rclone_remote_override: str | None) -> DriveClient:
     cfg = load_gdrive_config(config_file=config_file)
-    direct_token = cfg.get("bearer_token")
-    remote = rclone_remote_override or cfg.get("rclone_remote")
-    if direct_token:
-        token_fn = lambda: str(direct_token)  # noqa: E731
-    elif remote:
-        token_fn = lambda: resolve_config_rclone_token(str(remote))  # noqa: E731
-    else:
-        raise ConfigError(
+    token_fn = token_provider(
+        bearer_token=cfg.get("bearer_token"),
+        rclone_remote=rclone_remote_override or cfg.get("rclone_remote"),
+        error_cls=ConfigError,
+        missing=(
             "No Google Drive read-only token source configured. Set COLLECTOR_GDRIVE_RCLONE_REMOTE "
             "or COLLECTOR_GDRIVE_BEARER_TOKEN (gdrive.env, mode 0600)."
-        )
+        ),
+    )
     return DriveClient(token_provider=token_fn)
 
 

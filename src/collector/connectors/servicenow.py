@@ -27,7 +27,7 @@ from collector.bucket import (
     canonical_json_bytes,
     write_private_bytes,
 )
-from collector.connectors import HttpResponse, ResponseOpener, default_http_response_opener
+from collector.connectors import ConnectorError, HttpResponse, ResponseOpener, default_http_response_opener
 from collector.constants import (
     DEFAULT_OVERLAP_SECONDS,
     SERVICENOW_API_PATH,
@@ -182,12 +182,8 @@ _RETRY_AFTER_RE = re.compile(r"^[0-9]{1,4}$")
 _TIMESTAMP_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}$")
 
 
-class ServiceNowError(RuntimeError):
+class ServiceNowError(ConnectorError):
     """Raised for ServiceNow connector failures. `status` is the HTTP status for HTTP errors."""
-
-    def __init__(self, message: str, *, status: int | None = None) -> None:
-        super().__init__(message)
-        self.status = status
 
 
 def validate_encoded_query(query: str | None, *, error_cls: type[Exception] = ServiceNowError) -> str:

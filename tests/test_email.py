@@ -13,12 +13,17 @@ import urllib.request
 from pathlib import Path
 
 from collector.bucket import CollectorBucket
+from collector.config import resolve_rclone_bearer_token as _shared_resolve
 from collector.connectors.email import (
     EmailConnectorError,
     GmailWebAppClient,
     collect_local_eml,
-    resolve_rclone_bearer_token,
 )
+
+
+def resolve_rclone_bearer_token(remote: str, *, runner=None) -> str:  # type: ignore[no-untyped-def]
+    """The shared resolver with the Gmail connector's error class, as the Gmail builder uses it."""
+    return _shared_resolve(remote, runner=runner, error_cls=EmailConnectorError)
 
 
 class EmailConnectorTests(unittest.TestCase):

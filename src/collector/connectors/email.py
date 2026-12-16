@@ -7,7 +7,6 @@ import email
 import email.policy
 import json
 import re
-import subprocess
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
@@ -22,8 +21,7 @@ from collector.bucket import (
     read_regular_file_bytes,
 )
 from collector.config import primary_config_dir, write_private_env_file
-from collector.config import resolve_rclone_bearer_token as resolve_rclone_token
-from collector.connectors import HttpOpener, http_get_json
+from collector.connectors import ConnectorError, HttpOpener, http_get_json
 from collector.constants import (
     DEFAULT_OVERLAP_SECONDS,
     EML_CONNECTOR,
@@ -38,7 +36,7 @@ from collector.handling import detect_handling, guess_mime, html_to_text, saniti
 WEBAPP_URL_RE = re.compile(r"^https://script\.google\.com/.+/exec$")
 
 
-class EmailConnectorError(RuntimeError):
+class EmailConnectorError(ConnectorError):
     """Raised when Gmail web-app authentication, transport, or .eml parsing fails."""
 
 
@@ -64,15 +62,6 @@ def message_to_markdown(message: dict[str, Any]) -> str:
         body_text = html_to_text(str(message["html"])).strip()
     lines.extend(["", body_text])
     return "\n".join(lines).rstrip() + "\n"
-
-
-def resolve_rclone_bearer_token(
-    remote: str,
-    *,
-    runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
-) -> str:
-    """Gmail wrapper over the shared resolver; failures raise `EmailConnectorError`."""
-    return resolve_rclone_token(remote, runner=runner, error_cls=EmailConnectorError)
 
 
 def save_mail_setup(
