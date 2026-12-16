@@ -6,7 +6,7 @@ import json
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -97,3 +97,50 @@ def http_get_json(
         return json.loads(raw.decode("utf-8"))
     except json.JSONDecodeError as exc:
         raise error_cls(non_json_message or f"Non-JSON response from {urllib.parse.urlparse(url).path}") from exc
+
+
+def select_unretained[Item, Hit, Cursor](
+    fetch_page: Callable[[Cursor | None], tuple[Sequence[Item], Cursor | None]],
+    *,
+    limit: int,
+    item_id: Callable[[Item], str],
+    seen_ids: set[str],
+    preflight: Callable[[Item], Hit | None],
+    verify: Callable[[Item], None] | None = None,
+) -> tuple[list[Item], dict[str, Hit]]:
+    """Page until `limit` items miss the preflight check or the source runs out.
+
+    `fetch_page(cursor)` returns one page and the next cursor (`None` ends paging; the first call
+    gets `None`). Paging also ends on an empty page or a repeated cursor. Items whose id is in
+    `seen_ids` are skipped. Every other item is selected; a preflight hit is recorded by id and does
+    not count toward `limit`, a miss does. `verify` runs on every item first. The next page is only
+    requested while fewer than `limit` misses are selected.
+    """
+    items: list[Item] = []
+    hits: dict[str, Hit] = {}
+    misses = 0
+    cursor: Cursor | None = None
+    seen_cursors: set[Cursor] = set()
+    while misses < limit:
+        page, cursor = fetch_page(cursor)
+        if not page:
+            break
+        for item in page:
+            if verify is not None:
+                verify(item)
+            ident = item_id(item)
+            if ident in seen_ids:
+                continue
+            hit = preflight(item)
+            seen_ids.add(ident)
+            items.append(item)
+            if hit is not None:
+                hits[ident] = hit
+                continue
+            misses += 1
+            if misses >= limit:
+                return items, hits
+        if cursor is None or cursor in seen_cursors:
+            break
+        seen_cursors.add(cursor)
+    return items, hits
