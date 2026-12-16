@@ -21,7 +21,7 @@ from collector.bucket import (
     read_regular_file_bytes,
 )
 from collector.config import primary_config_dir, write_private_env_file
-from collector.connectors import ConnectorError, HttpOpener, http_get_json
+from collector.connectors import ConnectorError, HttpOpener, http_get_json, select_unretained
 from collector.constants import (
     DEFAULT_OVERLAP_SECONDS,
     EML_CONNECTOR,
@@ -185,65 +185,44 @@ class GmailWebAppClient:
         seen_ids: set[str],
     ) -> tuple[list[str], dict[str, StoredReceipt]]:
         """Paginate Gmail search until `max_results` unretained messages are found or pages end."""
-        if max_results <= 0:
-            return [], {}
-        req_cap = max(1, min(page_size, 100))
-        discovered_ids: list[str] = []
-        preflight_hits: dict[str, StoredReceipt] = {}
-        unretained_count = 0
-        next_token: str | None = None
-        seen_tokens: set[str] = set()
+        req_max = max(1, min(page_size, 100, max_results))
 
-        while unretained_count < max_results:
-            req_max = min(req_cap, max(max_results - unretained_count, max_results))
-            res = self.search(query, max_results=req_max, page_token=next_token)
-            batch = list(res.get("messages") or [])
-            if not batch:
-                break
-            for item in batch:
-                mid = str(item["id"])
-                if mid in seen_ids:
-                    continue
-                hit = preflight_upstream_version(
-                    bucket,
-                    connector=GMAIL_CONNECTOR,
-                    system="gmail",
-                    instance=instance,
-                    upstream_id=mid,
-                    allow_unversioned_immutable=True,
-                    require_attachments_collected=include_attachments,
-                    explicit_cui=explicit_cui,
-                    explicit_markings=explicit_markings,
-                    source_scope=source_scope,
-                )
-                if hit is not None:
-                    try:
-                        stored_msg = json.loads(bucket.read_blob(hit.receipt["artifact"]).decode("utf-8"))
-                        if "labels" in item:
-                            if stored_msg.get("labels") != item.get("labels"):
-                                hit = None
-                        elif "labels" in stored_msg:
-                            # Older web-app search response without labels: cannot certify mutable labels unchanged
-                            hit = None
-                    except Exception:
-                        hit = None
-                seen_ids.add(mid)
-                discovered_ids.append(mid)
-                if hit is not None:
-                    preflight_hits[mid] = hit
-                else:
-                    unretained_count += 1
-                    if unretained_count >= max_results:
-                        break
-            if unretained_count >= max_results:
-                break
-            raw_next = res.get("next")
-            next_token = str(raw_next) if raw_next else None
-            if not next_token or next_token in seen_tokens:
-                break
-            seen_tokens.add(next_token)
+        def fetch_page(token: str | None) -> tuple[list[dict[str, Any]], str | None]:
+            res = self.search(query, max_results=req_max, page_token=token)
+            return list(res.get("messages") or []), (str(res["next"]) if res.get("next") else None)
 
-        return discovered_ids, preflight_hits
+        def preflight(item: dict[str, Any]) -> StoredReceipt | None:
+            hit = preflight_upstream_version(
+                bucket,
+                connector=GMAIL_CONNECTOR,
+                system="gmail",
+                instance=instance,
+                upstream_id=str(item["id"]),
+                allow_unversioned_immutable=True,
+                require_attachments_collected=include_attachments,
+                explicit_cui=explicit_cui,
+                explicit_markings=explicit_markings,
+                source_scope=source_scope,
+            )
+            if hit is None:
+                return None
+            try:
+                stored_msg = json.loads(bucket.read_blob(hit.receipt["artifact"]).decode("utf-8"))
+                if "labels" in item:
+                    return hit if stored_msg.get("labels") == item.get("labels") else None
+                # Older web-app search response without labels: cannot certify mutable labels unchanged
+                return None if "labels" in stored_msg else hit
+            except Exception:
+                return None
+
+        selected, preflight_hits = select_unretained(
+            fetch_page,
+            limit=max_results,
+            item_id=lambda item: str(item["id"]),
+            seen_ids=seen_ids,
+            preflight=preflight,
+        )
+        return [str(item["id"]) for item in selected], preflight_hits
 
     def collect_messages(
         self,

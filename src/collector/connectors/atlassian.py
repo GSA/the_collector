@@ -19,7 +19,7 @@ from collector.bucket import (
     canonical_json_bytes,
     read_regular_file_bytes,
 )
-from collector.connectors import ConnectorError, HttpOpener, http_get_bytes, http_get_json
+from collector.connectors import ConnectorError, HttpOpener, http_get_bytes, http_get_json, select_unretained
 from collector.constants import CONFLUENCE_CONNECTOR, DEFAULT_OVERLAP_SECONDS, JIRA_CONNECTOR, JIRA_KEY_RE
 from collector.cursors import (
     CursorStore,
@@ -441,84 +441,60 @@ class AtlassianClient:
             if allow_projects is not None
             else jql
         )
-        if limit <= 0:
-            return [], {}
-        issues: list[dict[str, Any]] = []
-        preflight_hits: dict[str, StoredReceipt] = {}
-        unretained_count = 0
-        next_token: str | None = None
-        seen_tokens: set[str] = set()
+        req_size = min(100, limit)
 
-        while unretained_count < limit:
-            req_size = min(100, max(limit - unretained_count, limit))
-            params: dict[str, Any] = {
-                "jql": effective_jql,
-                "fields": JIRA_SEARCH_FIELDS,
-                "maxResults": req_size,
-            }
-            if next_token:
-                params["nextPageToken"] = next_token
+        def fetch_page(token: str | None) -> tuple[list[dict[str, Any]], str | None]:
+            params: dict[str, Any] = {"jql": effective_jql, "fields": JIRA_SEARCH_FIELDS, "maxResults": req_size}
+            if token:
+                params["nextPageToken"] = token
             page = self._get_json(self.base_url, "/rest/api/3/search/jql", params)
-            batch = page.get("issues") or []
-            for item in batch:
-                self._verify_jira_issue_allowed(item, allow_projects)
-                k = str(item["key"])
-                if k in seen_keys:
-                    continue
-                item_fields = item.get("fields") or {}
-                search_ver = str(item_fields.get("updated") or "").strip() or None
-                hit: StoredReceipt | None = None
-                if search_ver:
-                    has_att_list = (
-                        include_attachments
-                        and "attachment" in item_fields
-                        and isinstance(item_fields["attachment"], list)
-                    )
-                    exp_atts = (
-                        [
-                            str(a.get("id") or sanitize_filename(str(a.get("filename") or "attachment")))
-                            for a in item_fields["attachment"]
-                        ]
-                        if has_att_list
-                        else None
-                    )
-                    exp_comms = (
-                        [str(c.get("id") or "") for c in (item_fields.get("comment") or {}).get("comments") or []]
-                        if ("comment" in item_fields and isinstance(item_fields.get("comment"), dict))
-                        else None
-                    )
-                    hit = preflight_upstream_version(
-                        bucket,
-                        connector=JIRA_CONNECTOR,
-                        system="jira",
-                        instance=self.base_url,
-                        upstream_id=k,
-                        upstream_version=search_ver,
-                        expected_attachment_ids=exp_atts,
-                        expected_comment_ids=exp_comms,
-                        require_attachments_collected=include_attachments,
-                        explicit_cui=explicit_cui,
-                        explicit_markings=explicit_markings,
-                        source_scope=source_scope,
-                    )
-                seen_keys.add(k)
-                issues.append(item)
-                if hit is not None:
-                    preflight_hits[k] = hit
-                else:
-                    unretained_count += 1
-                    if unretained_count >= limit:
-                        break
-
-            if unretained_count >= limit:
-                break
             raw_next = page.get("nextPageToken")
-            next_token = str(raw_next) if raw_next else None
-            if not next_token or page.get("isLast", True) or not batch or next_token in seen_tokens:
-                break
-            seen_tokens.add(next_token)
+            return page.get("issues") or [], (str(raw_next) if raw_next and not page.get("isLast", True) else None)
 
-        return issues, preflight_hits
+        def preflight(item: dict[str, Any]) -> StoredReceipt | None:
+            item_fields = item.get("fields") or {}
+            search_ver = str(item_fields.get("updated") or "").strip() or None
+            if not search_ver:
+                return None
+            has_att_list = (
+                include_attachments and "attachment" in item_fields and isinstance(item_fields["attachment"], list)
+            )
+            exp_atts = (
+                [
+                    str(a.get("id") or sanitize_filename(str(a.get("filename") or "attachment")))
+                    for a in item_fields["attachment"]
+                ]
+                if has_att_list
+                else None
+            )
+            exp_comms = (
+                [str(c.get("id") or "") for c in (item_fields.get("comment") or {}).get("comments") or []]
+                if ("comment" in item_fields and isinstance(item_fields.get("comment"), dict))
+                else None
+            )
+            return preflight_upstream_version(
+                bucket,
+                connector=JIRA_CONNECTOR,
+                system="jira",
+                instance=self.base_url,
+                upstream_id=str(item["key"]),
+                upstream_version=search_ver,
+                expected_attachment_ids=exp_atts,
+                expected_comment_ids=exp_comms,
+                require_attachments_collected=include_attachments,
+                explicit_cui=explicit_cui,
+                explicit_markings=explicit_markings,
+                source_scope=source_scope,
+            )
+
+        return select_unretained(
+            fetch_page,
+            limit=limit,
+            item_id=lambda item: str(item["key"]),
+            seen_ids=seen_keys,
+            preflight=preflight,
+            verify=lambda item: self._verify_jira_issue_allowed(item, allow_projects),
+        )
 
     def collect_jira_issues(
         self,
@@ -841,62 +817,43 @@ class AtlassianClient:
             if allow_spaces is not None
             else cql
         )
-        if limit <= 0:
-            return [], {}
-        items: list[dict[str, Any]] = []
-        preflight_hits: dict[str, StoredReceipt] = {}
-        unretained_count = 0
-        start = 0
-        req_cap = min(50, max(1, limit))
+        req_size = min(50, max(1, limit))
 
-        while unretained_count < limit:
-            req_size = min(50, max(req_cap, limit - unretained_count))
+        def fetch_page(start: int | None) -> tuple[list[dict[str, Any]], int | None]:
             data = self._get_json(
                 self.confluence_base,
                 "/rest/api/content/search",
-                {"cql": effective_cql, "expand": "version,space", "limit": req_size, "start": start},
+                {"cql": effective_cql, "expand": "version,space", "limit": req_size, "start": start or 0},
             )
             batch = list(data.get("results") or [])
-            if not batch:
-                break
-            for item in batch:
-                self._verify_confluence_page_allowed(item, allow_spaces)
-                pid = str(item["id"])
-                if pid in seen_ids:
-                    continue
-                ver_obj = item.get("version") or {}
-                ver_num = ver_obj.get("number")
-                ver_str = str(ver_num) if ver_num is not None else None
-                hit: StoredReceipt | None = None
-                if ver_str is not None:
-                    hit = preflight_upstream_version(
-                        bucket,
-                        connector=CONFLUENCE_CONNECTOR,
-                        system="confluence",
-                        instance=self.confluence_base,
-                        upstream_id=pid,
-                        upstream_version=ver_str,
-                        require_attachments_collected=include_attachments,
-                        explicit_cui=explicit_cui,
-                        explicit_markings=explicit_markings,
-                        source_scope=source_scope,
-                    )
-                seen_ids.add(pid)
-                items.append(item)
-                if hit is not None:
-                    preflight_hits[pid] = hit
-                else:
-                    unretained_count += 1
-                    if unretained_count >= limit:
-                        break
-            if unretained_count >= limit:
-                break
-            has_next = bool((data.get("_links") or {}).get("next"))
-            if not has_next and len(batch) < req_size:
-                break
-            start += len(batch)
+            more = bool((data.get("_links") or {}).get("next")) or len(batch) >= req_size
+            return batch, (start or 0) + len(batch) if more else None
 
-        return items, preflight_hits
+        def preflight(item: dict[str, Any]) -> StoredReceipt | None:
+            ver_num = (item.get("version") or {}).get("number")
+            if ver_num is None:
+                return None
+            return preflight_upstream_version(
+                bucket,
+                connector=CONFLUENCE_CONNECTOR,
+                system="confluence",
+                instance=self.confluence_base,
+                upstream_id=str(item["id"]),
+                upstream_version=str(ver_num),
+                require_attachments_collected=include_attachments,
+                explicit_cui=explicit_cui,
+                explicit_markings=explicit_markings,
+                source_scope=source_scope,
+            )
+
+        return select_unretained(
+            fetch_page,
+            limit=limit,
+            item_id=lambda item: str(item["id"]),
+            seen_ids=seen_ids,
+            preflight=preflight,
+            verify=lambda item: self._verify_confluence_page_allowed(item, allow_spaces),
+        )
 
     def collect_confluence(
         self,

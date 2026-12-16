@@ -1,4 +1,4 @@
-"""Shared connector plumbing: one HTTP error status and one token-provider builder."""
+"""Shared connector plumbing: HTTP error status, token-provider builder, incremental page selector."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import urllib.request
 from email.message import Message
 
 from collector.config import ConfigError, token_provider
-from collector.connectors import ConnectorError, default_http_response_opener, http_get_bytes
+from collector.connectors import ConnectorError, default_http_response_opener, http_get_bytes, select_unretained
 from collector.connectors.atlassian import AtlassianError
 from collector.connectors.email import EmailConnectorError
 from collector.connectors.gdrive import DriveError
@@ -69,6 +69,78 @@ class TokenProviderTests(unittest.TestCase):
             token_provider(
                 bearer_token=None, rclone_remote=None, error_cls=EmailConnectorError, missing="no source here"
             )
+
+
+class SelectUnretainedTests(unittest.TestCase):
+    def _run(self, pages: list[list[str]], *, limit: int, hits: set[str], seen: set[str] | None = None):
+        fetched: list[int | None] = []
+
+        def fetch_page(cursor: int | None) -> tuple[list[str], int | None]:
+            n = cursor or 0
+            fetched.append(cursor)
+            return pages[n], (n + 1 if n + 1 < len(pages) else None)
+
+        seen_ids = set(seen or ())
+        out = select_unretained(
+            fetch_page,
+            limit=limit,
+            item_id=str,
+            seen_ids=seen_ids,
+            preflight=lambda item: f"hit-{item}" if item in hits else None,
+        )
+        return out, fetched, seen_ids
+
+    def test_stops_on_nth_miss_without_fetching_next_page(self) -> None:
+        (items, found), fetched, seen = self._run([["a", "b", "c"], ["d"]], limit=2, hits={"a"})
+        self.assertEqual(items, ["a", "b", "c"])
+        self.assertEqual(found, {"a": "hit-a"})
+        self.assertEqual(fetched, [None])
+        self.assertEqual(seen, {"a", "b", "c"})
+
+    def test_hits_do_not_count_and_seen_ids_are_skipped(self) -> None:
+        (items, found), fetched, _ = self._run([["a", "b"], ["c", "d"]], limit=1, hits={"a", "b"}, seen={"c"})
+        self.assertEqual(items, ["a", "b", "d"])
+        self.assertEqual(found, {"a": "hit-a", "b": "hit-b"})
+        self.assertEqual(fetched, [None, 1])
+
+    def test_exhausted_pages_and_non_positive_limit(self) -> None:
+        (items, found), fetched, _ = self._run([["a"], ["b"]], limit=5, hits=set())
+        self.assertEqual((items, found, fetched), (["a", "b"], {}, [None, 1]))
+        (items, found), fetched, _ = self._run([["a"]], limit=0, hits=set())
+        self.assertEqual((items, found, fetched), ([], {}, []))
+
+    def test_empty_page_and_repeated_cursor_end_paging(self) -> None:
+        calls: list[str | None] = []
+
+        def empty(cursor: str | None) -> tuple[list[str], str | None]:
+            calls.append(cursor)
+            return [], "next"
+
+        self.assertEqual(
+            select_unretained(empty, limit=3, item_id=str, seen_ids=set(), preflight=lambda i: None), ([], {})
+        )
+        self.assertEqual(calls, [None])
+        calls.clear()
+
+        def looping(cursor: str | None) -> tuple[list[str], str | None]:
+            calls.append(cursor)
+            return [f"p{len(calls)}"], "same"
+
+        items, _ = select_unretained(looping, limit=9, item_id=str, seen_ids=set(), preflight=lambda i: None)
+        self.assertEqual(items, ["p1", "p2"])
+        self.assertEqual(calls, [None, "same"])
+
+    def test_verify_runs_on_every_item_including_seen(self) -> None:
+        verified: list[str] = []
+        select_unretained(
+            lambda cursor: (["a", "b"], None),
+            limit=5,
+            item_id=str,
+            seen_ids={"a"},
+            preflight=lambda item: None,
+            verify=verified.append,
+        )
+        self.assertEqual(verified, ["a", "b"])
 
 
 if __name__ == "__main__":
