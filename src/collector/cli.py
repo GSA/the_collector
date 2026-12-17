@@ -53,7 +53,9 @@ from collector.constants import (
     APP_VERSION,
     DEFAULT_OVERLAP_SECONDS,
     DOCBANK_DEFAULT_PARENT_PATH,
+    DOCBANK_DEFAULT_POLICY_MODE,
     DOCBANK_DEFAULT_PRIMARY_MODE,
+    DOCBANK_POLICY_MODES,
     DOCBANK_PRIMARY_MODES,
     ENV_DEFAULT_BUCKET,
     ENV_DOCBANK_API_KEY_FILE,
@@ -1103,6 +1105,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="Marking the target vault may hold (repeatable); receipts with other markings are refused",
     )
+    x_docbank.add_argument(
+        "--on-policy-violation",
+        choices=DOCBANK_POLICY_MODES,
+        default=DOCBANK_DEFAULT_POLICY_MODE,
+        help="A receipt above a handling floor: refuse the whole window (default) or hold that item and publish "
+        "the rest (durable record; reconsidered on every run)",
+    )
     x_docbank.add_argument("--from-seq", type=int, default=None, help="First change seq (replay; never acknowledges)")
     x_docbank.add_argument("--to-seq", type=int, default=None, help="Last change seq (replay; never acknowledges)")
     x_docbank.add_argument(
@@ -1166,6 +1175,7 @@ def _run_docbank_export(args: argparse.Namespace, profile: ProfileConfig | None)
             to_seq=args.to_seq,
             dry_run=args.dry_run,
             primary_mode=args.primary_mode,
+            on_policy_violation=args.on_policy_violation,
         )
     except (DocbankError, DocbankTransportError) as exc:
         raise PublishError(str(exc)) from exc

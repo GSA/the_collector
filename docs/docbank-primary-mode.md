@@ -26,6 +26,10 @@ published only because the operator asked for the original bytes; it is never tr
 The default stays byte-identical: `--primary-mode prose` (or omitting it) writes the same state file, paths and
 report as before.
 
+Policy holds (`--on-policy-violation hold`, see [docbank-policy-holds.md](docbank-policy-holds.md)) combine with
+either mode: a held item is released later with the bytes the consumer's mode selects, and the hold record does not
+depend on the mode.
+
 ## One mode per consumer
 
 A consumer's state, cursor and vault nodes belong to one byte selection. The mode is recorded in the consumer's

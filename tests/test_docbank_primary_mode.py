@@ -14,7 +14,7 @@ import unittest
 from typing import Any
 
 import test_docbank_contract as contract
-from docbank_scenarios import CONSUMER, INTERNAL, PARENT, RESTRICTED_CUI, DocbankScenarios
+from docbank_scenarios import CONSUMER, INTERNAL, PARENT, RESTRICTED_CUI, DocbankScenarios, _profile
 from fake_docbank import FakeDocbank
 
 from collector.bucket import AttachmentInput, BucketError, RenditionInput, StoredReceipt
@@ -22,6 +22,7 @@ from collector.changes import load_consumer_state
 from collector.cli import run
 from collector.docbank_primary import select_primary
 from collector.docbank_publish import PublishError, load_publish_state, plan_files, recorded_primary_mode
+from collector.instance import HandlingFloor
 
 JSON_BYTES = b'{"key": "SYN-1", "summary": "synthetic structured body"}\n'
 MD_BYTES = b"# SYN-1\n\nSynthetic markdown rendition, different bytes.\n"
@@ -292,6 +293,21 @@ class PrimaryModeScenarios(_Fixtures):
         result = self.publish(client, primary_mode="original", from_seq=1, to_seq=1)
         self.assertEqual(len(result["blocked"]), 1)
         self.assertEqual(client.writes, [])
+        self.assertEqual(self.node_hash(stored), _sha(JSON_BYTES))
+
+    def test_a_held_item_is_released_later_with_the_original_bytes(self) -> None:
+        stored = self.json_with_markdown("SYN-9", handling=RESTRICTED_CUI)
+        held = self.publish(primary_mode="original", on_policy_violation="hold")
+        self.assertEqual((held["held"], held["created"], held["primary_mode"]), (1, 0, "original"))
+        self.assertEqual(self.facts(stored), [])
+        self.profiles["alpha"] = _profile("restricted", True, ("CUI//SP-SYN",))
+        self._write_profiles()
+        released = self.publish(
+            primary_mode="original",
+            on_policy_violation="hold",
+            target_floor=HandlingFloor("restricted", True, ("CUI//SP-SYN",)),
+        )
+        self.assertEqual((released["created"], released["held"], released["holds_released"]), (1, 0, 1))
         self.assertEqual(self.node_hash(stored), _sha(JSON_BYTES))
 
     def test_dry_run_in_original_mode_writes_nothing_and_moves_no_cursor(self) -> None:
