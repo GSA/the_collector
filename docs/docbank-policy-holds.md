@@ -38,7 +38,8 @@ For each held item the run re-evaluates the held receipt against the floors you 
 - **Still prohibited**: the record stays, with its first-held time; nothing is written (`held`, `held_reasons`).
 - **A newer event of the same item arrives**: the newer event wins. An allowed newer revision publishes and the hold is
   dropped (`holds_superseded`); the held older revision never reaches the vault. A prohibited newer revision replaces the
-  record. Until then an older event is never published ahead of a newer held one, so there is no stale publication or
+  record. A newer revision that publishes nothing (partial scan, unretained data) also ends the hold: the held older
+  revision is obsolete and is never published later, even when the floor is widened. Until then an older event is never published ahead of a newer held one, so there is no stale publication or
   rollback; one item stays one node, revised in event order.
 - A refusal-mode run still refuses a window that has a prohibited receipt, but it also reconsiders and releases holds
   that the floors now permit.

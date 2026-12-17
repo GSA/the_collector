@@ -759,8 +759,9 @@ def _publish_locked(
     candidates = dict(latest)
     if not replay:  # held items are reconsidered on every run, with or without new events
         by_seq = {event["seq"]: event for event in events}
-        for key, record in holds.items():
-            candidates.setdefault(key, by_seq[record["seq"]])
+        for key in holds:
+            # The item's newest event, so an older held receipt is never published once a later revision was observed.
+            candidates.setdefault(key, by_seq[item_events[key][-1][0]])
     report = Report()
     planned: list[tuple[Mapping[str, Any], list[FileSpec]]] = []
     refused: list[str] = []
@@ -783,8 +784,10 @@ def _publish_locked(
             _count_held(report, record["reasons"])  # an older event waits behind the item's newer held event
             continue
         outcome = classify(event)
-        if isinstance(outcome, str):  # nothing to publish; a hold for the item stays pending, never published stale
+        if isinstance(outcome, str):  # this event publishes nothing (partial, unretained, no files)
             setattr(report, outcome, getattr(report, outcome) + 1)
+            if record is not None and record["seq"] < event["seq"]:
+                cleared[key] = ("", "holds_superseded")  # a newer revision was observed: the held one is obsolete
             continue
         receipt, specs = outcome
         if policy_mode == "hold":

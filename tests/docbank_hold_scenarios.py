@@ -209,6 +209,19 @@ class HoldScenarios:
         self.hold(client, target_floor=OPEN_FLOOR)
         self.assertEqual(client.writes, [])  # the superseded hold cannot publish its stale revision later
 
+    def test_a_newer_skipped_revision_supersedes_the_hold_and_the_old_one_is_never_published(self) -> None:
+        self.open_profile()
+        held = self.prohibited("SYN-1", "1", b"controlled\n")
+        self.hold(target_floor=INTERNAL_FLOOR)
+        self.doc("SYN-1", "2", b"partial scan\n", completeness="partial")
+        client = self.client()
+        result = self.hold(client, target_floor=INTERNAL_FLOOR)
+        self.assertEqual((result["skipped_partial"], result["holds_superseded"], result["acked_seq"]), (1, 1, 2))
+        self.assertEqual(self.holds(), {})
+        later = self.hold(client, target_floor=OPEN_FLOOR)  # widened floor, empty feed
+        self.assertEqual((later.get("created", 0), later.get("held", 0), client.writes), (0, 0, []))
+        self.assertFalse(self.uploaded(held))  # revision 1 is obsolete once revision 2 was observed
+
     def test_a_newer_prohibited_revision_moves_the_hold_forward(self) -> None:
         self.open_profile()
         self.prohibited("SYN-1", "1", b"controlled one\n")
