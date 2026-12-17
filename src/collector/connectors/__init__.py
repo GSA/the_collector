@@ -6,9 +6,12 @@ import json
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
+
+from collector.bucket import assert_safe_storage_path
 
 HttpOpener = Callable[[urllib.request.Request, int], bytes]
 
@@ -144,3 +147,39 @@ def select_unretained[Item, Hit, Cursor](
             break
         seen_cursors.add(cursor)
     return items, hits
+
+
+def dedupe_nonempty_ids(values: Iterable[Any]) -> list[str]:
+    """Strip, discard blanks, and deduplicate string identifiers while preserving order."""
+    return list(dict.fromkeys(cleaned for raw in values if (cleaned := str(raw).strip())))
+
+
+def finalize_scan_result(
+    base_metadata: Mapping[str, Any],
+    *,
+    include_attachments: bool = True,
+    errors: Sequence[str] = (),
+) -> tuple[str, dict[str, Any]]:
+    """Compute `(scan_completeness, metadata)` with standard attachment-skip and error fields."""
+    metadata = dict(base_metadata)
+    if not include_attachments:
+        metadata["attachments_skipped"] = True
+    if errors:
+        metadata["errors"] = list(errors)
+    return ("partial" if errors else "complete"), metadata
+
+
+def iter_local_source_files(
+    source_path: Path | str,
+    *,
+    glob_pattern: str,
+    recursive: bool,
+    error_cls: type[Exception],
+) -> tuple[Path, list[Path]]:
+    """Validate `source_path` and return `(root_dir, files)` for a single file or matching directory tree."""
+    target = assert_safe_storage_path(source_path, error_cls=error_cls)
+    if not target.is_dir():
+        return target.parent, [target]
+    candidates = target.rglob(glob_pattern) if recursive else target.glob(glob_pattern)
+    return target, sorted(p for p in candidates if p.is_file() and not p.is_symlink())
+

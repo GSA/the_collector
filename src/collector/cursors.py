@@ -360,6 +360,60 @@ class CursorStore:
         self._write_all(cursors, updated_at=updated_at or cursor.last_run_at)
         return cursor
 
+    @staticmethod
+    def _resolve_batch_advancement(
+        existing: ScopeCursor | None,
+        *,
+        has_partial: bool,
+        observed_versions: Iterable[str | int | float | dt.datetime | None],
+        page_cursor: str | None,
+        history_id: str | None,
+        page_token: str | None,
+    ) -> tuple[str | None, str | None, str | None, str | None, str]:
+        prev_wm = existing.watermark_updated_at if existing else None
+        prev_cursor = existing.page_cursor if existing else None
+        prev_history = existing.history_id if existing else None
+        prev_token = existing.page_token if existing else None
+        if has_partial:
+            return prev_wm, prev_cursor, prev_history, prev_token, "partial"
+
+        candidates = [
+            dt_val
+            for val in (prev_wm, *observed_versions)
+            if (dt_val := parse_upstream_timestamp(val)) is not None
+        ]
+        new_wm = max(candidates).strftime("%Y-%m-%dT%H:%M:%SZ") if candidates else prev_wm
+        return (
+            new_wm,
+            page_cursor if page_cursor is not None else prev_cursor,
+            history_id if history_id is not None else prev_history,
+            page_token if page_token is not None else prev_token,
+            "ok",
+        )
+
+    @staticmethod
+    def _merge_seen_ids(
+        existing: ScopeCursor | None,
+        *,
+        seen_ids: Iterable[str],
+        receipts_list: list[StoredReceipt],
+        has_partial: bool,
+        max_seen_ids: int,
+    ) -> list[str]:
+        merged: list[str] = list(existing.seen_ids if existing else ())
+        new_ids = list(seen_ids)
+        if not has_partial:
+            new_ids.extend(
+                str(item.receipt["origin"]["upstream_id"])
+                for item in receipts_list
+                if item.receipt.get("scan_completeness") == "complete"
+            )
+        for raw_id in new_ids:
+            cleaned = str(raw_id).strip()
+            if cleaned and cleaned not in merged:
+                merged.append(cleaned)
+        return merged[-max_seen_ids:] if len(merged) > max_seen_ids else merged
+
     def commit_batch(
         self,
         connector: str,
@@ -388,58 +442,27 @@ class CursorStore:
         receipts_list = list(stored_receipts)
         created_count = sum(1 for r in receipts_list if r.created)
         has_partial = any(r.receipt.get("scan_completeness") != "complete" for r in receipts_list)
-
-        candidate_timestamps: list[dt.datetime] = []
-        if existing and existing.watermark_updated_at:
-            prev_dt = parse_upstream_timestamp(existing.watermark_updated_at)
-            if prev_dt is not None:
-                candidate_timestamps.append(prev_dt)
-
-        if not has_partial:
-            for val in observed_versions:
-                dt_val = parse_upstream_timestamp(val)
-                if dt_val is not None:
-                    candidate_timestamps.append(dt_val)
-
-        if has_partial:
-            new_watermark = existing.watermark_updated_at if existing else None
-            new_page_cursor = existing.page_cursor if existing else None
-            new_history_id = existing.history_id if existing else None
-            new_page_token = existing.page_token if existing else None
-            status = "partial"
-        else:
-            if candidate_timestamps:
-                new_watermark = max(candidate_timestamps).strftime("%Y-%m-%dT%H:%M:%SZ")
-            else:
-                new_watermark = existing.watermark_updated_at if existing else None
-            new_page_cursor = page_cursor if page_cursor is not None else (existing.page_cursor if existing else None)
-            new_history_id = history_id if history_id is not None else (existing.history_id if existing else None)
-            new_page_token = page_token if page_token is not None else (existing.page_token if existing else None)
-            status = "ok"
-
-        merged_seen: list[str] = list(existing.seen_ids if existing else ())
-        for sid in seen_ids:
-            cleaned = str(sid).strip()
-            if cleaned and cleaned not in merged_seen:
-                merged_seen.append(cleaned)
-        if not has_partial:
-            for item in receipts_list:
-                if item.receipt.get("scan_completeness") == "complete":
-                    uid = str(item.receipt["origin"]["upstream_id"]).strip()
-                    if uid and uid not in merged_seen:
-                        merged_seen.append(uid)
-        if len(merged_seen) > max_seen_ids:
-            merged_seen = merged_seen[-max_seen_ids:]
-
-        merged_meta = dict(existing.metadata if existing else {})
-        if metadata:
-            merged_meta.update(metadata)
-
+        new_wm, new_page_cursor, new_history_id, new_page_token, status = self._resolve_batch_advancement(
+            existing,
+            has_partial=has_partial,
+            observed_versions=observed_versions,
+            page_cursor=page_cursor,
+            history_id=history_id,
+            page_token=page_token,
+        )
+        merged_seen = self._merge_seen_ids(
+            existing,
+            seen_ids=seen_ids,
+            receipts_list=receipts_list,
+            has_partial=has_partial,
+            max_seen_ids=max_seen_ids,
+        )
+        merged_meta = {**(existing.metadata if existing else {}), **(metadata or {})}
         updated_cursor = ScopeCursor(
             profile=profile,
             connector=connector,
             scope_key=scope_key,
-            watermark_updated_at=new_watermark,
+            watermark_updated_at=new_wm,
             last_run_at=run_ts,
             overlap_seconds=overlap_seconds,
             page_cursor=new_page_cursor,
@@ -512,6 +535,58 @@ def _extract_ticket_comment_ids(bucket: CollectorBucket, receipt: Mapping[str, A
     return None
 
 
+def _ordered_candidate_receipt_ids(entry: Mapping[str, Any]) -> list[str]:
+    candidate_ids: list[str] = []
+    latest_id = entry.get("latest_receipt_id")
+    if isinstance(latest_id, str) and latest_id:
+        candidate_ids.append(latest_id)
+    for hist in reversed(entry.get("history") or []):
+        if isinstance(hist, Mapping):
+            rid = hist.get("receipt_id")
+            if isinstance(rid, str) and rid and rid not in candidate_ids:
+                candidate_ids.append(rid)
+    return candidate_ids
+
+
+def _receipt_matches_preflight(
+    bucket: CollectorBucket,
+    receipt: Mapping[str, Any],
+    *,
+    upstream_version: str | None,
+    expected_artifact_sha256: str | None,
+    require_attachments_collected: bool,
+    explicit_cui: bool,
+    req_markings: set[str],
+    source_scope: str | None,
+    expected_att_sorted: list[str] | None,
+    expected_comm_list: list[str] | None,
+) -> bool:
+    if receipt.get("scan_completeness") != "complete":
+        return False
+    if require_attachments_collected and receipt.get("metadata", {}).get("attachments_skipped"):
+        return False
+    if upstream_version is not None and receipt["origin"].get("upstream_version") != str(upstream_version):
+        return False
+    if expected_artifact_sha256 is not None and receipt["artifact"].get("sha256") != expected_artifact_sha256:
+        return False
+    handling = receipt["handling"]
+    if explicit_cui and not handling.get("cui"):
+        return False
+    if req_markings and not req_markings.issubset(set(handling.get("markings") or [])):
+        return False
+    if source_scope is not None:
+        stored_scope = str(handling.get("source_scope") or "restricted")
+        if SOURCE_SCOPE_RANK.get(stored_scope, 0) < SOURCE_SCOPE_RANK.get(source_scope, 0):
+            return False
+    if expected_att_sorted is not None:
+        actual_att_sorted = sorted(str(a.get("attachment_id") or "") for a in receipt.get("attachments") or [])
+        if actual_att_sorted != expected_att_sorted:
+            return False
+    if expected_comm_list is not None:
+        return _extract_ticket_comment_ids(bucket, receipt) == expected_comm_list
+    return True
+
+
 def preflight_upstream_version(
     bucket: CollectorBucket,
     *,
@@ -545,64 +620,40 @@ def preflight_upstream_version(
             "upstream_id": str(upstream_id),
         }
     )
-    index_path = bucket.upstream_index_dir / f"{key}.json"
-    if not index_path.exists():
-        return None
-    assert_safe_storage_path(index_path)
     try:
-        entry = json.loads(index_path.read_text(encoding="utf-8"))
+        entry = bucket.get_upstream_index(key)
     except (OSError, json.JSONDecodeError):
         return None
+    if entry is None:
+        return None
 
-    candidate_ids: list[str] = []
     latest_id = entry.get("latest_receipt_id")
-    if isinstance(latest_id, str) and latest_id:
-        candidate_ids.append(latest_id)
-    for hist in reversed(entry.get("history") or []):
-        if isinstance(hist, Mapping):
-            rid = hist.get("receipt_id")
-            if isinstance(rid, str) and rid and rid not in candidate_ids:
-                candidate_ids.append(rid)
-
     req_markings = {str(m).strip() for m in explicit_markings if str(m).strip()}
     expected_att_sorted = (
         sorted(str(a) for a in expected_attachment_ids) if expected_attachment_ids is not None else None
     )
     expected_comm_list = [str(c) for c in expected_comment_ids] if expected_comment_ids is not None else None
 
-    for rid in candidate_ids:
+    for rid in _ordered_candidate_receipt_ids(entry):
         try:
             receipt = bucket.get_receipt(rid)
         except BucketError:
             continue
-        if receipt.get("scan_completeness") != "complete":
+        if not _receipt_matches_preflight(
+            bucket,
+            receipt,
+            upstream_version=upstream_version,
+            expected_artifact_sha256=expected_artifact_sha256,
+            require_attachments_collected=require_attachments_collected,
+            explicit_cui=explicit_cui,
+            req_markings=req_markings,
+            source_scope=source_scope,
+            expected_att_sorted=expected_att_sorted,
+            expected_comm_list=expected_comm_list,
+        ):
             continue
-        if require_attachments_collected and receipt.get("metadata", {}).get("attachments_skipped"):
-            continue
-        if upstream_version is not None and receipt["origin"].get("upstream_version") != str(upstream_version):
-            continue
-        if expected_artifact_sha256 is not None and receipt["artifact"].get("sha256") != expected_artifact_sha256:
-            continue
-        if explicit_cui and not receipt["handling"].get("cui"):
-            continue
-        if req_markings and not req_markings.issubset(set(receipt["handling"].get("markings") or [])):
-            continue
-        if source_scope is not None:
-            stored_scope = str(receipt["handling"].get("source_scope") or "restricted")
-            if SOURCE_SCOPE_RANK.get(stored_scope, 0) < SOURCE_SCOPE_RANK.get(source_scope, 0):
-                continue
-        if expected_att_sorted is not None:
-            actual_att_sorted = sorted(str(a.get("attachment_id") or "") for a in receipt.get("attachments") or [])
-            if actual_att_sorted != expected_att_sorted:
-                continue
-        if expected_comm_list is not None:
-            actual_comm_list = _extract_ticket_comment_ids(bucket, receipt)
-            if actual_comm_list is None or actual_comm_list != expected_comm_list:
-                continue
-
         if rid != latest_id:
-            bucket._update_upstream_index(receipt)
-        receipt_path = bucket.receipts_dir / f"{rid}.json"
-        return StoredReceipt(receipt=receipt, receipt_path=receipt_path, created=False)
+            bucket.sync_upstream_index(receipt)
+        return StoredReceipt(receipt=receipt, receipt_path=bucket.receipts_dir / f"{rid}.json", created=False)
 
     return None

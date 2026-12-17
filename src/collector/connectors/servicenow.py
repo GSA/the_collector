@@ -27,7 +27,13 @@ from collector.bucket import (
     canonical_json_bytes,
     write_private_bytes,
 )
-from collector.connectors import ConnectorError, HttpResponse, ResponseOpener, default_http_response_opener
+from collector.connectors import (
+    ConnectorError,
+    HttpResponse,
+    ResponseOpener,
+    dedupe_nonempty_ids,
+    default_http_response_opener,
+)
 from collector.constants import (
     DEFAULT_OVERLAP_SECONDS,
     SERVICENOW_API_PATH,
@@ -601,22 +607,29 @@ class ServiceNowClient:
         ordered = sorted(results.values(), key=lambda r: (_scalar(r["sys_updated_on"]), _scalar(r["sys_id"])))
         visible = len(results)
         if limit is not None:
-            counted, cut = 0, len(ordered)
-            for index, row in enumerate(ordered):
-                if not (is_known and is_known(row)):
-                    counted += 1
-                    if counted == limit:
-                        cut = index + 1
-                        break
-            ordered = ordered[:cut]
-        envelope: dict[str, Any] = {
-            "acl_check": "x-total-count",
-            "expected_count": state.expected_total,
-            "visible_count": visible,
-            "truncated": truncated,
-            "rate_limited": state.rate_limited,
-            "final_page_size": state.page_size,
+            ordered = self._truncate_unretained(ordered, limit=limit, is_known=is_known)
+        return {
+            "rows": ordered,
+            "envelope": self._build_scan_envelope(state, visible=visible, truncated=truncated),
         }
+
+    @staticmethod
+    def _truncate_unretained(
+        ordered: list[dict[str, Any]],
+        *,
+        limit: int,
+        is_known: Callable[[Mapping[str, Any]], bool] | None,
+    ) -> list[dict[str, Any]]:
+        counted = 0
+        for index, row in enumerate(ordered):
+            if not (is_known and is_known(row)):
+                counted += 1
+                if counted == limit:
+                    return ordered[: index + 1]
+        return ordered
+
+    @staticmethod
+    def _build_scan_envelope(state: _ScanState, *, visible: int, truncated: bool) -> dict[str, Any]:
         reason: str | None = None
         if state.expected_total is None:
             reason = "total_count_unavailable: cannot confirm that no rows were hidden by ACLs"
@@ -625,10 +638,18 @@ class ServiceNowClient:
                 f"acl_row_drop_suspected: {state.expected_total - visible} of {state.expected_total} "
                 "matching rows were not visible to the account"
             )
-        envelope["complete"] = reason is None
+        envelope: dict[str, Any] = {
+            "acl_check": "x-total-count",
+            "expected_count": state.expected_total,
+            "visible_count": visible,
+            "truncated": truncated,
+            "rate_limited": state.rate_limited,
+            "final_page_size": state.page_size,
+            "complete": reason is None,
+        }
         if reason is not None:
             envelope["reason"] = reason
-        return {"rows": ordered, "envelope": envelope}
+        return envelope
 
     def search(
         self,
@@ -677,6 +698,37 @@ class ServiceNowClient:
             return None, f"attachment {att_id}: integrity check failed (SHA-256 mismatch)"
         return data, None
 
+    def _ingest_child_rows(
+        self,
+        child: str,
+        rows: Sequence[Mapping[str, Any]],
+        payload: dict[str, Any],
+        attachments: list[AttachmentInput],
+        errors: list[str],
+    ) -> dict[str, Any] | None:
+        if child == "sys_journal_field":
+            projected = [{k: _scalar(r.get(k)) for k in JOURNAL_FIELDS} for r in rows]
+            payload["journals"] = sorted(projected, key=lambda r: (r["sys_created_on"], r["sys_id"]))
+            return None
+        if child == "sysapproval_approver":
+            payload["approvals"] = [{k: _scalar(r.get(k)) for k in APPROVAL_FIELDS} for r in rows]
+            return None
+
+        att_status: dict[str, Any] | None = None
+        for att_row in rows:
+            entry = {k: _scalar(att_row.get(k)) for k in ATTACHMENT_FIELDS}
+            data, reason = self._download_attachment(att_row)
+            if data is None:
+                att_status = {"status": "incomplete", "reason": str(reason)}
+                errors.append(f"{child}: {reason}")
+                continue
+            entry.update(sha256=hashlib.sha256(data).hexdigest(), byte_length=len(data))
+            payload["attachments"].append(entry)
+            name = sanitize_filename(_scalar(att_row.get("file_name")), fallback=f"att-{entry['sys_id']}.bin")
+            mime = _scalar(att_row.get("content_type")) or guess_mime(name)
+            attachments.append(AttachmentInput(attachment_id=entry["sys_id"], filename=name, data=data, mime=mime))
+        return att_status
+
     def _fetch_children(
         self, table: str, row: Mapping[str, Any], child_tables: Sequence[str], page_size: int
     ) -> tuple[dict[str, Any], list[AttachmentInput], list[str]]:
@@ -693,31 +745,11 @@ class ServiceNowClient:
             status: dict[str, Any] = {"status": "complete"}
             try:
                 scanned = self._scan_scope(child, self._child_scope(child, table, sys_id), page_size=page_size)
-                rows = scanned["rows"]
                 if not scanned["envelope"]["complete"]:
                     status = {"status": "incomplete", "reason": str(scanned["envelope"]["reason"])}
-                if child == "sys_journal_field":
-                    projected = [{k: _scalar(r.get(k)) for k in JOURNAL_FIELDS} for r in rows]
-                    payload["journals"] = sorted(projected, key=lambda r: (r["sys_created_on"], r["sys_id"]))
-                elif child == "sysapproval_approver":
-                    payload["approvals"] = [{k: _scalar(r.get(k)) for k in APPROVAL_FIELDS} for r in rows]
-                else:
-                    for att_row in rows:
-                        entry = {k: _scalar(att_row.get(k)) for k in ATTACHMENT_FIELDS}
-                        data, reason = self._download_attachment(att_row)
-                        if data is None:
-                            status = {"status": "incomplete", "reason": str(reason)}
-                            errors.append(f"{child}: {reason}")
-                            continue
-                        entry.update(sha256=hashlib.sha256(data).hexdigest(), byte_length=len(data))
-                        payload["attachments"].append(entry)
-                        name = sanitize_filename(
-                            _scalar(att_row.get("file_name")), fallback=f"att-{entry['sys_id']}.bin"
-                        )
-                        mime = _scalar(att_row.get("content_type")) or guess_mime(name)
-                        attachments.append(
-                            AttachmentInput(attachment_id=entry["sys_id"], filename=name, data=data, mime=mime)
-                        )
+                att_status = self._ingest_child_rows(child, scanned["rows"], payload, attachments, errors)
+                if att_status is not None:
+                    status = att_status
             except ServiceNowError as exc:
                 denied = exc.status in {401, 403}
                 status = {"status": "denied" if denied else "failed", "reason": str(exc)}
@@ -774,6 +806,59 @@ class ServiceNowClient:
         """Collect one table into the bucket; see `collect_table_report` for the arguments."""
         return self.collect_table_report(bucket, table, **kwargs).stored
 
+    def _load_report_rows(
+        self,
+        *,
+        table: str,
+        wanted: list[str],
+        query: str | None,
+        allow_tables: Sequence[str] | None,
+        include_drafts: bool,
+        classes: tuple[str, ...],
+        scope_query: str,
+        since: str | None,
+        limit: int | None,
+        page_size: int,
+        children: Sequence[str],
+        is_known: Callable[[Mapping[str, Any]], bool],
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        if wanted:
+            rows = [
+                self.get_record(
+                    table,
+                    s,
+                    query=query,
+                    allow_tables=allow_tables,
+                    include_drafts=include_drafts,
+                    cmdb_classes=classes,
+                )
+                for s in wanted
+            ]
+            return rows, {"acl_check": "direct-get", "complete": True, "visible_count": len(rows)}
+
+        scanned = self._scan_scope(
+            table,
+            scope_query,
+            since=since,
+            limit=limit,
+            page_size=page_size,
+            is_known=is_known,
+        )
+        rows, envelope = scanned["rows"], dict(scanned["envelope"])
+        if children and since is not None:
+            extra_rows, problems = self._changed_parent_rows(
+                table,
+                scope_query,
+                children,
+                since=since,
+                exclude={_scalar(r["sys_id"]) for r in rows},
+                page_size=page_size,
+            )
+            rows = sorted([*rows, *extra_rows], key=lambda r: (_scalar(r["sys_updated_on"]), _scalar(r["sys_id"])))
+            if problems:
+                envelope.update(complete=False, reason="; ".join(problems))
+        return rows, envelope
+
     def collect_table_report(
         self,
         bucket: CollectorBucket,
@@ -800,7 +885,7 @@ class ServiceNowClient:
         requested_children = self._check_children(tuple(child_tables), allow_tables)
         children = requested_children if table in SERVICENOW_TICKET_TABLES else ()
         classes = validate_cmdb_classes(cmdb_classes) if table in SERVICENOW_CMDB_TABLES else ()
-        wanted = list(dict.fromkeys(s.strip() for s in sys_ids if s.strip()))
+        wanted = dedupe_nonempty_ids(sys_ids)
         markings = list(explicit_markings)
         use_incremental = bool(incremental and not full_rescan and not wanted)
         store = cursor_store or CursorStore(bucket)
@@ -823,59 +908,33 @@ class ServiceNowClient:
                 source_scope=source_scope,
             )
 
-        since: str | None = None
-        if wanted:
-            rows = [
-                self.get_record(
-                    table,
-                    s,
-                    query=query,
-                    allow_tables=allow_tables,
-                    include_drafts=include_drafts,
-                    cmdb_classes=classes,
-                )
-                for s in wanted
-            ]
-            envelope: dict[str, Any] = {"acl_check": "direct-get", "complete": True, "visible_count": len(rows)}
-        else:
-            prior = store.get_cursor(SERVICENOW_CONNECTOR, scope_key, profile=profile) if use_incremental else None
-            since = (
-                format_servicenow_watermark(prior.watermark_updated_at, overlap_seconds=overlap_seconds)
-                if prior is not None and prior.watermark_updated_at
-                else None
-            )
-            scanned = self._scan_scope(
-                table,
-                scope_query,
-                since=since,
-                limit=limit,
-                page_size=page_size,
-                is_known=lambda row: known(row) is not None,
-            )
-            rows, envelope = scanned["rows"], dict(scanned["envelope"])
-            if children and since is not None:
-                extra_rows, problems = self._changed_parent_rows(
-                    table,
-                    scope_query,
-                    children,
-                    since=since,
-                    exclude={_scalar(r["sys_id"]) for r in rows},
-                    page_size=page_size,
-                )
-                rows = sorted(
-                    [*rows, *extra_rows], key=lambda r: (_scalar(r["sys_updated_on"]), _scalar(r["sys_id"]))
-                )
-                if problems:
-                    envelope.update(complete=False, reason="; ".join(problems))
+        prior = store.get_cursor(SERVICENOW_CONNECTOR, scope_key, profile=profile) if use_incremental else None
+        since = (
+            format_servicenow_watermark(prior.watermark_updated_at, overlap_seconds=overlap_seconds)
+            if prior is not None and prior.watermark_updated_at
+            else None
+        )
+        rows, envelope = self._load_report_rows(
+            table=table,
+            wanted=wanted,
+            query=query,
+            allow_tables=allow_tables,
+            include_drafts=include_drafts,
+            classes=classes,
+            scope_query=scope_query,
+            since=since,
+            limit=limit,
+            page_size=page_size,
+            children=children,
+            is_known=lambda row: known(row) is not None,
+        )
 
         completeness = "complete" if envelope["complete"] else "partial"
         stored: list[StoredReceipt] = []
         for row in rows:
-            if completeness == "complete" and not children:
-                hit = known(row)
-                if hit is not None:
-                    stored.append(hit)
-                    continue
+            if completeness == "complete" and not children and (hit := known(row)) is not None:
+                stored.append(hit)
+                continue
             stored.append(
                 self._record_row(
                     bucket,
@@ -956,6 +1015,52 @@ class ServiceNowClient:
             {"upstream_id": i, "receipt_id": latest[i]} for i in sorted(unobserved) if i in latest
         ]
 
+    def _build_row_renditions_and_handling(
+        self,
+        table: str,
+        row: dict[str, Any],
+        normalized: dict[str, Any],
+        *,
+        stem: str,
+        journal_text: str,
+        explicit_cui: bool,
+        explicit_markings: list[str],
+        source_scope: str,
+    ) -> tuple[list[RenditionInput], dict[str, Any]]:
+        renditions = [
+            RenditionInput(
+                role="structured-record",
+                data=canonical_json_bytes(normalized),
+                filename=f"{stem}.record.json",
+                mime="application/json",
+            )
+        ]
+        if table == "kb_knowledge":
+            markdown = record_to_markdown(table, row, instance=self.base_url).encode("utf-8")
+            renditions.append(
+                RenditionInput(role="markdown", data=markdown, filename=f"{stem}.md", mime="text/markdown")
+            )
+            handling = detect_handling(
+                markdown,
+                mime="text/markdown",
+                explicit_cui=explicit_cui,
+                explicit_markings=explicit_markings,
+                source_scope=source_scope,
+            )
+            return renditions, handling
+
+        prose = f"{normalized['fields'].get('short_description', '')}\n\n{_scalar(row.get('description'))}\n"
+        if journal_text:
+            prose += f"{journal_text}\n"
+        handling = detect_handling(
+            prose.encode("utf-8"),
+            mime="text/plain",
+            explicit_cui=explicit_cui,
+            explicit_markings=explicit_markings,
+            source_scope=source_scope,
+        )
+        return renditions, handling
+
     def _record_row(
         self,
         bucket: CollectorBucket,
@@ -984,36 +1089,16 @@ class ServiceNowClient:
             if child_errors:
                 completeness = "partial"
         stem = f"{table}-{sys_id}"
-        renditions = [
-            RenditionInput(
-                role="structured-record",
-                data=canonical_json_bytes(normalized),
-                filename=f"{stem}.record.json",
-                mime="application/json",
-            )
-        ]
-        prose = f"{normalized['fields'].get('short_description', '')}\n\n{_scalar(row.get('description'))}\n"
-        prose += f"{journal_text}\n" if journal_text else ""
-        if table == "kb_knowledge":
-            markdown = record_to_markdown(table, row, instance=self.base_url).encode("utf-8")
-            renditions.append(
-                RenditionInput(role="markdown", data=markdown, filename=f"{stem}.md", mime="text/markdown")
-            )
-            handling = detect_handling(
-                markdown,
-                mime="text/markdown",
-                explicit_cui=explicit_cui,
-                explicit_markings=explicit_markings,
-                source_scope=source_scope,
-            )
-        else:
-            handling = detect_handling(
-                prose.encode("utf-8"),
-                mime="text/plain",
-                explicit_cui=explicit_cui,
-                explicit_markings=explicit_markings,
-                source_scope=source_scope,
-            )
+        renditions, handling = self._build_row_renditions_and_handling(
+            table,
+            row,
+            normalized,
+            stem=stem,
+            journal_text=journal_text,
+            explicit_cui=explicit_cui,
+            explicit_markings=explicit_markings,
+            source_scope=source_scope,
+        )
         metadata: dict[str, Any] = {
             "table": table,
             "sys_id": sys_id,
@@ -1027,9 +1112,7 @@ class ServiceNowClient:
             metadata["sys_class_name"] = _scalar(row.get("sys_class_name"))
         if child_tables:
             metadata["child_status"] = {k: v["status"] for k, v in normalized["children"]["status"].items()}
-        errors = list(child_errors)
-        if not envelope["complete"]:
-            errors.append(str(envelope.get("reason") or "incomplete visibility"))
+        errors = [*child_errors, *([str(envelope.get("reason") or "incomplete visibility")] if not envelope["complete"] else [])]
         if errors:
             metadata["errors"] = errors
         return bucket.record(
