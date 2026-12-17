@@ -829,7 +829,9 @@ def _extract_jira_snapshot(
     if security_val is None:
         security_val = _named_or_str(fields.get("security"))
 
-    description = _normalize_multiline_text(str(norm.get("description_text") or adf_to_text(fields.get("description"))).strip())
+    description = _normalize_multiline_text(
+        str(norm.get("description_text") or adf_to_text(fields.get("description"))).strip()
+    )
     acceptance = _normalize_multiline_text(str(norm.get("acceptance_criteria_text") or "").strip())
 
     standard_fields: dict[str, Any] = {

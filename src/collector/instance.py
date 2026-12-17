@@ -612,13 +612,22 @@ def _parse_profile_dirs(
     enforce_private: bool,
 ) -> tuple[Path, Path, Path]:
     bucket_dir = resolve_profile_path(
-        root, spec.get("bucket", f".local/bucket/{raw_name}"), field_name=f"{raw_name}.bucket", enforce_private=enforce_private
+        root,
+        spec.get("bucket", f".local/bucket/{raw_name}"),
+        field_name=f"{raw_name}.bucket",
+        enforce_private=enforce_private,
     )
     state_dir = resolve_profile_path(
-        root, spec.get("state_dir", f".local/state/{raw_name}"), field_name=f"{raw_name}.state_dir", enforce_private=enforce_private
+        root,
+        spec.get("state_dir", f".local/state/{raw_name}"),
+        field_name=f"{raw_name}.state_dir",
+        enforce_private=enforce_private,
     )
     outbox_dir = resolve_profile_path(
-        root, spec.get("outbox_dir", f".local/outbox/{raw_name}"), field_name=f"{raw_name}.outbox_dir", enforce_private=enforce_private
+        root,
+        spec.get("outbox_dir", f".local/outbox/{raw_name}"),
+        field_name=f"{raw_name}.outbox_dir",
+        enforce_private=enforce_private,
     )
     if (
         paths_overlap(bucket_dir, state_dir)
@@ -648,7 +657,9 @@ def _parse_jira_section(raw_name: str, spec: Mapping[str, Any]) -> tuple[tuple[s
         item_err=lambda p: f"Profile {raw_name!r} has invalid Jira project key: {p!r}",
         upper=True,
     )
-    jql_scopes = _require_str_list(raw_jira.get("jql_scopes", []), f"Profile {raw_name!r} jira.jql_scopes", nonempty=True)
+    jql_scopes = _require_str_list(
+        raw_jira.get("jql_scopes", []), f"Profile {raw_name!r} jira.jql_scopes", nonempty=True
+    )
     return projects, tuple(scope_jira_jql(q, projects) for q in jql_scopes)
 
 
@@ -660,7 +671,9 @@ def _parse_confluence_section(raw_name: str, spec: Mapping[str, Any]) -> tuple[t
         list_label=f"Profile {raw_name!r} confluence.allow_spaces",
         item_err=lambda s: f"Profile {raw_name!r} has invalid Confluence space key: {s!r}",
     )
-    cql_scopes = _require_str_list(raw_conf.get("cql_scopes", []), f"Profile {raw_name!r} confluence.cql_scopes", nonempty=True)
+    cql_scopes = _require_str_list(
+        raw_conf.get("cql_scopes", []), f"Profile {raw_name!r} confluence.cql_scopes", nonempty=True
+    )
     return spaces, tuple(scope_confluence_cql(q, spaces) for q in cql_scopes)
 
 
@@ -670,7 +683,9 @@ def _parse_path_list(root: Path, raw_paths: Any, *, list_err: str, field_name: s
     return tuple(resolve_profile_path(root, p, field_name=field_name, enforce_private=False) for p in raw_paths)
 
 
-def _parse_email_section(root: Path, raw_name: str, spec: Mapping[str, Any]) -> tuple[tuple[str, ...], tuple[Path, ...]]:
+def _parse_email_section(
+    root: Path, raw_name: str, spec: Mapping[str, Any]
+) -> tuple[tuple[str, ...], tuple[Path, ...]]:
     raw_email = _optional_section(spec, "email", raw_name)
     queries = _require_str_list(raw_email.get("queries", []), f"Profile {raw_name!r} email.queries", nonempty=True)
     eml_paths = _parse_path_list(
@@ -797,7 +812,9 @@ def _parse_consumers_section(
             raise ConfigError(f"Consumer {cname!r} in profile {raw_name!r} must be an object")
         kind = cspec.get("kind")
         if kind not in CONSUMER_KINDS:
-            raise ConfigError(f"Consumer {cname!r} in profile {raw_name!r} kind must be one of {sorted(CONSUMER_KINDS)}")
+            raise ConfigError(
+                f"Consumer {cname!r} in profile {raw_name!r} kind must be one of {sorted(CONSUMER_KINDS)}"
+            )
         c_out = resolve_profile_path(
             root,
             cspec.get("out_dir", f".local/outbox/{raw_name}/{cname}"),
