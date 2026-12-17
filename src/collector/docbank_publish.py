@@ -26,16 +26,24 @@ from collector.bucket import (
     canonical_json_bytes,
     receipt_is_retained,
     receipt_upstream_key,
+    utc_now_iso,
     write_private_bytes,
 )
 from collector.changes import ack_consumer, load_consumer_state, read_all_changes, validate_consumer_name
 from collector.constants import (
+    DOCBANK_DEFAULT_POLICY_MODE,
+    DOCBANK_HOLD_REASONS,
+    DOCBANK_HOLDS_DIRNAME,
+    DOCBANK_HOLDS_SCHEMA,
     DOCBANK_MAX_PROVENANCE_BYTES,
+    DOCBANK_POLICY_MODES,
     DOCBANK_PARENT_PATH_RE,
     DOCBANK_SOURCE_KIND,
     DOCBANK_STATE_CHECKPOINT_WRITES,
     DOCBANK_STATE_DIRNAME,
     DOCBANK_STATE_SCHEMA,
+    SOURCE_SCOPE_RANK,
+    UTC_ISO_RE,
 )
 from collector.docbank_client import DocbankClient, DocbankError, DocbankTransportError, Node, safe_mime
 from collector.evidence_batch import assert_bucket_matches_profile, floor_violations, resolve_window
@@ -78,6 +86,11 @@ class Report:
     skipped_no_files: int = 0
     skipped_trashed: int = 0
     skipped_older: int = 0
+    held: int = 0
+    held_reasons: dict[str, int] = field(default_factory=dict)
+    holds_released: int = 0
+    holds_superseded: int = 0
+    holds_outstanding: int = 0
     blocked: list[dict[str, str]] = field(default_factory=list)
     actions: list[dict[str, str]] = field(default_factory=list)
 
@@ -129,6 +142,82 @@ def load_publish_state(bucket: CollectorBucket, consumer: str) -> dict[str, Any]
 
 def save_publish_state(bucket: CollectorBucket, consumer: str, state: Mapping[str, Any]) -> None:
     write_private_bytes(_state_path(bucket, consumer), canonical_json_bytes(dict(state)))
+
+
+# -- durable policy holds (docs/docbank-policy-holds.md) ----------------------------------------------------------
+def _holds_path(bucket: CollectorBucket, consumer: str) -> Path:
+    directory = assert_safe_storage_path(bucket.root / "state" / DOCBANK_HOLDS_DIRNAME)
+    return assert_safe_storage_path(directory / f"{validate_consumer_name(consumer)}.json")
+
+
+def policy_reasons(owner: str, floor: HandlingFloor, handling: Mapping[str, Any]) -> list[str]:
+    """Reason codes (`<owner>-source-scope|cui|markings`) for how `handling` exceeds `floor`; carries no values.
+
+    Mirrors `floor_violations`, which words the same comparisons for the refuse-mode error.
+    """
+    codes: list[str] = []
+    if SOURCE_SCOPE_RANK[handling["source_scope"]] > SOURCE_SCOPE_RANK[floor.source_scope]:
+        codes.append(f"{owner}-source-scope")
+    if handling["cui"] and not floor.cui:
+        codes.append(f"{owner}-cui")
+    if set(handling["markings"]) - set(floor.markings):
+        codes.append(f"{owner}-markings")
+    return codes
+
+
+def load_holds(bucket: CollectorBucket, consumer: str, events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Read the consumer's hold records (upstream key -> {seq, receipt_id, reasons, held_at}); fail closed if invalid.
+
+    Every record must name a change event of the same item and receipt, so a record never points at history the
+    feed does not hold.
+    """
+    path = _holds_path(bucket, consumer)
+    if not os.path.lexists(path):
+        return {}
+    if path.is_symlink() or not path.is_file():
+        raise PublishError(f"Refusing non-regular hold state file: {path}")
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise PublishError(f"Corrupt hold state {path}: {exc}") from exc
+    if (
+        not isinstance(loaded, dict)
+        or set(loaded) != {"schema", "consumer", "items"}
+        or loaded["schema"] != DOCBANK_HOLDS_SCHEMA
+        or loaded["consumer"] != consumer
+        or not isinstance(loaded["items"], dict)
+    ):
+        raise PublishError(f"Unsupported hold state in {path}")
+    by_seq = {event["seq"]: event for event in events}
+    for key, record in loaded["items"].items():
+        reasons = record.get("reasons") if isinstance(record, dict) else None
+        event = by_seq.get(record.get("seq")) if isinstance(record, dict) else None
+        if (
+            not isinstance(record, dict)
+            or set(record) != {"seq", "receipt_id", "reasons", "held_at"}
+            or event is None
+            or event["upstream_key"] != key
+            or event["receipt_id"] != record["receipt_id"]
+            or not isinstance(reasons, list)
+            or not reasons
+            or reasons != sorted(set(reasons))
+            or not set(reasons) <= DOCBANK_HOLD_REASONS
+            or not isinstance(record["held_at"], str)
+            or not UTC_ISO_RE.fullmatch(record["held_at"])
+        ):
+            raise PublishError(f"Invalid hold record {key!r} in {path}; refusing to continue")
+    return dict(loaded["items"])
+
+
+def save_holds(bucket: CollectorBucket, consumer: str, holds: Mapping[str, Any]) -> None:
+    payload = {"schema": DOCBANK_HOLDS_SCHEMA, "consumer": consumer, "items": dict(sorted(holds.items()))}
+    write_private_bytes(_holds_path(bucket, consumer), canonical_json_bytes(payload))
+
+
+def _count_held(report: Report, reasons: list[str]) -> None:
+    report.held += 1
+    for code in reasons:
+        report.held_reasons[code] = report.held_reasons.get(code, 0) + 1
 
 
 def normalize_parent_path(raw: str) -> str:
@@ -601,13 +690,18 @@ def publish_to_docbank(
     from_seq: int | None = None,
     to_seq: int | None = None,
     dry_run: bool = False,
+    on_policy_violation: str = DOCBANK_DEFAULT_POLICY_MODE,
 ) -> dict[str, Any]:
     """Publish the retained files of one change-feed window into a docbank vault, then acknowledge the window.
 
-    Nothing is written when a selected receipt exceeds the profile floor or the declared target floor. The window
+    With `on_policy_violation="refuse"` (the default) nothing is written when a selected receipt exceeds the profile
+    floor or the declared target floor. With `"hold"` such items are withheld and recorded durably instead
+    (docs/docbank-policy-holds.md), the rest publish, and every run reconsiders the recorded holds. The window
     is acknowledged for `consumer` only after every selected file is durable in the vault and in local state, and
     only for the default window (explicit `from_seq`/`to_seq` replays never move the cursor).
     """
+    if on_policy_violation not in DOCBANK_POLICY_MODES:
+        raise PublishError(f"--on-policy-violation must be one of {', '.join(DOCBANK_POLICY_MODES)}")
     consumer = validate_consumer_name(consumer)
     parent = normalize_parent_path(parent_path)
     assert_bucket_matches_profile(bucket, profile)
@@ -623,6 +717,7 @@ def publish_to_docbank(
             from_seq=from_seq,
             to_seq=to_seq,
             dry_run=dry_run,
+            policy_mode=on_policy_violation,
         )
 
 
@@ -637,6 +732,7 @@ def _publish_locked(
     from_seq: int | None,
     to_seq: int | None,
     dry_run: bool,
+    policy_mode: str,
 ) -> dict[str, Any]:
     """The body of one publish run. The caller holds the consumer's run lock from here to the acknowledgment."""
     shared = load_consumer_state(bucket, consumer)
@@ -644,10 +740,12 @@ def _publish_locked(
         raise PublishError(f"Consumer {consumer!r} already tracks another export; use a dedicated --consumer")
 
     events = read_all_changes(bucket)
+    holds = load_holds(bucket, consumer, events)  # invalid hold state fails closed before anything else
     max_seq = events[-1]["seq"] if events else 0
     start, end = resolve_window(bucket, consumer, from_seq, to_seq, max_seq)
+    replay = from_seq is not None or to_seq is not None
     base: dict[str, Any] = {"consumer": consumer, "profile": profile.name, "from_seq": start, "to_seq": end}
-    if start > end:
+    if start > end and (replay or not holds):
         return {**base, "published": False, "events": 0, "dry_run": dry_run, "blocked": []}
 
     latest: dict[str, dict[str, Any]] = {}
@@ -658,24 +756,65 @@ def _publish_locked(
         item_events.setdefault(event["upstream_key"], []).append((event["seq"], event["receipt_id"]))
         if start <= event["seq"] <= end:
             latest[event["upstream_key"]] = event
+    candidates = dict(latest)
+    if not replay:  # held items are reconsidered on every run, with or without new events
+        by_seq = {event["seq"]: event for event in events}
+        for key, record in holds.items():
+            candidates.setdefault(key, by_seq[record["seq"]])
     report = Report()
     planned: list[tuple[Mapping[str, Any], list[FileSpec]]] = []
     refused: list[str] = []
-    for event in latest.values():
+    kept = dict(holds)  # the hold records after this run's decisions
+    cleared: dict[str, tuple[str, str]] = {}  # upstream key -> (receipt id, report field) once its files are durable
+
+    def classify(event: Mapping[str, Any]) -> tuple[Mapping[str, Any], list[FileSpec]] | str:
         receipt = bucket.get_receipt(event["receipt_id"])
         if not receipt_is_retained(receipt):
-            report.skipped_unresolved_references += 1
-        elif receipt["scan_completeness"] != "complete":
-            report.skipped_partial += 1
-        elif not (specs := plan_files(receipt, parent, event["seq"])):
-            report.skipped_no_files += 1
+            return "skipped_unresolved_references"
+        if receipt["scan_completeness"] != "complete":
+            return "skipped_partial"
+        if not (specs := plan_files(receipt, parent, event["seq"])):
+            return "skipped_no_files"
+        return receipt, specs
+
+    for key, event in candidates.items():
+        record = holds.get(key)
+        if record is not None and record["seq"] > event["seq"]:
+            _count_held(report, record["reasons"])  # an older event waits behind the item's newer held event
+            continue
+        outcome = classify(event)
+        if isinstance(outcome, str):  # nothing to publish; a hold for the item stays pending, never published stale
+            setattr(report, outcome, getattr(report, outcome) + 1)
+            continue
+        receipt, specs = outcome
+        if policy_mode == "hold":
+            reasons = sorted(
+                {
+                    code
+                    for owner, floor in (("profile", profile.handling), ("target", target_floor))
+                    for code in policy_reasons(owner, floor, receipt["handling"])
+                }
+            )
+            if reasons:
+                same = record is not None and record["seq"] == event["seq"]
+                kept[key] = {
+                    "seq": event["seq"],
+                    "receipt_id": event["receipt_id"],
+                    "reasons": reasons,
+                    "held_at": record["held_at"] if same else utc_now_iso(),
+                }
+                _count_held(report, reasons)
+                continue
         else:
-            for owner, floor in (("profile", profile.handling), ("target vault", target_floor)):
-                refused.extend(
-                    f"{receipt['receipt_id']}: {problem}"
-                    for problem in floor_violations(floor, receipt["handling"], owner=owner)
-                )
-            planned.append((receipt, specs))
+            refused.extend(
+                f"{receipt['receipt_id']}: {problem}"
+                for owner, floor in (("profile", profile.handling), ("target vault", target_floor))
+                for problem in floor_violations(floor, receipt["handling"], owner=owner)
+            )
+        if record is not None:
+            released = record["seq"] == event["seq"]
+            cleared[key] = (event["receipt_id"], "holds_released" if released else "holds_superseded")
+        planned.append((receipt, specs))
     if refused:
         raise PublishError("Refusing to publish (nothing written): " + "; ".join(refused))
 
@@ -687,6 +826,10 @@ def _publish_locked(
             "use a new --consumer for another vault"
         )
     state["vault_id"] = vault_id
+    durable = not dry_run and not replay  # only a default-window run changes or acknowledges hold records
+    if durable and kept != holds:
+        save_holds(bucket, consumer, kept)  # before any write or the ack: no held event is passed unrecorded
+        holds = dict(kept)
     publisher = _Publisher(bucket, client, consumer, state, dry_run=dry_run, last_seq=last_seq, item_events=item_events)
     publisher.report = report
     try:
@@ -701,16 +844,25 @@ def _publish_locked(
     finally:
         publisher.checkpoint()
 
+    blocked_receipts = {row["receipt_id"] for row in report.blocked}
+    done = {key: field_name for key, (rid, field_name) in cleared.items() if rid not in blocked_receipts}
+    if durable and done:  # a hold ends only after its item is durable in the vault and in local state
+        for key, field_name in done.items():
+            kept.pop(key, None)
+            setattr(report, field_name, getattr(report, field_name) + 1)
+        save_holds(bucket, consumer, kept)
+    report.holds_outstanding = len(kept)
+
     complete = not report.blocked
     acked: int | None = None
-    if complete and not dry_run and from_seq is None and to_seq is None:
+    if complete and durable and start <= end:
         acked = ack_consumer(bucket, consumer, end)["acked_seq"]
     result = {
         **base,
         "published": complete and not dry_run,
         "dry_run": dry_run,
         "vault_id": vault_id,
-        "events": len(latest),
+        "events": len(candidates),
         **{k: v for k, v in vars(report).items() if k != "actions"},
     }
     if dry_run:
