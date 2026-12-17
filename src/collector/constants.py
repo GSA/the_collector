@@ -112,6 +112,8 @@ DOCBANK_STATE_SCHEMA = "collector.docbank-publish/v1"
 DOCBANK_STATE_DIRNAME = "docbank-publish"
 DOCBANK_SOURCE_KIND = RECEIPT_SCHEMA
 DOCBANK_DEFAULT_PARENT_PATH = "/"
+DOCBANK_PRIMARY_MODES = ("prose", "original")
+DOCBANK_DEFAULT_PRIMARY_MODE = "prose"
 # Durable policy holds (docs/docbank-policy-holds.md): `refuse` stops a window that has a prohibited receipt; `hold`
 # withholds those items, persists a minimal per-consumer record, and publishes the rest.
 DOCBANK_HOLDS_SCHEMA = "collector.docbank-holds/v1"

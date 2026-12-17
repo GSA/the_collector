@@ -54,7 +54,9 @@ from collector.constants import (
     DEFAULT_OVERLAP_SECONDS,
     DOCBANK_DEFAULT_PARENT_PATH,
     DOCBANK_DEFAULT_POLICY_MODE,
+    DOCBANK_DEFAULT_PRIMARY_MODE,
     DOCBANK_POLICY_MODES,
+    DOCBANK_PRIMARY_MODES,
     ENV_DEFAULT_BUCKET,
     ENV_DOCBANK_API_KEY_FILE,
     ENV_DOCBANK_URL,
@@ -1112,6 +1114,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     x_docbank.add_argument("--from-seq", type=int, default=None, help="First change seq (replay; never acknowledges)")
     x_docbank.add_argument("--to-seq", type=int, default=None, help="Last change seq (replay; never acknowledges)")
+    x_docbank.add_argument(
+        "--primary-mode",
+        choices=DOCBANK_PRIMARY_MODES,
+        default=DOCBANK_DEFAULT_PRIMARY_MODE,
+        help="prose (default): the Markdown/prose file; original: the retained original artifact bytes",
+    )
     x_docbank.add_argument("--dry-run", action="store_true", help="Reconcile with the vault and report; write nothing")
 
     x_ticket = x_sub.add_parser("jira-ticket", help="Export normalized Jira ticket JSON + receipt for The Engineer")
@@ -1166,6 +1174,7 @@ def _run_docbank_export(args: argparse.Namespace, profile: ProfileConfig | None)
             from_seq=args.from_seq,
             to_seq=args.to_seq,
             dry_run=args.dry_run,
+            primary_mode=args.primary_mode,
             on_policy_violation=args.on_policy_violation,
         )
     except (DocbankError, DocbankTransportError) as exc:
