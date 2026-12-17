@@ -23,6 +23,7 @@ from collector.bucket import (
     canonical_json_bytes,
     ensure_private_directory,
     federated_item_key,
+    paths_overlap,
     read_regular_file_bytes,
     receipt_is_retained,
     receipt_upstream_key,
@@ -83,14 +84,10 @@ def peers_config_path(profile: ProfileConfig) -> Path:
     return profile.instance_root / PEERS_LOCAL_TEMPLATE.format(profile=profile.name)
 
 
-def _paths_overlap(a: Path, b: Path) -> bool:
-    return a == b or a in b.parents or b in a.parents
-
-
 def check_peer_locator(root: Path, *, own_paths: tuple[Path, ...] = ()) -> None:
     """Apply the bucket safety checks (symlink, traversal, permission, Git tracking) to a peer bucket path."""
     for own in own_paths:
-        if _paths_overlap(root, own):
+        if paths_overlap(root, own):
             raise FederationError(f"Peer locator {root} overlaps this collector's own storage ({own})")
     try:
         st = root.stat(follow_symlinks=False)
@@ -149,7 +146,7 @@ def parse_peer_registry(payload: Mapping[str, Any], *, instance_root: Path, path
         except ConfigError as exc:
             raise FederationError(str(exc)) from exc
         for other in seen_paths:
-            if _paths_overlap(locator, other):
+            if paths_overlap(locator, other):
                 raise FederationError(f"Peer {name!r} locator overlaps another peer locator")
         seen_paths.append(locator)
         peers.append(PeerConfig(name=name, collector_id=cid, locator=locator, mode=str(mode)))

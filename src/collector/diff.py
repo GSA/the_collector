@@ -180,6 +180,15 @@ def _clean_trivial_set(items: Iterable[str]) -> frozenset[str]:
     return frozenset(cleaned)
 
 
+_TRIVIAL_FIELD_ATTRS: tuple[str, ...] = (
+    "jira_trivial_fields",
+    "confluence_trivial_fields",
+    "email_trivial_fields",
+    "servicenow_trivial_fields",
+    "generic_trivial_fields",
+)
+
+
 @dataclass(frozen=True)
 class DiffPolicy:
     """Configurable per-profile materiality classification policy (fail-closed on unknown fields)."""
@@ -193,11 +202,8 @@ class DiffPolicy:
     ignore_whitespace_and_macro_noise: bool = True
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "jira_trivial_fields", _clean_trivial_set(self.jira_trivial_fields))
-        object.__setattr__(self, "confluence_trivial_fields", _clean_trivial_set(self.confluence_trivial_fields))
-        object.__setattr__(self, "email_trivial_fields", _clean_trivial_set(self.email_trivial_fields))
-        object.__setattr__(self, "servicenow_trivial_fields", _clean_trivial_set(self.servicenow_trivial_fields))
-        object.__setattr__(self, "generic_trivial_fields", _clean_trivial_set(self.generic_trivial_fields))
+        for attr in _TRIVIAL_FIELD_ATTRS:
+            object.__setattr__(self, attr, _clean_trivial_set(getattr(self, attr)))
 
     @classmethod
     def from_mapping(cls, data: DiffPolicy | Mapping[str, Any] | None = None) -> DiffPolicy:
@@ -475,6 +481,16 @@ class _StorageXHTMLNormalizer(HTMLParser):
             if self._current_section_tokens and not self._current_section_tokens[-1].startswith("<"):
                 self._current_section_tokens[-1] = trimmed
 
+    def _format_clean_attrs(self, attrs: list[tuple[str, str | None]]) -> str:
+        clean_attrs: list[str] = []
+        for k, v in sorted(attrs, key=lambda item: item[0].lower()):
+            k_low = k.lower()
+            if k_low in self.VOLATILE_ATTRS:
+                continue
+            val = " ".join((v or "").split())
+            clean_attrs.append(f'{k_low}="{val}"')
+        return (" " + " ".join(clean_attrs)) if clean_attrs else ""
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         lower = tag.lower()
         if lower in self.HEADING_TAGS:
@@ -485,28 +501,12 @@ class _StorageXHTMLNormalizer(HTMLParser):
             self._heading_text_parts = []
         if lower in self.PRE_TAGS:
             self._pre_depth += 1
-        clean_attrs: list[str] = []
-        for k, v in sorted(attrs, key=lambda item: item[0].lower()):
-            k_low = k.lower()
-            if k_low in self.VOLATILE_ATTRS:
-                continue
-            val = " ".join((v or "").split())
-            clean_attrs.append(f'{k_low}="{val}"')
-        attr_str = (" " + " ".join(clean_attrs)) if clean_attrs else ""
-        self._emit(f"<{lower}{attr_str}>")
+        self._emit(f"<{lower}{self._format_clean_attrs(attrs)}>")
         self._last_was_inline = lower in self.INLINE_TAGS
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         lower = tag.lower()
-        clean_attrs: list[str] = []
-        for k, v in sorted(attrs, key=lambda item: item[0].lower()):
-            k_low = k.lower()
-            if k_low in self.VOLATILE_ATTRS:
-                continue
-            val = " ".join((v or "").split())
-            clean_attrs.append(f'{k_low}="{val}"')
-        attr_str = (" " + " ".join(clean_attrs)) if clean_attrs else ""
-        self._emit(f"<{lower}{attr_str}/>")
+        self._emit(f"<{lower}{self._format_clean_attrs(attrs)}/>")
         self._last_was_inline = lower in self.INLINE_TAGS
 
     def handle_endtag(self, tag: str) -> None:
@@ -672,77 +672,116 @@ def _extract_jira_links(links_raw: Any) -> list[str]:
     return sorted(out)
 
 
-def _extract_jira_snapshot(
-    receipt: Mapping[str, Any],
-    reader: BlobReader | None,
-) -> dict[str, Any] | None:
-    norm_ref = _find_rendition(receipt, "normalized-ticket")
-    norm_json = _read_json_safe(reader, norm_ref)
-    artifact = receipt["artifact"]
-    raw_issue = _read_json_safe(reader, artifact) if artifact["mime"] == "application/json" else None
-    if norm_json is None and raw_issue is None:
-        return None
+def _empty_attachments_delta() -> dict[str, list[str]]:
+    return {"added": [], "removed": [], "modified": []}
 
-    fields = (raw_issue.get("fields") if isinstance(raw_issue, dict) else None) or {}
-    if not isinstance(fields, dict):
-        fields = {}
-    norm = norm_json or {}
 
-    # Build fieldId -> human field name lookup from changelog/names when present
-    field_id_map: dict[str, str] = {}
-    if isinstance(raw_issue, dict):
-        names_obj = raw_issue.get("names")
-        if isinstance(names_obj, dict):
-            for fid, fname in names_obj.items():
-                field_id_map[_canonical_field_token(str(fid))] = _canonical_field_token(str(fname))
-        histories = (raw_issue.get("changelog") or {}).get("histories") or []
-        if isinstance(histories, list):
-            for hist in histories:
-                if not isinstance(hist, dict):
-                    continue
-                for item in hist.get("items") or []:
-                    if isinstance(item, dict) and item.get("field") and item.get("fieldId"):
-                        fid_tok = _canonical_field_token(str(item["fieldId"]))
-                        fname_tok = _canonical_field_token(str(item["field"]))
-                        if fid_tok and fname_tok:
-                            field_id_map[fid_tok] = fname_tok
+def _has_delta(delta: Mapping[str, list[str]]) -> bool:
+    return bool(delta["added"] or delta["removed"] or delta["modified"])
 
-    resolution_raw = fields.get("resolution")
-    resolution_val = norm.get("resolution")
-    if resolution_val is None and resolution_raw is not None:
-        resolution_val = (
-            resolution_raw.get("name") if isinstance(resolution_raw, dict) else str(resolution_raw)
-        )
 
-    security_raw = fields.get("security")
-    security_val = norm.get("security_level")
-    if security_val is None and security_raw is not None:
-        security_val = security_raw.get("name") if isinstance(security_raw, dict) else str(security_raw)
+def _normalize_multiline_text(text: str) -> str:
+    return "\n".join(line.rstrip() for line in text.replace("\r\n", "\n").split("\n"))
 
-    description_text = str(norm.get("description_text") or adf_to_text(fields.get("description"))).strip()
-    acceptance_text = str(norm.get("acceptance_criteria_text") or "").strip()
 
-    standard_fields: dict[str, Any] = {
-        "summary": str(norm.get("summary") or fields.get("summary") or "").strip(),
-        "description": "\n".join(line.rstrip() for line in description_text.replace("\r\n", "\n").split("\n")),
-        "acceptance_criteria": "\n".join(line.rstrip() for line in acceptance_text.replace("\r\n", "\n").split("\n")),
-        "status": str(norm.get("status") or (fields.get("status") or {}).get("name") or "").strip(),
-        "resolution": str(resolution_val or "").strip(),
-        "priority": str(norm.get("priority") or (fields.get("priority") or {}).get("name") or "").strip(),
-        "type": str(norm.get("type") or (fields.get("issuetype") or {}).get("name") or "").strip(),
-        "assignee": str(norm.get("assignee") or user_display_name(fields.get("assignee")) or "-").strip(),
-        "reporter": str(norm.get("reporter") or user_display_name(fields.get("reporter")) or "-").strip(),
-        "parent": str(norm.get("parent") or (fields.get("parent") or {}).get("key") or "").strip(),
-        "labels": sorted(str(x) for x in (norm.get("labels") or fields.get("labels") or [])),
-        "fix_versions": _extract_named_items(norm.get("fix_versions") or fields.get("fixVersions")),
-        "components": _extract_named_items(norm.get("components") or fields.get("components")),
-        "security": str(security_val or "").strip(),
-        "issuelinks": _extract_jira_links(fields.get("issuelinks")),
-        "updated": str(norm.get("updated") or fields.get("updated") or "").strip(),
-        "export_generated": str(norm.get("export_generated") or "").strip(),
+def _diff_keyed_maps(prev_map: Mapping[str, Any], curr_map: Mapping[str, Any]) -> dict[str, list[str]]:
+    return {
+        "added": sorted(k for k in curr_map if k not in prev_map),
+        "removed": sorted(k for k in prev_map if k not in curr_map),
+        "modified": sorted(k for k in (set(curr_map) & set(prev_map)) if prev_map[k] != curr_map[k]),
     }
 
-    handled_raw_keys = {
+
+def _named_or_str(value: Any) -> str | None:
+    if value is None:
+        return None
+    return str(value.get("name")) if isinstance(value, dict) else str(value)
+
+
+def _build_jira_field_id_map(raw_issue: Any) -> dict[str, str]:
+    if not isinstance(raw_issue, dict):
+        return {}
+    field_id_map: dict[str, str] = {}
+    names_obj = raw_issue.get("names")
+    if isinstance(names_obj, dict):
+        for fid, fname in names_obj.items():
+            field_id_map[_canonical_field_token(str(fid))] = _canonical_field_token(str(fname))
+    for hist in (raw_issue.get("changelog") or {}).get("histories") or []:
+        if not isinstance(hist, dict):
+            continue
+        for item in hist.get("items") or []:
+            if isinstance(item, dict) and item.get("field") and item.get("fieldId"):
+                fid_tok = _canonical_field_token(str(item["fieldId"]))
+                fname_tok = _canonical_field_token(str(item["field"]))
+                if fid_tok and fname_tok:
+                    field_id_map[fid_tok] = fname_tok
+    return field_id_map
+
+
+def _extract_jira_comments(norm: Mapping[str, Any], fields: Mapping[str, Any]) -> list[tuple[str, str, str]]:
+    raw_comments = norm.get("comments")
+    if isinstance(raw_comments, list):
+        return [
+            (
+                str(c.get("id") or f"idx-{idx}:{c.get('created', '')}"),
+                str(c.get("author") or ""),
+                " ".join(str(c.get("body_text") or "").split()),
+            )
+            for idx, c in enumerate(raw_comments, start=1)
+            if isinstance(c, dict)
+        ]
+    field_comments = (fields.get("comment") or {}).get("comments")
+    if not isinstance(field_comments, list):
+        return []
+    return [
+        (
+            str(c.get("id") or f"idx-{idx}:{c.get('created', '')}"),
+            user_display_name(c.get("author")),
+            " ".join(adf_to_text(c.get("body")).split()),
+        )
+        for idx, c in enumerate(field_comments, start=1)
+        if isinstance(c, dict)
+    ]
+
+
+def _extract_jira_changelog(raw_issue: Any) -> list[tuple[str, list[tuple[str, str]]]]:
+    if not isinstance(raw_issue, dict):
+        return []
+    histories = (raw_issue.get("changelog") or {}).get("histories") or []
+    if not isinstance(histories, list):
+        return []
+    out: list[tuple[str, list[tuple[str, str]]]] = []
+    for idx, hist in enumerate(histories, start=1):
+        if not isinstance(hist, dict):
+            continue
+        hid = str(hist.get("id") or f"h-{idx}:{hist.get('created', '')}")
+        items = [
+            (_canonical_field_token(str(it.get("fieldId") or "")), _canonical_field_token(str(it.get("field") or "")))
+            for it in (hist.get("items") or [])
+            if isinstance(it, dict)
+        ]
+        out.append((hid, items))
+    return out
+
+
+def _extract_jira_source_attachments(fields: Mapping[str, Any]) -> dict[str, tuple[str, str, str]]:
+    raw_atts = fields.get("attachment")
+    if not isinstance(raw_atts, list):
+        return {}
+    out: dict[str, tuple[str, str, str]] = {}
+    for idx, att in enumerate(raw_atts, start=1):
+        if isinstance(att, dict):
+            aid = str(att.get("id") or att.get("filename") or f"att-{idx}")
+            out[aid] = (
+                str(att.get("filename") or aid),
+                str(att.get("size") if att.get("size") is not None else ""),
+                str(att.get("content") or ""),
+            )
+    return out
+
+
+_HANDLED_JIRA_RAW_KEYS = frozenset(
+    {
         "summary",
         "description",
         "status",
@@ -766,93 +805,78 @@ def _extract_jira_snapshot(
         "comment",
         "attachment",
     }
-    extra_fields: dict[str, Any] = {}
-    for k, v in fields.items():
-        k_tok = _canonical_field_token(str(k))
-        if not k_tok or k_tok in handled_raw_keys:
-            continue
-        extra_fields[k_tok] = json.dumps(v, sort_keys=True, ensure_ascii=False)
+)
 
+
+def _extract_jira_snapshot(
+    receipt: Mapping[str, Any],
+    reader: BlobReader | None,
+) -> dict[str, Any] | None:
+    norm_json = _read_json_safe(reader, _find_rendition(receipt, "normalized-ticket"))
+    artifact = receipt["artifact"]
+    raw_issue = _read_json_safe(reader, artifact) if artifact["mime"] == "application/json" else None
+    if norm_json is None and raw_issue is None:
+        return None
+
+    raw_fields = raw_issue.get("fields") if isinstance(raw_issue, dict) else None
+    fields = raw_fields if isinstance(raw_fields, dict) else {}
+    norm = norm_json or {}
+
+    resolution_val = norm.get("resolution")
+    if resolution_val is None:
+        resolution_val = _named_or_str(fields.get("resolution"))
+    security_val = norm.get("security_level")
+    if security_val is None:
+        security_val = _named_or_str(fields.get("security"))
+
+    description = _normalize_multiline_text(str(norm.get("description_text") or adf_to_text(fields.get("description"))).strip())
+    acceptance = _normalize_multiline_text(str(norm.get("acceptance_criteria_text") or "").strip())
+
+    standard_fields: dict[str, Any] = {
+        "summary": str(norm.get("summary") or fields.get("summary") or "").strip(),
+        "description": description,
+        "acceptance_criteria": acceptance,
+        "status": str(norm.get("status") or (fields.get("status") or {}).get("name") or "").strip(),
+        "resolution": str(resolution_val or "").strip(),
+        "priority": str(norm.get("priority") or (fields.get("priority") or {}).get("name") or "").strip(),
+        "type": str(norm.get("type") or (fields.get("issuetype") or {}).get("name") or "").strip(),
+        "assignee": str(norm.get("assignee") or user_display_name(fields.get("assignee")) or "-").strip(),
+        "reporter": str(norm.get("reporter") or user_display_name(fields.get("reporter")) or "-").strip(),
+        "parent": str(norm.get("parent") or (fields.get("parent") or {}).get("key") or "").strip(),
+        "labels": sorted(str(x) for x in (norm.get("labels") or fields.get("labels") or [])),
+        "fix_versions": _extract_named_items(norm.get("fix_versions") or fields.get("fixVersions")),
+        "components": _extract_named_items(norm.get("components") or fields.get("components")),
+        "security": str(security_val or "").strip(),
+        "issuelinks": _extract_jira_links(fields.get("issuelinks")),
+        "updated": str(norm.get("updated") or fields.get("updated") or "").strip(),
+        "export_generated": str(norm.get("export_generated") or "").strip(),
+    }
+
+    extra_fields = {
+        k_tok: json.dumps(v, sort_keys=True, ensure_ascii=False)
+        for k, v in fields.items()
+        if (k_tok := _canonical_field_token(str(k))) and k_tok not in _HANDLED_JIRA_RAW_KEYS
+    }
     custom_fields_norm = norm.get("custom_fields")
     if isinstance(custom_fields_norm, dict):
         for k, v in custom_fields_norm.items():
             k_tok = _canonical_field_token(str(k))
-            if not k_tok or k_tok == "acceptance_criteria":
-                continue
-            extra_fields[k_tok] = json.dumps(v, sort_keys=True, ensure_ascii=False)
+            if k_tok and k_tok != "acceptance_criteria":
+                extra_fields[k_tok] = json.dumps(v, sort_keys=True, ensure_ascii=False)
 
-    # Extract comments
-    comments: list[tuple[str, str, str]] = []
-    raw_comments = norm.get("comments")
-    if isinstance(raw_comments, list):
-        for idx, c in enumerate(raw_comments, start=1):
-            if isinstance(c, dict):
-                cid = str(c.get("id") or f"idx-{idx}:{c.get('created', '')}")
-                cauthor = str(c.get("author") or "")
-                cbody = " ".join(str(c.get("body_text") or "").split())
-                comments.append((cid, cauthor, cbody))
-    elif isinstance((fields.get("comment") or {}).get("comments"), list):
-        for idx, c in enumerate(fields["comment"]["comments"], start=1):
-            if isinstance(c, dict):
-                cid = str(c.get("id") or f"idx-{idx}:{c.get('created', '')}")
-                cauthor = user_display_name(c.get("author"))
-                cbody = " ".join(adf_to_text(c.get("body")).split())
-                comments.append((cid, cauthor, cbody))
-
-    # Extract changelog history items
-    changelog_histories: list[tuple[str, list[tuple[str, str]]]] = []
-    if isinstance(raw_issue, dict):
-        histories = (raw_issue.get("changelog") or {}).get("histories") or []
-        if isinstance(histories, list):
-            for idx, hist in enumerate(histories, start=1):
-                if not isinstance(hist, dict):
-                    continue
-                hid = str(hist.get("id") or f"h-{idx}:{hist.get('created', '')}")
-                items_out: list[tuple[str, str]] = []
-                for item in hist.get("items") or []:
-                    if isinstance(item, dict):
-                        f_name = _canonical_field_token(str(item.get("field") or ""))
-                        f_id = _canonical_field_token(str(item.get("fieldId") or ""))
-                        items_out.append((f_id, f_name))
-                changelog_histories.append((hid, items_out))
-
-    # Extract source-native attachment descriptors (used when --no-attachments skipped blob downloads)
-    source_attachments: dict[str, tuple[str, str, str]] = {}
-    raw_atts = fields.get("attachment")
-    if isinstance(raw_atts, list):
-        for idx, att in enumerate(raw_atts, start=1):
-            if isinstance(att, dict):
-                aid = str(att.get("id") or att.get("filename") or f"att-{idx}")
-                aname = str(att.get("filename") or aid)
-                asize = str(att.get("size") if att.get("size") is not None else "")
-                acontent = str(att.get("content") or "")
-                source_attachments[aid] = (aname, asize, acontent)
-
-    # Extract prose sections from description + acceptance criteria
-    prose_parts: list[str] = ["## Description", "", standard_fields["description"] or "_(none)_"]
-    if standard_fields["acceptance_criteria"]:
-        prose_parts.extend(["", "## Acceptance Criteria", "", standard_fields["acceptance_criteria"]])
-    prose_sections = normalize_markdown_sections("\n".join(prose_parts))
+    prose_parts = ["## Description", "", description or "_(none)_"]
+    if acceptance:
+        prose_parts.extend(["", "## Acceptance Criteria", "", acceptance])
 
     return {
         "standard": standard_fields,
         "extra": extra_fields,
-        "field_id_map": field_id_map,
-        "comments": comments,
-        "source_attachments": source_attachments,
-        "changelog": changelog_histories,
-        "prose_sections": prose_sections,
+        "field_id_map": _build_jira_field_id_map(raw_issue),
+        "comments": _extract_jira_comments(norm, fields),
+        "source_attachments": _extract_jira_source_attachments(fields),
+        "changelog": _extract_jira_changelog(raw_issue),
+        "prose_sections": normalize_markdown_sections("\n".join(prose_parts)),
     }
-
-
-def _diff_source_att_maps(
-    prev_att: Mapping[str, Any],
-    curr_att: Mapping[str, Any],
-) -> dict[str, list[str]]:
-    added = sorted(aid for aid in curr_att if aid not in prev_att)
-    removed = sorted(aid for aid in prev_att if aid not in curr_att)
-    modified = sorted(aid for aid in (set(curr_att) & set(prev_att)) if prev_att[aid] != curr_att[aid])
-    return {"added": added, "removed": removed, "modified": modified}
 
 
 def _diff_jira_snapshots(
@@ -868,8 +892,6 @@ def _diff_jira_snapshots(
     def _record_jira_field(raw_key: str, human_name: str | None = None) -> None:
         raw_tok = _canonical_field_token(raw_key)
         human_tok = _canonical_field_token(human_name) if human_name else field_id_map.get(raw_tok, "")
-        # Choose display token: prefer human name when it resolves a customfield_ ID to a readable name
-        # unless the raw_tok itself was explicitly configured in policy.jira_trivial_fields.
         if raw_tok.startswith("customfield_") and human_tok and not policy.is_trivial_field("jira", raw_tok):
             chosen = human_tok
         else:
@@ -889,8 +911,7 @@ def _diff_jira_snapshots(
         if prev_snap["standard"].get(key) != curr_val:
             _record_jira_field(key)
 
-    all_extra_keys = set(prev_snap["extra"]) | set(curr_snap["extra"])
-    for key in all_extra_keys:
+    for key in set(prev_snap["extra"]) | set(curr_snap["extra"]):
         if prev_snap["extra"].get(key) != curr_snap["extra"].get(key):
             _record_jira_field(key, field_id_map.get(key))
 
@@ -898,32 +919,24 @@ def _diff_jira_snapshots(
     for hid, items in curr_snap["changelog"]:
         if hid not in prev_hist_ids:
             for f_id, f_name in items:
-                if f_id == "comment" or f_name == "comment":
+                if "comment" in (f_id, f_name):
                     continue
-                if f_id == "attachment" or f_name == "attachment":
+                if "attachment" in (f_id, f_name):
                     changelog_attachment_changed = True
                     continue
                 _record_jira_field(f_id or f_name, f_name or None)
 
-    source_att_delta = _diff_source_att_maps(prev_snap["source_attachments"], curr_snap["source_attachments"])
-    source_att_changed = bool(
-        changelog_attachment_changed
-        or source_att_delta["added"]
-        or source_att_delta["removed"]
-        or source_att_delta["modified"]
-    )
+    source_att_delta = _diff_keyed_maps(prev_snap["source_attachments"], curr_snap["source_attachments"])
+    source_att_changed = changelog_attachment_changed or _has_delta(source_att_delta)
     if source_att_changed:
         changed_fields.add("attachments")
         material_fields.add("attachments")
 
-    prev_comments = {cid: (author, body) for cid, author, body in prev_snap["comments"]}
-    curr_comments = {cid: (author, body) for cid, author, body in curr_snap["comments"]}
-    added_comments = [cid for cid in curr_comments if cid not in prev_comments]
-    removed_comments = [cid for cid in prev_comments if cid not in curr_comments]
-    modified_comments = [
-        cid for cid in (set(curr_comments) & set(prev_comments)) if curr_comments[cid] != prev_comments[cid]
-    ]
-    comments_changed = bool(added_comments or removed_comments or modified_comments)
+    comment_delta = _diff_keyed_maps(
+        {cid: (author, body) for cid, author, body in prev_snap["comments"]},
+        {cid: (author, body) for cid, author, body in curr_snap["comments"]},
+    )
+    comments_changed = _has_delta(comment_delta)
     if comments_changed:
         changed_fields.add("comments")
         material_fields.add("comments")
@@ -936,11 +949,61 @@ def _diff_jira_snapshots(
         "changed_fields": changed_fields,
         "material_fields": material_fields,
         "changed_sections": changed_sections,
-        "added_comments_count": len(added_comments),
+        "added_comments_count": len(comment_delta["added"]),
         "comments_changed": comments_changed,
         "source_attachments_delta": source_att_delta,
         "source_attachments_changed": source_att_changed,
     }
+
+
+@dataclass
+class _DiffState:
+    changed_fields: set[str] = field(default_factory=set)
+    material_fields: set[str] = field(default_factory=set)
+    changed_sections: set[str] = field(default_factory=set)
+    material_reasons: set[str] = field(default_factory=set)
+    trivial_reasons: set[str] = field(default_factory=set)
+    added_comments_count: int = 0
+    attachments_delta: dict[str, list[str]] = field(default_factory=_empty_attachments_delta)
+    has_manifest_attachments: bool = False
+    manifest_att_changed: bool = False
+
+    def record_field(self, connector: str, name: str, policy: DiffPolicy) -> str | None:
+        tok = _canonical_field_token(name)
+        self.changed_fields.add(tok)
+        if not policy.is_trivial_field(connector, tok):
+            self.material_fields.add(tok)
+            return tok
+        return None
+
+    def mark_material_field(self, field_name: str, reason: str) -> None:
+        self.changed_fields.add(field_name)
+        self.material_fields.add(field_name)
+        self.material_reasons.add(reason)
+
+    def mark_binary_artifact_changed(self) -> None:
+        self.mark_material_field("artifact", "binary_artifact_changed")
+
+    def record_prose_change(self, sections: Iterable[str] = ()) -> None:
+        sec_list = list(sections)
+        self.changed_sections.update(sec_list or ["body"])
+        self.mark_material_field("body", "prose_changed")
+
+    def record_markdown_diff(self, prev_text: str, curr_text: str, policy: DiffPolicy) -> None:
+        sec_diff = _diff_section_lists(
+            normalize_markdown_sections(prev_text),
+            normalize_markdown_sections(curr_text),
+        )
+        if sec_diff or not policy.ignore_whitespace_and_macro_noise:
+            self.record_prose_change(sec_diff)
+        else:
+            self.trivial_reasons.add("whitespace_or_macro_noise")
+
+    def apply_source_attachments(self, delta: dict[str, list[str]], *, changed: bool | None = None) -> None:
+        if changed if changed is not None else _has_delta(delta):
+            self.material_reasons.add("attachments_changed")
+            if not self.has_manifest_attachments:
+                self.attachments_delta = delta
 
 
 def _servicenow_children(receipt: Mapping[str, Any], reader: BlobReader | None) -> dict[str, Any]:
@@ -959,61 +1022,43 @@ def _keyed_rows(rows: Any) -> dict[str, tuple[Any, ...]]:
     }
 
 
-def _diff_servicenow(
+def _apply_servicenow_diff(
     previous_receipt: Mapping[str, Any],
     current_receipt: Mapping[str, Any],
     reader: BlobReader | None,
     policy: DiffPolicy,
-) -> dict[str, Any] | None:
-    """Diff the raw record fields and the child records (journals, approvals) of a ServiceNow receipt.
-
-    Unlisted fields are material (fail-closed). Row stamps and CMDB discovery refresh times are noise. A new or
-    edited journal entry is a comment change; an approval that changes state or comments is an approval change.
-    Attachment changes are classified from the receipt's attachment manifest by the caller.
-    """
+    state: _DiffState,
+) -> None:
+    """Diff raw record fields and child records (journals, approvals) of a ServiceNow receipt."""
     prev_row = _read_json_safe(reader, previous_receipt["artifact"])
     curr_row = _read_json_safe(reader, current_receipt["artifact"])
     if prev_row is None or curr_row is None:
-        return None
-    changed: set[str] = set()
-    material: set[str] = set()
+        state.mark_binary_artifact_changed()
+        return
+
+    row_material: set[str] = set()
     for key in sorted(set(prev_row) | set(curr_row)):
         if prev_row.get(key) != curr_row.get(key):
-            token = _canonical_field_token(key)
-            changed.add(token)
-            if not policy.is_trivial_field("servicenow", key):
-                material.add(token)
+            if mat := state.record_field("servicenow", key, policy):
+                row_material.add(mat)
 
     prev_kids = _servicenow_children(previous_receipt, reader)
     curr_kids = _servicenow_children(current_receipt, reader)
-    reasons: set[str] = set()
-    prev_j, curr_j = _keyed_rows(prev_kids.get("journals")), _keyed_rows(curr_kids.get("journals"))
-    added_comments = [jid for jid in curr_j if jid not in prev_j]
-    if added_comments or any(jid not in curr_j or curr_j[jid] != prev_j[jid] for jid in prev_j):
-        changed.add("comments")
-        material.add("comments")
-        reasons.add("comments_changed")
+    j_delta = _diff_keyed_maps(_keyed_rows(prev_kids.get("journals")), _keyed_rows(curr_kids.get("journals")))
+    state.added_comments_count = len(j_delta["added"])
+    if _has_delta(j_delta):
+        state.mark_material_field("comments", "comments_changed")
     if _keyed_rows(prev_kids.get("approvals")) != _keyed_rows(curr_kids.get("approvals")):
-        changed.add("approvals")
-        material.add("approvals")
-        reasons.add("approvals_changed")
-    if material - {"comments", "approvals"}:
-        reasons.add("fields_changed")
-    return {
-        "changed_fields": changed,
-        "material_fields": material,
-        "material_reasons": reasons,
-        "added_comments_count": len(added_comments),
-    }
+        state.mark_material_field("approvals", "approvals_changed")
+    if row_material - {"comments", "approvals"}:
+        state.material_reasons.add("fields_changed")
 
 
 def _extract_confluence_labels(page: Mapping[str, Any]) -> list[str]:
     labels: list[str] = []
     meta_labels = ((page.get("metadata") or {}).get("labels") or {}).get("results")
     if isinstance(meta_labels, list):
-        for item in meta_labels:
-            if isinstance(item, dict) and item.get("name"):
-                labels.append(str(item["name"]))
+        labels.extend(str(item["name"]) for item in meta_labels if isinstance(item, dict) and item.get("name"))
     top_labels = page.get("labels")
     if isinstance(top_labels, list):
         for item in top_labels:
@@ -1024,106 +1069,109 @@ def _extract_confluence_labels(page: Mapping[str, Any]) -> list[str]:
     return sorted(dict.fromkeys(labels))
 
 
-def _diff_confluence(
+def _read_confluence_xhtml(receipt: Mapping[str, Any], page: Mapping[str, Any], reader: BlobReader | None) -> str:
+    xhtml = _read_text_safe(reader, _find_rendition(receipt, "storage-xhtml"))
+    if xhtml is not None:
+        return xhtml
+    return str(((page.get("body") or {}).get("storage") or {}).get("value") or "")
+
+
+def _apply_confluence_diff(
     previous_receipt: Mapping[str, Any],
     current_receipt: Mapping[str, Any],
     reader: BlobReader | None,
     policy: DiffPolicy,
-) -> dict[str, Any] | None:
+    state: _DiffState,
+) -> None:
     prev_page = _read_json_safe(reader, previous_receipt["artifact"])
     curr_page = _read_json_safe(reader, current_receipt["artifact"])
     if prev_page is None or curr_page is None:
-        return None
+        state.mark_binary_artifact_changed()
+        return
 
-    changed_fields: set[str] = set()
-    material_fields: set[str] = set()
-    trivial_reasons: set[str] = set()
-    material_reasons: set[str] = set()
+    conf_material: set[str] = set()
 
-    def _add_conf_field(name: str) -> None:
-        tok = _canonical_field_token(name)
-        changed_fields.add(tok)
-        if not policy.is_trivial_field("confluence", tok):
-            material_fields.add(tok)
+    def _add(name: str) -> None:
+        if mat := state.record_field("confluence", name, policy):
+            conf_material.add(mat)
 
     if str(prev_page.get("title") or "").strip() != str(curr_page.get("title") or "").strip():
-        _add_conf_field("title")
+        _add("title")
     if str((prev_page.get("space") or {}).get("key") or "") != str((curr_page.get("space") or {}).get("key") or ""):
-        _add_conf_field("space_key")
+        _add("space_key")
     if _extract_confluence_labels(prev_page) != _extract_confluence_labels(curr_page):
-        _add_conf_field("labels")
+        _add("labels")
 
     prev_anc = [str(a.get("id")) for a in (prev_page.get("ancestors") or []) if isinstance(a, dict) and a.get("id")]
     curr_anc = [str(a.get("id")) for a in (curr_page.get("ancestors") or []) if isinstance(a, dict) and a.get("id")]
     if prev_anc != curr_anc:
-        _add_conf_field("parent")
+        _add("parent")
 
-    prev_ver = prev_page.get("version") or {}
-    curr_ver = curr_page.get("version") or {}
+    prev_ver, curr_ver = prev_page.get("version") or {}, curr_page.get("version") or {}
     if isinstance(prev_ver, dict) and isinstance(curr_ver, dict):
         if str(prev_ver.get("number") or "") != str(curr_ver.get("number") or ""):
-            _add_conf_field("version")
-        prev_when = str(prev_ver.get("when") or prev_ver.get("createdAt") or "")
-        curr_when = str(curr_ver.get("when") or curr_ver.get("createdAt") or "")
-        if prev_when != curr_when:
-            _add_conf_field("updated")
+            _add("version")
+        if str(prev_ver.get("when") or prev_ver.get("createdAt") or "") != str(
+            curr_ver.get("when") or curr_ver.get("createdAt") or ""
+        ):
+            _add("updated")
         if str(prev_ver.get("message") or "") != str(curr_ver.get("message") or ""):
-            _add_conf_field("version_message")
+            _add("version_message")
         if bool(curr_ver.get("minorEdit", False)):
             if policy.confluence_minor_edit_trivial:
-                _add_conf_field("minor_edit")
-                trivial_reasons.add("minor_edit")
+                _add("minor_edit")
+                state.trivial_reasons.add("minor_edit")
             else:
-                changed_fields.add("minor_edit")
-                material_fields.add("minor_edit")
+                state.changed_fields.add("minor_edit")
+                state.material_fields.add("minor_edit")
+                conf_material.add("minor_edit")
 
-    # Compare storage-xhtml and markdown sections
-    prev_xhtml_ref = _find_rendition(previous_receipt, "storage-xhtml")
-    curr_xhtml_ref = _find_rendition(current_receipt, "storage-xhtml")
-    prev_xhtml = _read_text_safe(reader, prev_xhtml_ref)
-    if prev_xhtml is None:
-        prev_xhtml = str(((prev_page.get("body") or {}).get("storage") or {}).get("value") or "")
-    curr_xhtml = _read_text_safe(reader, curr_xhtml_ref)
-    if curr_xhtml is None:
-        curr_xhtml = str(((curr_page.get("body") or {}).get("storage") or {}).get("value") or "")
-
-    changed_sections: list[str] = []
+    prev_xhtml = _read_confluence_xhtml(previous_receipt, prev_page, reader)
+    curr_xhtml = _read_confluence_xhtml(current_receipt, curr_page, reader)
     if prev_xhtml or curr_xhtml:
         norm_prev, sec_prev = normalize_storage_xhtml(prev_xhtml)
         norm_curr, sec_curr = normalize_storage_xhtml(curr_xhtml)
-        if not policy.ignore_whitespace_and_macro_noise and prev_xhtml != curr_xhtml:
-            changed_sections = _diff_section_lists(sec_prev, sec_curr) or ["body"]
-            material_reasons.add("prose_changed")
-        elif norm_prev != norm_curr:
-            changed_sections = _diff_section_lists(sec_prev, sec_curr) or ["body"]
-            material_reasons.add("prose_changed")
+        if (not policy.ignore_whitespace_and_macro_noise and prev_xhtml != curr_xhtml) or norm_prev != norm_curr:
+            state.changed_sections.update(_diff_section_lists(sec_prev, sec_curr) or ["body"])
+            state.material_reasons.add("prose_changed")
         elif prev_xhtml != curr_xhtml:
-            trivial_reasons.add("whitespace_or_macro_noise")
+            state.trivial_reasons.add("whitespace_or_macro_noise")
     else:
         prev_md = _read_text_safe(reader, _find_rendition(previous_receipt, "markdown")) or ""
         curr_md = _read_text_safe(reader, _find_rendition(current_receipt, "markdown")) or ""
-        changed_sections = _diff_section_lists(
-            normalize_markdown_sections(prev_md),
-            normalize_markdown_sections(curr_md),
-        )
-        if changed_sections:
-            material_reasons.add("prose_changed")
+        sec_diff = _diff_section_lists(normalize_markdown_sections(prev_md), normalize_markdown_sections(curr_md))
+        if sec_diff:
+            state.changed_sections.update(sec_diff)
+            state.material_reasons.add("prose_changed")
 
-    return {
-        "changed_fields": changed_fields,
-        "material_fields": material_fields,
-        "changed_sections": changed_sections,
-        "trivial_reasons": trivial_reasons,
-        "material_reasons": material_reasons,
-    }
+    if conf_material:
+        state.material_reasons.add("fields_changed")
 
 
-def _diff_email(
+def _extract_email_att_map(msg_obj: Mapping[str, Any]) -> dict[str, tuple[str, str]]:
+    out_att: dict[str, tuple[str, str]] = {}
+    for idx, item in enumerate(msg_obj.get("attachments") or [], start=1):
+        if isinstance(item, dict):
+            aid = str(item.get("att") or item.get("name") or f"att-{idx}")
+            out_att[aid] = (str(item.get("name") or aid), str(item.get("mime") or ""))
+        else:
+            aid = str(item)
+            out_att[aid] = (aid, "")
+    return out_att
+
+
+def _normalized_email_body(msg_obj: Mapping[str, Any]) -> str:
+    raw = str(msg_obj.get("body") or "").strip() or html_to_text(str(msg_obj.get("html") or "")).strip()
+    return _normalize_multiline_text(raw).strip()
+
+
+def _apply_email_diff(
     previous_receipt: Mapping[str, Any],
     current_receipt: Mapping[str, Any],
     reader: BlobReader | None,
     policy: DiffPolicy,
-) -> dict[str, Any] | None:
+    state: _DiffState,
+) -> None:
     connector = _effective_connector(current_receipt)
     prev_json = (
         _read_json_safe(reader, previous_receipt["artifact"])
@@ -1135,81 +1183,222 @@ def _diff_email(
         if current_receipt["artifact"]["mime"] == "application/json"
         else None
     )
+    email_material: set[str] = set()
+    email_sections: list[str] = []
 
-    changed_fields: set[str] = set()
-    material_fields: set[str] = set()
-    changed_sections: list[str] = []
-
-    def _add_email_field(name: str) -> None:
-        tok = _canonical_field_token(name)
-        changed_fields.add(tok)
-        if not policy.is_trivial_field(connector, tok):
-            material_fields.add(tok)
+    def _add(name: str) -> None:
+        if mat := state.record_field(connector, name, policy):
+            email_material.add(mat)
 
     if prev_json is not None and curr_json is not None:
         for header_key in ("subject", "from", "to", "cc", "date", "thread"):
             if str(prev_json.get(header_key) or "").strip() != str(curr_json.get(header_key) or "").strip():
-                _add_email_field(header_key)
-        prev_body = str(prev_json.get("body") or "").strip() or html_to_text(str(prev_json.get("html") or "")).strip()
-        curr_body = str(curr_json.get("body") or "").strip() or html_to_text(str(curr_json.get("html") or "")).strip()
-        prev_body_norm = "\n".join(line.rstrip() for line in prev_body.replace("\r\n", "\n").split("\n")).strip()
-        curr_body_norm = "\n".join(line.rstrip() for line in curr_body.replace("\r\n", "\n").split("\n")).strip()
-        if prev_body_norm != curr_body_norm:
-            _add_email_field("body")
-            changed_sections.append("body")
+                _add(header_key)
+        if _normalized_email_body(prev_json) != _normalized_email_body(curr_json):
+            _add("body")
+            email_sections.append("body")
 
-        def _extract_email_att_map(msg_obj: Mapping[str, Any]) -> dict[str, tuple[str, str]]:
-            out_att: dict[str, tuple[str, str]] = {}
-            for idx, item in enumerate(msg_obj.get("attachments") or [], start=1):
-                if isinstance(item, dict):
-                    aid = str(item.get("att") or item.get("name") or f"att-{idx}")
-                    out_att[aid] = (str(item.get("name") or aid), str(item.get("mime") or ""))
-                else:
-                    aid = str(item)
-                    out_att[aid] = (aid, "")
-            return out_att
-
-        source_att_delta = _diff_source_att_maps(_extract_email_att_map(prev_json), _extract_email_att_map(curr_json))
-        source_att_changed = bool(
-            source_att_delta["added"] or source_att_delta["removed"] or source_att_delta["modified"]
-        )
-        if source_att_changed:
-            _add_email_field("attachments")
+        att_delta = _diff_keyed_maps(_extract_email_att_map(prev_json), _extract_email_att_map(curr_json))
+        if _has_delta(att_delta):
+            _add("attachments")
+            state.apply_source_attachments(att_delta)
 
         skip_keys = {"id", "subject", "from", "to", "cc", "date", "thread", "body", "html", "attachments"}
-        for key in set(prev_json) | set(curr_json):
-            if key in skip_keys:
-                continue
+        for key in (set(prev_json) | set(curr_json)) - skip_keys:
             if json.dumps(prev_json.get(key), sort_keys=True) != json.dumps(curr_json.get(key), sort_keys=True):
-                _add_email_field(key)
-        return {
-            "changed_fields": changed_fields,
-            "material_fields": material_fields,
-            "changed_sections": sorted(changed_sections),
-            "source_attachments_delta": source_att_delta,
-            "source_attachments_changed": source_att_changed,
-        }
-
-    # Fallback for .eml receipts via markdown rendition + metadata
-    prev_meta = previous_receipt.get("metadata") or {}
-    curr_meta = current_receipt.get("metadata") or {}
-    if str(prev_meta.get("subject") or "") != str(curr_meta.get("subject") or ""):
-        _add_email_field("subject")
-    prev_md = _read_text_safe(reader, _find_rendition(previous_receipt, "markdown"))
-    curr_md = _read_text_safe(reader, _find_rendition(current_receipt, "markdown"))
-    if prev_md is not None and curr_md is not None:
+                _add(key)
+    else:
+        prev_md = _read_text_safe(reader, _find_rendition(previous_receipt, "markdown"))
+        curr_md = _read_text_safe(reader, _find_rendition(current_receipt, "markdown"))
+        if prev_md is None or curr_md is None:
+            if previous_receipt["artifact"]["sha256"] != current_receipt["artifact"]["sha256"]:
+                state.mark_binary_artifact_changed()
+            return
+        if str((previous_receipt.get("metadata") or {}).get("subject") or "") != str(
+            (current_receipt.get("metadata") or {}).get("subject") or ""
+        ):
+            _add("subject")
         sec_diff = _diff_section_lists(normalize_markdown_sections(prev_md), normalize_markdown_sections(curr_md))
         if sec_diff:
-            _add_email_field("body")
-            changed_sections.extend(sec_diff)
-        return {
-            "changed_fields": changed_fields,
-            "material_fields": material_fields,
-            "changed_sections": sorted(dict.fromkeys(changed_sections)),
-            "source_attachments_delta": {"added": [], "removed": [], "modified": []},
-            "source_attachments_changed": False,
+            _add("body")
+            email_sections.extend(sec_diff)
+
+    if email_sections:
+        state.changed_sections.update(email_sections)
+        state.material_reasons.add("prose_changed")
+    if email_material - {"attachments"}:
+        state.material_reasons.add("fields_changed")
+
+
+def _apply_jira_diff(
+    previous_receipt: Mapping[str, Any],
+    current_receipt: Mapping[str, Any],
+    reader: BlobReader | None,
+    policy: DiffPolicy,
+    state: _DiffState,
+) -> None:
+    prev_jira = _extract_jira_snapshot(previous_receipt, reader)
+    curr_jira = _extract_jira_snapshot(current_receipt, reader)
+    if prev_jira is None or curr_jira is None:
+        state.mark_binary_artifact_changed()
+        return
+    j_diff = _diff_jira_snapshots(prev_jira, curr_jira, policy)
+    state.changed_fields.update(j_diff["changed_fields"])
+    state.material_fields.update(j_diff["material_fields"])
+    state.changed_sections.update(j_diff["changed_sections"])
+    state.added_comments_count = j_diff["added_comments_count"]
+    state.apply_source_attachments(j_diff["source_attachments_delta"], changed=j_diff["source_attachments_changed"])
+    if j_diff["comments_changed"]:
+        state.material_reasons.add("comments_changed")
+    if set(j_diff["changed_sections"]) - {"comments"}:
+        state.material_reasons.add("prose_changed")
+    if j_diff["material_fields"] - {"comments", "attachments"}:
+        state.material_reasons.add("fields_changed")
+
+
+def _apply_generic_diff(
+    previous_receipt: Mapping[str, Any],
+    current_receipt: Mapping[str, Any],
+    reader: BlobReader | None,
+    policy: DiffPolicy,
+    state: _DiffState,
+) -> None:
+    prev_art = previous_receipt["artifact"]
+    curr_art = current_receipt["artifact"]
+    if prev_art["sha256"] != curr_art["sha256"]:
+        if str(prev_art["mime"]).startswith("text/") and str(curr_art["mime"]).startswith("text/"):
+            prev_text = _read_text_safe(reader, prev_art)
+            curr_text = _read_text_safe(reader, curr_art)
+            if prev_text is not None and curr_text is not None:
+                state.record_markdown_diff(prev_text, curr_text, policy)
+            else:
+                state.mark_binary_artifact_changed()
+        else:
+            state.mark_binary_artifact_changed()
+    elif previous_receipt["origin"]["upstream_version"] != current_receipt["origin"]["upstream_version"]:
+        state.changed_fields.add("upstream_version")
+
+    prev_rends = {str(r["role"]): r for r in (previous_receipt.get("renditions") or [])}
+    curr_rends = {str(r["role"]): r for r in (current_receipt.get("renditions") or [])}
+    for role in sorted(set(prev_rends) | set(curr_rends)):
+        pr, cr = prev_rends.get(role), curr_rends.get(role)
+        if pr is None or cr is None:
+            state.record_prose_change()
+        elif pr["sha256"] != cr["sha256"]:
+            p_txt = _read_text_safe(reader, pr)
+            c_txt = _read_text_safe(reader, cr)
+            if p_txt is not None and c_txt is not None and role in {"markdown", "plain-text"}:
+                state.record_markdown_diff(p_txt, c_txt, policy)
+            else:
+                state.record_prose_change()
+
+
+_CONNECTOR_DIFF_STRATEGIES = {
+    "jira": _apply_jira_diff,
+    "confluence": _apply_confluence_diff,
+    "servicenow": _apply_servicenow_diff,
+    "gmail": _apply_email_diff,
+    "eml": _apply_email_diff,
+}
+
+
+def _normalized_handling_tuple(handling: Mapping[str, Any]) -> tuple[Any, ...]:
+    return (
+        bool(handling.get("cui")),
+        tuple(sorted(dict.fromkeys(handling.get("markings") or []))),
+        handling.get("detected_banner"),
+        handling.get("source_scope"),
+    )
+
+
+def _compare_envelope_invariants(
+    previous_receipt: Mapping[str, Any],
+    current_receipt: Mapping[str, Any],
+    state: _DiffState,
+) -> None:
+    if previous_receipt["origin"]["upstream_version"] != current_receipt["origin"]["upstream_version"]:
+        state.trivial_reasons.add("upstream_version_bumped")
+    if _normalized_handling_tuple(previous_receipt["handling"]) != _normalized_handling_tuple(
+        current_receipt["handling"]
+    ):
+        state.mark_material_field("handling", "handling_changed")
+    if previous_receipt["scan_completeness"] != current_receipt["scan_completeness"]:
+        state.mark_material_field("scan_completeness", "completeness_changed")
+
+    prev_att = {
+        str(a["attachment_id"]): (a["sha256"], a["filename"]) for a in (previous_receipt.get("attachments") or [])
+    }
+    curr_att = {
+        str(a["attachment_id"]): (a["sha256"], a["filename"]) for a in (current_receipt.get("attachments") or [])
+    }
+    state.has_manifest_attachments = bool(prev_att or curr_att)
+    state.attachments_delta = _diff_keyed_maps(prev_att, curr_att)
+    state.manifest_att_changed = _has_delta(state.attachments_delta)
+    if state.manifest_att_changed:
+        state.mark_material_field("attachments", "attachments_changed")
+
+
+def _finalize_classification(
+    previous_receipt: Mapping[str, Any],
+    current_receipt: Mapping[str, Any],
+    state: _DiffState,
+) -> tuple[str, list[str]]:
+    if (
+        state.material_reasons
+        or state.material_fields
+        or state.changed_sections
+        or state.added_comments_count > 0
+        or state.manifest_att_changed
+    ):
+        if not state.material_reasons:
+            state.material_reasons.add("fields_changed")
+        return "material", sorted(state.material_reasons)
+
+    raw_changed = (
+        previous_receipt["origin"]["upstream_version"] != current_receipt["origin"]["upstream_version"]
+        or previous_receipt["artifact"]["sha256"] != current_receipt["artifact"]["sha256"]
+        or bool(state.changed_fields)
+        or bool(state.trivial_reasons)
+    )
+    if not raw_changed:
+        return "identical", ["unchanged"]
+
+    if state.changed_fields and not (state.trivial_reasons - {"upstream_version_bumped"}):
+        if state.changed_fields != {"upstream_version"}:
+            state.trivial_reasons.add("trivial_fields_only")
+    if not state.trivial_reasons:
+        state.trivial_reasons.add("trivial_fields_only")
+    return "trivial", sorted(state.trivial_reasons)
+
+
+def _build_diff_envelope(
+    *,
+    previous_receipt_id: str | None,
+    receipt_id: str,
+    previous_upstream_version: str | None,
+    upstream_version: str | None,
+    classification: str,
+    reasons: list[str],
+    changed_fields: Iterable[str] = (),
+    changed_sections: Iterable[str] = (),
+    added_comments_count: int = 0,
+    attachments_delta: dict[str, list[str]] | None = None,
+) -> dict[str, Any]:
+    return validate_diff(
+        {
+            "schema": DIFF_SCHEMA,
+            "previous_receipt_id": previous_receipt_id,
+            "receipt_id": receipt_id,
+            "previous_upstream_version": previous_upstream_version,
+            "upstream_version": upstream_version,
+            "classification": classification,
+            "reasons": reasons,
+            "changed_fields": sorted(changed_fields),
+            "changed_sections": sorted(changed_sections),
+            "added_comments_count": added_comments_count,
+            "attachments_delta": attachments_delta or _empty_attachments_delta(),
         }
-    return None
+    )
 
 
 def classify_receipt_diff(
@@ -1223,25 +1412,17 @@ def classify_receipt_diff(
     """Classify the revision transition between two collector.receipt/v1 records."""
     resolved_policy = DiffPolicy.from_mapping(policy)
     reader = blob_reader or (bucket.read_blob if bucket is not None else None)
-
     curr_id = str(current_receipt["receipt_id"])
     curr_ver = current_receipt["origin"]["upstream_version"]
 
     if previous_receipt is None:
-        return validate_diff(
-            {
-                "schema": DIFF_SCHEMA,
-                "previous_receipt_id": None,
-                "receipt_id": curr_id,
-                "previous_upstream_version": None,
-                "upstream_version": curr_ver,
-                "classification": "initial",
-                "reasons": ["initial_observation"],
-                "changed_fields": [],
-                "changed_sections": [],
-                "added_comments_count": 0,
-                "attachments_delta": {"added": [], "removed": [], "modified": []},
-            }
+        return _build_diff_envelope(
+            previous_receipt_id=None,
+            receipt_id=curr_id,
+            previous_upstream_version=None,
+            upstream_version=curr_ver,
+            classification="initial",
+            reasons=["initial_observation"],
         )
 
     if _origin_identity_tuple(previous_receipt["origin"]) != _origin_identity_tuple(current_receipt["origin"]):
@@ -1249,261 +1430,41 @@ def classify_receipt_diff(
 
     prev_id = str(previous_receipt["receipt_id"])
     prev_ver = previous_receipt["origin"]["upstream_version"]
-
     if prev_id == curr_id:
-        return validate_diff(
-            {
-                "schema": DIFF_SCHEMA,
-                "previous_receipt_id": prev_id,
-                "receipt_id": curr_id,
-                "previous_upstream_version": prev_ver,
-                "upstream_version": curr_ver,
-                "classification": "identical",
-                "reasons": ["unchanged"],
-                "changed_fields": [],
-                "changed_sections": [],
-                "added_comments_count": 0,
-                "attachments_delta": {"added": [], "removed": [], "modified": []},
-            }
+        return _build_diff_envelope(
+            previous_receipt_id=prev_id,
+            receipt_id=curr_id,
+            previous_upstream_version=prev_ver,
+            upstream_version=curr_ver,
+            classification="identical",
+            reasons=["unchanged"],
         )
 
+    state = _DiffState()
+    _compare_envelope_invariants(previous_receipt, current_receipt, state)
+
     connector = _effective_connector(current_receipt)
-    changed_fields: set[str] = set()
-    material_fields: set[str] = set()
-    changed_sections: set[str] = set()
-    material_reasons: set[str] = set()
-    trivial_reasons: set[str] = set()
-    added_comments_count = 0
-
-    if prev_ver != curr_ver:
-        trivial_reasons.add("upstream_version_bumped")
-
-    # 1. Handling & CUI markings comparison (always material if changed)
-    prev_h = previous_receipt["handling"]
-    curr_h = current_receipt["handling"]
-    norm_prev_h = (
-        bool(prev_h.get("cui")),
-        tuple(sorted(dict.fromkeys(prev_h.get("markings") or []))),
-        prev_h.get("detected_banner"),
-        prev_h.get("source_scope"),
-    )
-    norm_curr_h = (
-        bool(curr_h.get("cui")),
-        tuple(sorted(dict.fromkeys(curr_h.get("markings") or []))),
-        curr_h.get("detected_banner"),
-        curr_h.get("source_scope"),
-    )
-    if norm_prev_h != norm_curr_h:
-        changed_fields.add("handling")
-        material_fields.add("handling")
-        material_reasons.add("handling_changed")
-
-    # 2. Scan completeness comparison (always material if changed)
-    if previous_receipt["scan_completeness"] != current_receipt["scan_completeness"]:
-        changed_fields.add("scan_completeness")
-        material_fields.add("scan_completeness")
-        material_reasons.add("completeness_changed")
-
-    # 3. Attachments manifest delta (always material if non-empty)
-    prev_att = {str(a["attachment_id"]): a for a in (previous_receipt.get("attachments") or [])}
-    curr_att = {str(a["attachment_id"]): a for a in (current_receipt.get("attachments") or [])}
-    att_added = sorted(aid for aid in curr_att if aid not in prev_att)
-    att_removed = sorted(aid for aid in prev_att if aid not in curr_att)
-    att_modified = sorted(
-        aid
-        for aid in (set(curr_att) & set(prev_att))
-        if (prev_att[aid]["sha256"], prev_att[aid]["filename"]) != (curr_att[aid]["sha256"], curr_att[aid]["filename"])
-    )
-    attachments_delta = {"added": att_added, "removed": att_removed, "modified": att_modified}
-    if att_added or att_removed or att_modified:
-        changed_fields.add("attachments")
-        material_fields.add("attachments")
-        material_reasons.add("attachments_changed")
-
-    # 4. Source-specific and rendition diffing
     has_normalized_ticket = (
         _find_rendition(previous_receipt, "normalized-ticket") is not None
         or _find_rendition(current_receipt, "normalized-ticket") is not None
     )
-
-    if connector == "jira" or has_normalized_ticket:
-        prev_jira = _extract_jira_snapshot(previous_receipt, reader)
-        curr_jira = _extract_jira_snapshot(current_receipt, reader)
-        if prev_jira is None or curr_jira is None:
-            changed_fields.add("artifact")
-            material_fields.add("artifact")
-            material_reasons.add("binary_artifact_changed")
-        else:
-            j_diff = _diff_jira_snapshots(prev_jira, curr_jira, resolved_policy)
-            changed_fields.update(j_diff["changed_fields"])
-            material_fields.update(j_diff["material_fields"])
-            changed_sections.update(j_diff["changed_sections"])
-            added_comments_count = j_diff["added_comments_count"]
-            if j_diff["source_attachments_changed"]:
-                material_reasons.add("attachments_changed")
-                if not prev_att and not curr_att:
-                    attachments_delta = j_diff["source_attachments_delta"]
-            if j_diff["comments_changed"]:
-                material_reasons.add("comments_changed")
-            if set(j_diff["changed_sections"]) - {"comments"}:
-                material_reasons.add("prose_changed")
-            if j_diff["material_fields"] - {"comments", "attachments"}:
-                material_reasons.add("fields_changed")
-    elif connector == "confluence":
-        c_diff = _diff_confluence(previous_receipt, current_receipt, reader, resolved_policy)
-        if c_diff is None:
-            changed_fields.add("artifact")
-            material_fields.add("artifact")
-            material_reasons.add("binary_artifact_changed")
-        else:
-            changed_fields.update(c_diff["changed_fields"])
-            material_fields.update(c_diff["material_fields"])
-            changed_sections.update(c_diff["changed_sections"])
-            trivial_reasons.update(c_diff["trivial_reasons"])
-            material_reasons.update(c_diff["material_reasons"])
-            if c_diff["material_fields"]:
-                material_reasons.add("fields_changed")
-    elif connector == "servicenow":
-        n_diff = _diff_servicenow(previous_receipt, current_receipt, reader, resolved_policy)
-        if n_diff is None:
-            changed_fields.add("artifact")
-            material_fields.add("artifact")
-            material_reasons.add("binary_artifact_changed")
-        else:
-            changed_fields.update(n_diff["changed_fields"])
-            material_fields.update(n_diff["material_fields"])
-            material_reasons.update(n_diff["material_reasons"])
-            added_comments_count = n_diff["added_comments_count"]
-    elif connector in {"gmail", "eml"}:
-        e_diff = _diff_email(previous_receipt, current_receipt, reader, resolved_policy)
-        if e_diff is None:
-            if previous_receipt["artifact"]["sha256"] != current_receipt["artifact"]["sha256"]:
-                changed_fields.add("artifact")
-                material_fields.add("artifact")
-                material_reasons.add("binary_artifact_changed")
-        else:
-            changed_fields.update(e_diff["changed_fields"])
-            material_fields.update(e_diff["material_fields"])
-            changed_sections.update(e_diff["changed_sections"])
-            if e_diff["source_attachments_changed"]:
-                material_reasons.add("attachments_changed")
-                if not prev_att and not curr_att:
-                    attachments_delta = e_diff["source_attachments_delta"]
-            if e_diff["changed_sections"]:
-                material_reasons.add("prose_changed")
-            if e_diff["material_fields"] - {"attachments"}:
-                material_reasons.add("fields_changed")
-    else:
-        # Generic dropbox / Drive / local-path / operator-supplied item
-        prev_art = previous_receipt["artifact"]
-        curr_art = current_receipt["artifact"]
-        artifact_is_textual = str(prev_art["mime"]).startswith("text/") and str(curr_art["mime"]).startswith("text/")
-        if prev_art["sha256"] != curr_art["sha256"]:
-            if artifact_is_textual:
-                prev_text = _read_text_safe(reader, prev_art)
-                curr_text = _read_text_safe(reader, curr_art)
-                if prev_text is not None and curr_text is not None:
-                    sec_diff = _diff_section_lists(
-                        normalize_markdown_sections(prev_text),
-                        normalize_markdown_sections(curr_text),
-                    )
-                    if sec_diff or not resolved_policy.ignore_whitespace_and_macro_noise:
-                        changed_sections.update(sec_diff or ["body"])
-                        changed_fields.add("body")
-                        material_fields.add("body")
-                        material_reasons.add("prose_changed")
-                    else:
-                        trivial_reasons.add("whitespace_or_macro_noise")
-                else:
-                    changed_fields.add("artifact")
-                    material_fields.add("artifact")
-                    material_reasons.add("binary_artifact_changed")
-            else:
-                changed_fields.add("artifact")
-                material_fields.add("artifact")
-                material_reasons.add("binary_artifact_changed")
-        elif prev_ver != curr_ver:
-            changed_fields.add("upstream_version")
-
-        # Also compare companion renditions independently (e.g. when rendition changes on same binary artifact)
-        prev_rends = {str(r["role"]): r for r in (previous_receipt.get("renditions") or [])}
-        curr_rends = {str(r["role"]): r for r in (current_receipt.get("renditions") or [])}
-        for role in sorted(set(prev_rends) | set(curr_rends)):
-            pr = prev_rends.get(role)
-            cr = curr_rends.get(role)
-            if pr is None or cr is None:
-                changed_fields.add("body")
-                material_fields.add("body")
-                changed_sections.add("body")
-                material_reasons.add("prose_changed")
-            elif pr["sha256"] != cr["sha256"]:
-                p_txt = _read_text_safe(reader, pr)
-                c_txt = _read_text_safe(reader, cr)
-                if p_txt is not None and c_txt is not None and role in {"markdown", "plain-text"}:
-                    r_sec_diff = _diff_section_lists(
-                        normalize_markdown_sections(p_txt),
-                        normalize_markdown_sections(c_txt),
-                    )
-                    if r_sec_diff or not resolved_policy.ignore_whitespace_and_macro_noise:
-                        changed_sections.update(r_sec_diff or ["body"])
-                        changed_fields.add("body")
-                        material_fields.add("body")
-                        material_reasons.add("prose_changed")
-                    else:
-                        trivial_reasons.add("whitespace_or_macro_noise")
-                else:
-                    changed_fields.add("body")
-                    material_fields.add("body")
-                    changed_sections.add("body")
-                    material_reasons.add("prose_changed")
-
-    # 5. Final classification decision (strictly fail-closed toward material)
-    is_material = bool(
-        material_reasons
-        or material_fields
-        or changed_sections
-        or added_comments_count > 0
-        or att_added
-        or att_removed
-        or att_modified
+    strategy = (
+        _apply_jira_diff
+        if has_normalized_ticket
+        else _CONNECTOR_DIFF_STRATEGIES.get(connector, _apply_generic_diff)
     )
+    strategy(previous_receipt, current_receipt, reader, resolved_policy, state)
 
-    if is_material:
-        classification = "material"
-        if not material_reasons:
-            material_reasons.add("fields_changed")
-        reasons = sorted(material_reasons)
-    else:
-        raw_changed = (
-            prev_ver != curr_ver
-            or previous_receipt["artifact"]["sha256"] != current_receipt["artifact"]["sha256"]
-            or bool(changed_fields)
-            or bool(trivial_reasons)
-        )
-        if not raw_changed:
-            classification = "identical"
-            reasons = ["unchanged"]
-        else:
-            classification = "trivial"
-            if changed_fields and not (trivial_reasons - {"upstream_version_bumped"}):
-                if changed_fields != {"upstream_version"}:
-                    trivial_reasons.add("trivial_fields_only")
-            if not trivial_reasons:
-                trivial_reasons.add("trivial_fields_only")
-            reasons = sorted(trivial_reasons)
-
-    return validate_diff(
-        {
-            "schema": DIFF_SCHEMA,
-            "previous_receipt_id": prev_id,
-            "receipt_id": curr_id,
-            "previous_upstream_version": prev_ver,
-            "upstream_version": curr_ver,
-            "classification": classification,
-            "reasons": reasons,
-            "changed_fields": sorted(changed_fields),
-            "changed_sections": sorted(changed_sections),
-            "added_comments_count": added_comments_count,
-            "attachments_delta": attachments_delta,
-        }
+    classification, reasons = _finalize_classification(previous_receipt, current_receipt, state)
+    return _build_diff_envelope(
+        previous_receipt_id=prev_id,
+        receipt_id=curr_id,
+        previous_upstream_version=prev_ver,
+        upstream_version=curr_ver,
+        classification=classification,
+        reasons=reasons,
+        changed_fields=state.changed_fields,
+        changed_sections=state.changed_sections,
+        added_comments_count=state.added_comments_count,
+        attachments_delta=state.attachments_delta,
     )

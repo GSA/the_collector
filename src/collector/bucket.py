@@ -83,6 +83,11 @@ def assert_safe_storage_path(raw_path: Path | str, *, error_cls: type[Exception]
     return abs_path
 
 
+def paths_overlap(a: Path, b: Path) -> bool:
+    """True when two paths are equal or one is an ancestor of the other."""
+    return a == b or a in b.parents or b in a.parents
+
+
 def ensure_private_directory(directory: Path) -> None:
     """Refuse destinations with symlinks or inside a Git checkout that are not ignored by Git."""
     safe_dir = assert_safe_storage_path(directory)
@@ -343,6 +348,66 @@ def validate_via_chain(via: Any) -> list[dict[str, str]]:
     return via
 
 
+def _validate_receipt_origin(origin: Any) -> dict[str, Any]:
+    origin_keys = {"connector", "kind", "system", "instance", "upstream_version", "upstream_id", "locator"}
+    if not isinstance(origin, dict) or set(origin.keys()) != origin_keys:
+        raise BucketError("Invalid origin object keys")
+    if origin["connector"] not in CONNECTORS:
+        raise BucketError(f"Unsupported connector: {origin['connector']!r}")
+    if origin["kind"] not in ORIGIN_KINDS:
+        raise BucketError(f"Unsupported origin.kind: {origin['kind']!r}")
+    for key, max_len in (("system", 200), ("upstream_id", 1000), ("locator", 2000)):
+        val = origin[key]
+        if not isinstance(val, str) or not (1 <= len(val) <= max_len):
+            raise BucketError(f"Invalid origin.{key}: {val!r}")
+    for opt_key, max_len in (("instance", 500), ("upstream_version", 200)):
+        val = origin[opt_key]
+        if val is not None and (not isinstance(val, str) or not (1 <= len(val) <= max_len)):
+            raise BucketError(f"Invalid origin.{opt_key}: {val!r}")
+    if origin["kind"] in {"local-path", "operator-supplied"} and origin["upstream_version"] is not None:
+        raise BucketError(f"{origin['kind']} origins must not fabricate upstream_version (expected null)")
+    return origin
+
+
+def _validate_receipt_handling(handling: Any) -> None:
+    if not isinstance(handling, dict) or set(handling.keys()) != {"cui", "markings", "detected_banner", "source_scope"}:
+        raise BucketError("Invalid handling keys")
+    if type(handling["cui"]) is not bool:
+        raise BucketError("handling.cui must be a boolean")
+    if not isinstance(handling["markings"], list) or not all(
+        isinstance(m, str) and 1 <= len(m) <= 200 for m in handling["markings"]
+    ):
+        raise BucketError("handling.markings must be a list of non-empty strings")
+    if handling["detected_banner"] is not None and (
+        not isinstance(handling["detected_banner"], str) or len(handling["detected_banner"]) > 500
+    ):
+        raise BucketError("Invalid handling.detected_banner")
+    if handling["source_scope"] not in SOURCE_SCOPES:
+        raise BucketError(f"Invalid handling.source_scope: {handling['source_scope']!r}")
+
+
+def _validate_receipt_federation(receipt: dict[str, Any], *, federated: bool) -> None:
+    if federated != ("via" in receipt) or federated != ("federation" in receipt):
+        raise BucketError("Federated receipts (and only those) must carry both 'via' and 'federation'")
+    if not federated:
+        if not receipt_is_retained(receipt):
+            raise BucketError("Only federated reference receipts may carry non-retained blob references")
+        return
+    validate_via_chain(receipt["via"])
+    fed = receipt["federation"]
+    if not isinstance(fed, dict) or set(fed.keys()) != {"mode", "origin_connector"}:
+        raise BucketError("Invalid federation object keys")
+    if fed["mode"] not in PEER_MODES:
+        raise BucketError(f"Invalid federation.mode: {fed['mode']!r}")
+    if fed["origin_connector"] not in CONNECTORS - {FEDERATION_CONNECTOR}:
+        raise BucketError(f"Invalid federation.origin_connector: {fed['origin_connector']!r}")
+    refs_retained = [blob_is_retained(r) for r in (receipt["artifact"], *receipt["renditions"], *receipt["attachments"])]
+    if fed["mode"] == "reference" and any(refs_retained):
+        raise BucketError("reference receipts must mark every blob reference retained=false")
+    if fed["mode"] == "mirror" and not all(refs_retained):
+        raise BucketError("mirror receipts must retain every blob locally")
+
+
 def validate_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
     """Validate a collector.receipt/v1 dictionary against every contract invariant."""
     required = {
@@ -371,27 +436,7 @@ def validate_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
     if receipt["scan_completeness"] not in SCAN_COMPLETENESS:
         raise BucketError(f"Invalid scan_completeness: {receipt['scan_completeness']!r}")
 
-    origin = receipt["origin"]
-    origin_keys = {"connector", "kind", "system", "instance", "upstream_id", "upstream_version", "locator"}
-    if not isinstance(origin, dict) or set(origin.keys()) != origin_keys:
-        raise BucketError("Invalid origin object keys")
-    if origin["connector"] not in CONNECTORS:
-        raise BucketError(f"Unsupported connector: {origin['connector']!r}")
-    if origin["kind"] not in ORIGIN_KINDS:
-        raise BucketError(f"Unsupported origin.kind: {origin['kind']!r}")
-    for key, max_len in (("system", 200), ("upstream_id", 1000), ("locator", 2000)):
-        val = origin[key]
-        if not isinstance(val, str) or not (1 <= len(val) <= max_len):
-            raise BucketError(f"Invalid origin.{key}: {val!r}")
-    if origin["instance"] is not None:
-        if not isinstance(origin["instance"], str) or not (1 <= len(origin["instance"]) <= 500):
-            raise BucketError(f"Invalid origin.instance: {origin['instance']!r}")
-    if origin["upstream_version"] is not None:
-        if not isinstance(origin["upstream_version"], str) or not (1 <= len(origin["upstream_version"]) <= 200):
-            raise BucketError(f"Invalid origin.upstream_version: {origin['upstream_version']!r}")
-    if origin["kind"] in {"local-path", "operator-supplied"} and origin["upstream_version"] is not None:
-        raise BucketError(f"{origin['kind']} origins must not fabricate upstream_version (expected null)")
-
+    origin = _validate_receipt_origin(receipt["origin"])
     _validate_blob_ref(receipt["artifact"])
     if not isinstance(receipt["renditions"], list):
         raise BucketError("renditions must be a list")
@@ -401,45 +446,10 @@ def validate_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
         raise BucketError("attachments must be a list")
     for item in receipt["attachments"]:
         _validate_blob_ref(item, allow_attachment_id=True)
-
-    handling = receipt["handling"]
-    if not isinstance(handling, dict) or set(handling.keys()) != {"cui", "markings", "detected_banner", "source_scope"}:
-        raise BucketError("Invalid handling keys")
-    if type(handling["cui"]) is not bool:
-        raise BucketError("handling.cui must be a boolean")
-    if not isinstance(handling["markings"], list) or not all(
-        isinstance(m, str) and 1 <= len(m) <= 200 for m in handling["markings"]
-    ):
-        raise BucketError("handling.markings must be a list of non-empty strings")
-    if handling["detected_banner"] is not None and (
-        not isinstance(handling["detected_banner"], str) or len(handling["detected_banner"]) > 500
-    ):
-        raise BucketError("Invalid handling.detected_banner")
-    if handling["source_scope"] not in SOURCE_SCOPES:
-        raise BucketError(f"Invalid handling.source_scope: {handling['source_scope']!r}")
+    _validate_receipt_handling(receipt["handling"])
     if not isinstance(receipt["metadata"], dict):
         raise BucketError("metadata must be an object")
-
-    federated = origin["connector"] == FEDERATION_CONNECTOR
-    if federated != ("via" in receipt) or federated != ("federation" in receipt):
-        raise BucketError("Federated receipts (and only those) must carry both 'via' and 'federation'")
-    if federated:
-        validate_via_chain(receipt["via"])
-        fed = receipt["federation"]
-        if not isinstance(fed, dict) or set(fed.keys()) != {"mode", "origin_connector"}:
-            raise BucketError("Invalid federation object keys")
-        if fed["mode"] not in PEER_MODES:
-            raise BucketError(f"Invalid federation.mode: {fed['mode']!r}")
-        if fed["origin_connector"] not in CONNECTORS - {FEDERATION_CONNECTOR}:
-            raise BucketError(f"Invalid federation.origin_connector: {fed['origin_connector']!r}")
-        all_refs = (receipt["artifact"], *receipt["renditions"], *receipt["attachments"])
-        refs_retained = [blob_is_retained(r) for r in all_refs]
-        if fed["mode"] == "reference" and any(refs_retained):
-            raise BucketError("reference receipts must mark every blob reference retained=false")
-        if fed["mode"] == "mirror" and not all(refs_retained):
-            raise BucketError("mirror receipts must retain every blob locally")
-    elif not receipt_is_retained(receipt):
-        raise BucketError("Only federated reference receipts may carry non-retained blob references")
+    _validate_receipt_federation(receipt, federated=origin["connector"] == FEDERATION_CONNECTOR)
     return receipt
 
 
@@ -840,90 +850,107 @@ class CollectorBucket:
             write_private_bytes(manifest_file, canonical_json_bytes(loaded))
             return str(loaded["collector_id"])
 
-    def _update_upstream_index(
+    @staticmethod
+    def _new_upstream_index_entry(receipt: Mapping[str, Any]) -> dict[str, Any]:
+        origin = receipt["origin"]
+        return {
+            "origin": {
+                "connector": origin["connector"],
+                "system": origin["system"],
+                "instance": origin["instance"],
+                "upstream_id": origin["upstream_id"],
+            },
+            "latest_receipt_id": None,
+            "latest_material_receipt_id": None,
+            "latest_diff": None,
+            "last_change_seq": None,
+            "history": [],
+        }
+
+    def _reconcile_same_latest_receipt(
+        self,
+        *,
+        key: str,
+        index_path: Path,
+        entry: dict[str, Any],
+        receipt: dict[str, Any],
+        policy: DiffPolicy,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Return `(identical_diff, None)` when change-feed already recorded `receipt`, else `(None, recovered_prev)`."""
+        from collector.changes import read_all_changes
+
+        events = read_all_changes(self)
+        last_for_key = next((ev for ev in reversed(events) if ev["upstream_key"] == key), None)
+        if last_for_key is not None and last_for_key["receipt_id"] == receipt["receipt_id"]:
+            if entry.get("last_change_seq") != last_for_key["seq"]:
+                entry["last_change_seq"] = last_for_key["seq"]
+                write_private_bytes(index_path, canonical_json_bytes(entry))
+            return classify_receipt_diff(receipt, receipt, bucket=self, policy=policy), None
+        for hist in reversed(entry.get("history") or ()):
+            if hist.get("receipt_id") == receipt["receipt_id"]:
+                return None, hist.get("previous_receipt_id")
+        return None, None
+
+    def _classify_upstream_transition(
+        self,
+        prev_latest: str | None,
+        receipt: dict[str, Any],
+        *,
+        policy: DiffPolicy,
+    ) -> dict[str, Any]:
+        from collector.changes import normalize_diff_info
+
+        prev_receipt = self.get_receipt(prev_latest) if prev_latest else None
+        # Reference receipts have no local bytes to read; diffing then fails closed to material
+        # unless the peer's own classification is supplied through metadata["diff"].
+        diff_bucket = (
+            self
+            if receipt_is_retained(receipt) and (prev_receipt is None or receipt_is_retained(prev_receipt))
+            else None
+        )
+        diff = classify_receipt_diff(prev_receipt, receipt, bucket=diff_bucket, policy=policy)
+        meta_diff = (receipt.get("metadata") or {}).get("diff")
+        if isinstance(meta_diff, Mapping):
+            norm_override = normalize_diff_info(receipt, previous_receipt_id=prev_latest, diff=meta_diff)
+            diff = {
+                **diff,
+                "classification": norm_override["classification"],
+                "changed_fields": norm_override["changed_fields"] or diff["changed_fields"],
+                "changed_sections": norm_override["changed_sections"] or diff["changed_sections"],
+            }
+        return diff
+
+    def sync_upstream_index(
         self,
         receipt: dict[str, Any],
         *,
         policy: DiffPolicy | None = None,
     ) -> dict[str, Any]:
-        from collector.changes import (
-            append_change_event,
-            is_material_classification,
-            normalize_diff_info,
-            read_all_changes,
-        )
+        """Advance or verify the upstream index and change feed for `receipt`."""
+        from collector.changes import append_change_event, is_material_classification
 
         active_policy = policy or self.diff_policy
         with self.lock():
             key = receipt_upstream_key(receipt)
             index_path = self._safe_subpath("index", "by-upstream", f"{key}.json")
-            if index_path.exists():
-                entry = json.loads(index_path.read_text(encoding="utf-8"))
-            else:
-                entry = {
-                    "origin": {
-                        "connector": receipt["origin"]["connector"],
-                        "system": receipt["origin"]["system"],
-                        "instance": receipt["origin"]["instance"],
-                        "upstream_id": receipt["origin"]["upstream_id"],
-                    },
-                    "latest_receipt_id": None,
-                    "latest_material_receipt_id": None,
-                    "latest_diff": None,
-                    "last_change_seq": None,
-                    "history": [],
-                }
+            entry = (
+                json.loads(index_path.read_text(encoding="utf-8"))
+                if index_path.exists()
+                else self._new_upstream_index_entry(receipt)
+            )
             prev_latest = entry.get("latest_receipt_id")
             if prev_latest == receipt["receipt_id"]:
-                identical_diff = classify_receipt_diff(
-                    receipt,
-                    receipt,
-                    bucket=self,
+                identical_diff, prev_latest = self._reconcile_same_latest_receipt(
+                    key=key,
+                    index_path=index_path,
+                    entry=entry,
+                    receipt=receipt,
                     policy=active_policy,
                 )
-                # Verify that the transition to this latest_receipt_id was durably recorded in changes.jsonl.
-                events = read_all_changes(self)
-                last_for_key = next((ev for ev in reversed(events) if ev["upstream_key"] == key), None)
-                if last_for_key is not None and last_for_key["receipt_id"] == receipt["receipt_id"]:
-                    if entry.get("last_change_seq") != last_for_key["seq"]:
-                        entry["last_change_seq"] = last_for_key["seq"]
-                        write_private_bytes(index_path, canonical_json_bytes(entry))
+                if identical_diff is not None:
                     return identical_diff
-                # Interrupted transition recovery: determine predecessor from the last recorded history entry.
-                prev_latest = None
-                for hist in reversed(entry.get("history") or ()):
-                    if hist.get("receipt_id") == receipt["receipt_id"]:
-                        prev_latest = hist.get("previous_receipt_id")
-                        break
 
-            prev_receipt = self.get_receipt(prev_latest) if prev_latest else None
-            # Reference receipts have no local bytes to read; diffing then fails closed to material
-            # unless the peer's own classification is supplied through metadata["diff"].
-            diff_bucket = (
-                self
-                if receipt_is_retained(receipt) and (prev_receipt is None or receipt_is_retained(prev_receipt))
-                else None
-            )
-            diff = classify_receipt_diff(
-                prev_receipt,
-                receipt,
-                bucket=diff_bucket,
-                policy=active_policy,
-            )
-            # Allow explicit metadata["diff"] overrides on receipts when supplied by callers/tests.
-            meta_diff = (receipt.get("metadata") or {}).get("diff")
-            if isinstance(meta_diff, Mapping):
-                norm_override = normalize_diff_info(
-                    receipt,
-                    previous_receipt_id=prev_latest,
-                    diff=meta_diff,
-                )
-                diff = {
-                    **diff,
-                    "classification": norm_override["classification"],
-                    "changed_fields": norm_override["changed_fields"] or diff["changed_fields"],
-                    "changed_sections": norm_override["changed_sections"] or diff["changed_sections"],
-                }
+            diff = self._classify_upstream_transition(prev_latest, receipt, policy=active_policy)
             diff_info = {
                 "classification": diff["classification"],
                 "changed_fields": diff["changed_fields"],
@@ -937,9 +964,7 @@ class CollectorBucket:
                 "upstream_version": receipt["origin"]["upstream_version"],
                 "artifact_sha256": receipt["artifact"]["sha256"],
                 "scan_completeness": receipt["scan_completeness"],
-                "classification": diff["classification"],
-                "changed_fields": diff["changed_fields"],
-                "changed_sections": diff["changed_sections"],
+                **diff_info,
                 "diff": diff,
             }
             if not any(h["receipt_id"] == receipt["receipt_id"] for h in entry["history"]):
@@ -958,6 +983,14 @@ class CollectorBucket:
                 entry["latest_material_receipt_id"] = receipt["receipt_id"]
             write_private_bytes(index_path, canonical_json_bytes(entry))
             return diff
+
+    def _update_upstream_index(
+        self,
+        receipt: dict[str, Any],
+        *,
+        policy: DiffPolicy | None = None,
+    ) -> dict[str, Any]:
+        return self.sync_upstream_index(receipt, policy=policy)
 
     def get_upstream_index(self, origin_or_key: Mapping[str, Any] | str) -> dict[str, Any] | None:
         key = origin_or_key if isinstance(origin_or_key, str) else compute_upstream_key(dict(origin_or_key))

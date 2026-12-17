@@ -15,11 +15,19 @@ from collector.bucket import (
     CollectorBucket,
     RenditionInput,
     StoredReceipt,
-    assert_safe_storage_path,
     canonical_json_bytes,
     read_regular_file_bytes,
 )
-from collector.connectors import ConnectorError, HttpOpener, http_get_bytes, http_get_json, select_unretained
+from collector.connectors import (
+    ConnectorError,
+    HttpOpener,
+    dedupe_nonempty_ids,
+    finalize_scan_result,
+    http_get_bytes,
+    http_get_json,
+    iter_local_source_files,
+    select_unretained,
+)
 from collector.constants import CONFLUENCE_CONNECTOR, DEFAULT_OVERLAP_SECONDS, JIRA_CONNECTOR, JIRA_KEY_RE
 from collector.cursors import (
     CursorStore,
@@ -496,6 +504,134 @@ class AtlassianClient:
             verify=lambda item: self._verify_jira_issue_allowed(item, allow_projects),
         )
 
+    def _discover_jira_targets(
+        self,
+        bucket: CollectorBucket,
+        *,
+        base_keys: list[str],
+        jql: str | None,
+        limit: int,
+        use_incremental: bool,
+        watermark_updated_at: str | None,
+        overlap_seconds: int,
+        include_attachments: bool,
+        explicit_cui: bool,
+        markings_list: list[str],
+        source_scope: str,
+        allow_projects: Sequence[str] | None,
+    ) -> tuple[list[str], set[str], dict[str, str | None], dict[str, StoredReceipt]]:
+        target_keys = list(base_keys)
+        jql_keys: set[str] = set()
+        search_versions: dict[str, str | None] = {}
+        preflight_hits: dict[str, StoredReceipt] = {}
+        if not jql or limit <= 0:
+            return target_keys, jql_keys, search_versions, preflight_hits
+        if use_incremental:
+            effective_jql = build_incremental_jql(jql, watermark_updated_at, overlap_seconds=overlap_seconds)
+            search_items, preflight_hits = self._search_jira_incremental(
+                bucket,
+                effective_jql,
+                limit=limit,
+                include_attachments=include_attachments,
+                explicit_cui=explicit_cui,
+                explicit_markings=markings_list,
+                source_scope=source_scope,
+                seen_keys=set(target_keys),
+                allow_projects=allow_projects,
+            )
+        else:
+            search_items = self.search_jira(jql, limit=limit, allow_projects=allow_projects)
+        for item in search_items:
+            key = str(item["key"])
+            search_versions[key] = str((item.get("fields") or {}).get("updated") or "").strip() or None
+            jql_keys.add(key)
+            if key not in target_keys:
+                target_keys.append(key)
+        return target_keys, jql_keys, search_versions, preflight_hits
+
+    def _collect_jira_attachments(
+        self, raw_attachments: Iterable[dict[str, Any]]
+    ) -> tuple[list[AttachmentInput], list[str]]:
+        attachments: list[AttachmentInput] = []
+        errors: list[str] = []
+        for att in raw_attachments:
+            att_id = str(att.get("id") or sanitize_filename(str(att.get("filename") or "attachment")))
+            att_name = sanitize_filename(str(att.get("filename") or f"att-{att_id}.bin"))
+            content_url = att.get("content")
+            if not content_url:
+                errors.append(f"attachment {att_id} missing content URL")
+                continue
+            try:
+                att_bytes = self._get_bytes(str(content_url), accept="*/*", timeout=120)
+                attachments.append(
+                    AttachmentInput(
+                        attachment_id=att_id,
+                        filename=att_name,
+                        data=att_bytes,
+                        mime=str(att.get("mimeType") or guess_mime(att_name)),
+                    )
+                )
+            except AtlassianError as exc:
+                errors.append(f"attachment {att_id} ({att_name}): {exc}")
+        return attachments, errors
+
+    def _record_jira_issue(
+        self,
+        bucket: CollectorBucket,
+        *,
+        key: str,
+        issue: dict[str, Any],
+        updated: str | None,
+        include_attachments: bool,
+        explicit_cui: bool,
+        markings_list: list[str],
+        source_scope: str,
+    ) -> StoredReceipt:
+        fields = issue.get("fields") or {}
+        raw_json = canonical_json_bytes(issue)
+        md_bytes = jira_issue_to_markdown(issue, self.base_url).encode("utf-8")
+        renditions = build_jira_ticket_renditions(
+            key,
+            normalized_ticket=jira_issue_to_normalized(issue, self.base_url),
+            markdown_bytes=md_bytes,
+        )
+        attachments, errors = (
+            self._collect_jira_attachments(fields.get("attachment") or []) if include_attachments else ([], [])
+        )
+        handling = detect_handling(
+            md_bytes,
+            mime="text/markdown",
+            explicit_cui=explicit_cui,
+            explicit_markings=markings_list,
+            source_scope=source_scope,
+        )
+        completeness, metadata = finalize_scan_result(
+            {
+                "issue_id": str(issue.get("id") or ""),
+                "issue_key": key,
+                "status": str((fields.get("status") or {}).get("name") or ""),
+            },
+            include_attachments=include_attachments,
+            errors=errors,
+        )
+        return bucket.record(
+            connector=JIRA_CONNECTOR,
+            origin_kind="declared-remote",
+            system="jira",
+            instance=self.base_url,
+            upstream_id=key,
+            upstream_version=updated,
+            locator=f"{self.base_url}/browse/{key}",
+            artifact_bytes=raw_json,
+            artifact_filename=f"{key}.json",
+            artifact_mime="application/json",
+            renditions=renditions,
+            attachments=attachments,
+            handling=handling,
+            metadata=metadata,
+            scan_completeness=completeness,
+        )
+
     def collect_jira_issues(
         self,
         bucket: CollectorBucket,
@@ -514,7 +650,7 @@ class AtlassianClient:
         profile: str = "default",
         cursor_store: CursorStore | None = None,
     ) -> list[StoredReceipt]:
-        key_list = list(dict.fromkeys(str(k).strip() for k in keys if str(k).strip()))
+        key_list = dedupe_nonempty_ids(keys)
         if allow_projects is not None:
             for key in key_list:
                 assert_jira_key_allowed(key, allow_projects, error_cls=AtlassianError)
@@ -530,38 +666,20 @@ class AtlassianClient:
             include_attachments=include_attachments,
         )
         prior_cursor = store.get_cursor("jira", scope_key, profile=profile) if use_incremental else None
-
-        target_keys = list(key_list)
-        search_versions: dict[str, str | None] = {}
-        preflight_hits: dict[str, StoredReceipt] = {}
-        jql_keys: set[str] = set()
-        if jql and limit > 0:
-            if use_incremental:
-                effective_jql = build_incremental_jql(
-                    jql,
-                    prior_cursor.watermark_updated_at if prior_cursor else None,
-                    overlap_seconds=overlap_seconds,
-                )
-                search_items, preflight_hits = self._search_jira_incremental(
-                    bucket,
-                    effective_jql,
-                    limit=limit,
-                    include_attachments=include_attachments,
-                    explicit_cui=explicit_cui,
-                    explicit_markings=markings_list,
-                    source_scope=source_scope,
-                    seen_keys=set(target_keys),
-                    allow_projects=allow_projects,
-                )
-            else:
-                search_items = self.search_jira(jql, limit=limit, allow_projects=allow_projects)
-            for item in search_items:
-                k = str(item["key"])
-                item_fields = item.get("fields") or {}
-                search_versions[k] = str(item_fields.get("updated") or "").strip() or None
-                jql_keys.add(k)
-                if k not in target_keys:
-                    target_keys.append(k)
+        target_keys, jql_keys, search_versions, preflight_hits = self._discover_jira_targets(
+            bucket,
+            base_keys=key_list,
+            jql=jql,
+            limit=limit,
+            use_incremental=use_incremental,
+            watermark_updated_at=prior_cursor.watermark_updated_at if prior_cursor else None,
+            overlap_seconds=overlap_seconds,
+            include_attachments=include_attachments,
+            explicit_cui=explicit_cui,
+            markings_list=markings_list,
+            source_scope=source_scope,
+            allow_projects=allow_projects,
+        )
 
         stored: list[StoredReceipt] = []
         observed_versions: list[str | None] = []
@@ -610,72 +728,16 @@ class AtlassianClient:
                     skipped_count += 1
                     continue
 
-            raw_json = canonical_json_bytes(issue)
-            md_bytes = jira_issue_to_markdown(issue, self.base_url).encode("utf-8")
-            renditions = build_jira_ticket_renditions(
-                key,
-                normalized_ticket=jira_issue_to_normalized(issue, self.base_url),
-                markdown_bytes=md_bytes,
-            )
-
-            attachments: list[AttachmentInput] = []
-            errors: list[str] = []
-            if include_attachments:
-                for att in fields.get("attachment") or []:
-                    att_id = str(att.get("id") or sanitize_filename(str(att.get("filename") or "attachment")))
-                    att_name = sanitize_filename(str(att.get("filename") or f"att-{att_id}.bin"))
-                    content_url = att.get("content")
-                    if not content_url:
-                        errors.append(f"attachment {att_id} missing content URL")
-                        continue
-                    try:
-                        att_bytes = self._get_bytes(str(content_url), accept="*/*", timeout=120)
-                        attachments.append(
-                            AttachmentInput(
-                                attachment_id=att_id,
-                                filename=att_name,
-                                data=att_bytes,
-                                mime=str(att.get("mimeType") or guess_mime(att_name)),
-                            )
-                        )
-                    except AtlassianError as exc:
-                        errors.append(f"attachment {att_id} ({att_name}): {exc}")
-
-            handling = detect_handling(
-                md_bytes,
-                mime="text/markdown",
-                explicit_cui=explicit_cui,
-                explicit_markings=markings_list,
-                source_scope=source_scope,
-            )
-            completeness = "partial" if errors else "complete"
-            metadata: dict[str, Any] = {
-                "issue_id": str(issue.get("id") or ""),
-                "issue_key": key,
-                "status": str((fields.get("status") or {}).get("name") or ""),
-            }
-            if not include_attachments:
-                metadata["attachments_skipped"] = True
-            if errors:
-                metadata["errors"] = errors
-
             stored.append(
-                bucket.record(
-                    connector=JIRA_CONNECTOR,
-                    origin_kind="declared-remote",
-                    system="jira",
-                    instance=self.base_url,
-                    upstream_id=key,
-                    upstream_version=updated,
-                    locator=f"{self.base_url}/browse/{key}",
-                    artifact_bytes=raw_json,
-                    artifact_filename=f"{key}.json",
-                    artifact_mime="application/json",
-                    renditions=renditions,
-                    attachments=attachments,
-                    handling=handling,
-                    metadata=metadata,
-                    scan_completeness=completeness,
+                self._record_jira_issue(
+                    bucket,
+                    key=key,
+                    issue=issue,
+                    updated=updated,
+                    include_attachments=include_attachments,
+                    explicit_cui=explicit_cui,
+                    markings_list=markings_list,
+                    source_scope=source_scope,
                 )
             )
 
@@ -855,6 +917,181 @@ class AtlassianClient:
             verify=lambda item: self._verify_confluence_page_allowed(item, allow_spaces),
         )
 
+    @staticmethod
+    def _resolve_confluence_query(
+        space_key: str | None,
+        cql: str | None,
+        allow_spaces: Sequence[str] | None,
+    ) -> str | None:
+        if not space_key or cql:
+            return cql
+        if allow_spaces is not None:
+            space_key = assert_confluence_space_allowed(space_key, allow_spaces, error_cls=AtlassianError)
+        elif not re.fullmatch(r"[A-Za-z0-9_~-]+", space_key):
+            raise AtlassianError(f"Invalid Confluence space key: {space_key!r}")
+        return f'space = "{space_key}" AND type = page ORDER BY id ASC'
+
+    def _discover_confluence_targets(
+        self,
+        bucket: CollectorBucket,
+        *,
+        base_ids: list[str],
+        query_cql: str | None,
+        limit: int,
+        use_incremental: bool,
+        watermark_updated_at: str | None,
+        overlap_seconds: int,
+        include_attachments: bool,
+        explicit_cui: bool,
+        markings_list: list[str],
+        source_scope: str,
+        allow_spaces: Sequence[str] | None,
+    ) -> tuple[list[str], set[str], dict[str, str | None], dict[str, StoredReceipt]]:
+        target_ids = list(base_ids)
+        cql_ids: set[str] = set()
+        search_timestamps: dict[str, str | None] = {}
+        preflight_hits: dict[str, StoredReceipt] = {}
+        if not query_cql or limit <= 0:
+            return target_ids, cql_ids, search_timestamps, preflight_hits
+        if use_incremental:
+            effective_cql = build_incremental_cql(query_cql, watermark_updated_at, overlap_seconds=overlap_seconds)
+            search_items, preflight_hits = self._search_confluence_incremental(
+                bucket,
+                effective_cql,
+                limit=limit,
+                include_attachments=include_attachments,
+                explicit_cui=explicit_cui,
+                explicit_markings=markings_list,
+                source_scope=source_scope,
+                seen_ids=set(target_ids),
+                allow_spaces=allow_spaces,
+            )
+        else:
+            search_items = self.search_confluence_pages(query_cql, limit=limit, allow_spaces=allow_spaces)
+        for item in search_items:
+            pid = str(item["id"])
+            ver_obj = item.get("version") or {}
+            search_timestamps[pid] = str(ver_obj.get("when") or ver_obj.get("createdAt") or "").strip() or None
+            cql_ids.add(pid)
+            if pid not in target_ids:
+                target_ids.append(pid)
+        return target_ids, cql_ids, search_timestamps, preflight_hits
+
+    def _collect_confluence_attachments(
+        self,
+        canonical_id: str,
+        *,
+        attachment_page_limit: int,
+    ) -> tuple[list[AttachmentInput], list[str]]:
+        attachments: list[AttachmentInput] = []
+        errors: list[str] = []
+        att_items = self._paginate_confluence(
+            f"/rest/api/content/{canonical_id}/child/attachment",
+            page_limit=attachment_page_limit,
+            errors=errors,
+            error_prefix="attachment listing failed",
+        )
+        for att in att_items:
+            att_id = str(att.get("id") or "att")
+            att_title = sanitize_filename(str(att.get("title") or f"{att_id}.bin"))
+            download_rel = (att.get("_links") or {}).get("download")
+            if not download_rel:
+                errors.append(f"attachment {att_id} missing download link")
+                continue
+            download_url = (
+                download_rel
+                if str(download_rel).startswith(("https://", "http://"))
+                else f"{self.confluence_base}/{str(download_rel).lstrip('/')}"
+            )
+            try:
+                att_bytes = self._get_bytes(download_url, accept="*/*", timeout=120)
+                media_type = (att.get("metadata") or {}).get("mediaType") or guess_mime(att_title)
+                attachments.append(
+                    AttachmentInput(
+                        attachment_id=att_id,
+                        filename=att_title,
+                        data=att_bytes,
+                        mime=str(media_type),
+                    )
+                )
+            except AtlassianError as exc:
+                errors.append(f"attachment {att_id} ({att_title}): {exc}")
+        return attachments, errors
+
+    def _record_confluence_page(
+        self,
+        bucket: CollectorBucket,
+        *,
+        canonical_id: str,
+        page: dict[str, Any],
+        upstream_version: str | None,
+        include_attachments: bool,
+        attachment_page_limit: int,
+        explicit_cui: bool,
+        markings_list: list[str],
+        source_scope: str,
+    ) -> StoredReceipt:
+        webui = ((page.get("_links") or {}).get("webui") or f"/pages/{canonical_id}").lstrip("/")
+        raw_json = canonical_json_bytes(page)
+        storage_xhtml = (((page.get("body") or {}).get("storage") or {}).get("value") or "").encode("utf-8")
+        md_bytes = confluence_page_to_markdown(page, self.confluence_base).encode("utf-8")
+
+        renditions = [
+            RenditionInput(
+                role="markdown",
+                data=md_bytes,
+                filename=f"confluence-{canonical_id}.md",
+                mime="text/markdown",
+            )
+        ]
+        if storage_xhtml:
+            renditions.append(
+                RenditionInput(
+                    role="storage-xhtml",
+                    data=storage_xhtml,
+                    filename=f"confluence-{canonical_id}.xhtml",
+                    mime="application/xhtml+xml",
+                )
+            )
+        attachments, errors = (
+            self._collect_confluence_attachments(canonical_id, attachment_page_limit=attachment_page_limit)
+            if include_attachments
+            else ([], [])
+        )
+        handling = detect_handling(
+            md_bytes,
+            mime="text/markdown",
+            explicit_cui=explicit_cui,
+            explicit_markings=markings_list,
+            source_scope=source_scope,
+        )
+        completeness, metadata = finalize_scan_result(
+            {
+                "page_id": canonical_id,
+                "title": str(page.get("title") or ""),
+                "space_key": str((page.get("space") or {}).get("key") or ""),
+            },
+            include_attachments=include_attachments,
+            errors=errors,
+        )
+        return bucket.record(
+            connector=CONFLUENCE_CONNECTOR,
+            origin_kind="declared-remote",
+            system="confluence",
+            instance=self.confluence_base,
+            upstream_id=canonical_id,
+            upstream_version=upstream_version,
+            locator=f"{self.confluence_base}/{webui}",
+            artifact_bytes=raw_json,
+            artifact_filename=f"confluence-{canonical_id}.json",
+            artifact_mime="application/json",
+            renditions=renditions,
+            attachments=attachments,
+            handling=handling,
+            metadata=metadata,
+            scan_completeness=completeness,
+        )
+
     def collect_confluence(
         self,
         bucket: CollectorBucket,
@@ -877,7 +1114,7 @@ class AtlassianClient:
     ) -> list[StoredReceipt]:
         if allow_spaces is not None and not tuple(s.strip() for s in allow_spaces if s.strip()):
             raise AtlassianError("Profile does not allow any Confluence spaces (fail-closed)")
-        pid_list = list(dict.fromkeys(str(pid).strip() for pid in page_ids if str(pid).strip()))
+        pid_list = dedupe_nonempty_ids(page_ids)
         markings_list = list(explicit_markings)
         use_incremental = bool(incremental and not full_rescan)
         use_preflight = not full_rescan
@@ -891,49 +1128,21 @@ class AtlassianClient:
             include_attachments=include_attachments,
         )
         prior_cursor = store.get_cursor("confluence", scope_key, profile=profile) if use_incremental else None
-
-        target_ids = list(pid_list)
-        search_timestamps: dict[str, str | None] = {}
-        preflight_hits: dict[str, StoredReceipt] = {}
-        cql_ids: set[str] = set()
-        query_cql = cql
-        if space_key and not query_cql:
-            if allow_spaces is not None:
-                space_key = assert_confluence_space_allowed(
-                    space_key, allow_spaces, error_cls=AtlassianError
-                )
-            elif not re.fullmatch(r"[A-Za-z0-9_~-]+", space_key):
-                raise AtlassianError(f"Invalid Confluence space key: {space_key!r}")
-            query_cql = f'space = "{space_key}" AND type = page ORDER BY id ASC'
-        if query_cql and limit > 0:
-            if use_incremental:
-                effective_cql = build_incremental_cql(
-                    query_cql,
-                    prior_cursor.watermark_updated_at if prior_cursor else None,
-                    overlap_seconds=overlap_seconds,
-                )
-                search_items, preflight_hits = self._search_confluence_incremental(
-                    bucket,
-                    effective_cql,
-                    limit=limit,
-                    include_attachments=include_attachments,
-                    explicit_cui=explicit_cui,
-                    explicit_markings=markings_list,
-                    source_scope=source_scope,
-                    seen_ids=set(target_ids),
-                    allow_spaces=allow_spaces,
-                )
-            else:
-                search_items = self.search_confluence_pages(
-                    query_cql, limit=limit, allow_spaces=allow_spaces
-                )
-            for item in search_items:
-                pid = str(item["id"])
-                ver_obj = item.get("version") or {}
-                search_timestamps[pid] = str(ver_obj.get("when") or ver_obj.get("createdAt") or "").strip() or None
-                cql_ids.add(pid)
-                if pid not in target_ids:
-                    target_ids.append(pid)
+        query_cql = self._resolve_confluence_query(space_key, cql, allow_spaces)
+        target_ids, cql_ids, search_timestamps, preflight_hits = self._discover_confluence_targets(
+            bucket,
+            base_ids=pid_list,
+            query_cql=query_cql,
+            limit=limit,
+            use_incremental=use_incremental,
+            watermark_updated_at=prior_cursor.watermark_updated_at if prior_cursor else None,
+            overlap_seconds=overlap_seconds,
+            include_attachments=include_attachments,
+            explicit_cui=explicit_cui,
+            markings_list=markings_list,
+            source_scope=source_scope,
+            allow_spaces=allow_spaces,
+        )
 
         stored: list[StoredReceipt] = []
         observed_versions: list[str | None] = []
@@ -973,101 +1182,17 @@ class AtlassianClient:
                     skipped_count += 1
                     continue
 
-            webui = ((page.get("_links") or {}).get("webui") or f"/pages/{canonical_id}").lstrip("/")
-            locator = f"{self.confluence_base}/{webui}"
-
-            raw_json = canonical_json_bytes(page)
-            storage_xhtml = (((page.get("body") or {}).get("storage") or {}).get("value") or "").encode("utf-8")
-            md_bytes = confluence_page_to_markdown(page, self.confluence_base).encode("utf-8")
-
-            renditions = [
-                RenditionInput(
-                    role="markdown",
-                    data=md_bytes,
-                    filename=f"confluence-{canonical_id}.md",
-                    mime="text/markdown",
-                ),
-            ]
-            if storage_xhtml:
-                renditions.append(
-                    RenditionInput(
-                        role="storage-xhtml",
-                        data=storage_xhtml,
-                        filename=f"confluence-{canonical_id}.xhtml",
-                        mime="application/xhtml+xml",
-                    )
-                )
-
-            attachments: list[AttachmentInput] = []
-            errors: list[str] = []
-            if include_attachments:
-                att_items = self._paginate_confluence(
-                    f"/rest/api/content/{canonical_id}/child/attachment",
-                    page_limit=attachment_page_limit,
-                    errors=errors,
-                    error_prefix="attachment listing failed",
-                )
-                for att in att_items:
-                    att_id = str(att.get("id") or "att")
-                    att_title = sanitize_filename(str(att.get("title") or f"{att_id}.bin"))
-                    download_rel = (att.get("_links") or {}).get("download")
-                    if not download_rel:
-                        errors.append(f"attachment {att_id} missing download link")
-                        continue
-                    download_url = (
-                        download_rel
-                        if str(download_rel).startswith(("https://", "http://"))
-                        else f"{self.confluence_base}/{str(download_rel).lstrip('/')}"
-                    )
-                    try:
-                        att_bytes = self._get_bytes(download_url, accept="*/*", timeout=120)
-                        media_type = (att.get("metadata") or {}).get("mediaType") or guess_mime(att_title)
-                        attachments.append(
-                            AttachmentInput(
-                                attachment_id=att_id,
-                                filename=att_title,
-                                data=att_bytes,
-                                mime=str(media_type),
-                            )
-                        )
-                    except AtlassianError as exc:
-                        errors.append(f"attachment {att_id} ({att_title}): {exc}")
-
-            handling = detect_handling(
-                md_bytes,
-                mime="text/markdown",
-                explicit_cui=explicit_cui,
-                explicit_markings=markings_list,
-                source_scope=source_scope,
-            )
-            completeness = "partial" if errors else "complete"
-            metadata: dict[str, Any] = {
-                "page_id": canonical_id,
-                "title": str(page.get("title") or ""),
-                "space_key": str((page.get("space") or {}).get("key") or ""),
-            }
-            if not include_attachments:
-                metadata["attachments_skipped"] = True
-            if errors:
-                metadata["errors"] = errors
-
             stored.append(
-                bucket.record(
-                    connector=CONFLUENCE_CONNECTOR,
-                    origin_kind="declared-remote",
-                    system="confluence",
-                    instance=self.confluence_base,
-                    upstream_id=canonical_id,
+                self._record_confluence_page(
+                    bucket,
+                    canonical_id=canonical_id,
+                    page=page,
                     upstream_version=upstream_version,
-                    locator=locator,
-                    artifact_bytes=raw_json,
-                    artifact_filename=f"confluence-{canonical_id}.json",
-                    artifact_mime="application/json",
-                    renditions=renditions,
-                    attachments=attachments,
-                    handling=handling,
-                    metadata=metadata,
-                    scan_completeness=completeness,
+                    include_attachments=include_attachments,
+                    attachment_page_limit=attachment_page_limit,
+                    explicit_cui=explicit_cui,
+                    markings_list=markings_list,
+                    source_scope=source_scope,
                 )
             )
 
@@ -1094,11 +1219,12 @@ def collect_jira_xml(
     allow_projects: Sequence[str] | None = None,
 ) -> list[StoredReceipt]:
     """Ingest a local Jira RSS/XML file or directory of .xml files into the bucket."""
-    target = assert_safe_storage_path(source_path, error_cls=AtlassianError)
-    if target.is_dir():
-        xml_files = sorted(p for p in target.glob("*.xml") if p.is_file() and not p.is_symlink())
-    else:
-        xml_files = [target]
+    _, xml_files = iter_local_source_files(
+        source_path,
+        glob_pattern="*.xml",
+        recursive=False,
+        error_cls=AtlassianError,
+    )
 
     stored: list[StoredReceipt] = []
     for xml_file in xml_files:
