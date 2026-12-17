@@ -314,7 +314,9 @@ class HoldScenarios:
         self.assertEqual(len(self.holds()), 1)
         client = self.client()
         result = self.hold(client, target_floor=OPEN_FLOOR)
-        self.assertEqual((result["unchanged"], result["created"], result["holds_released"], client.writes), (1, 0, 1, []))
+        self.assertEqual(
+            (result["unchanged"], result["created"], result["holds_released"], client.writes), (1, 0, 1, [])
+        )
         self.assertEqual(self.holds(), {})
 
     # -- write failures --------------------------------------------------------------------------------------
@@ -370,9 +372,20 @@ class HoldScenarios:
             {**valid, "items": []},
             {**valid, "schema": "other/v1", "items": {}},
             {**valid, "consumer": "someone-else", "items": {}},
-            {**valid, "items": {"k" * 24: {"seq": 99, "receipt_id": "rcpt-" + "0" * 24, "reasons": [], "held_at": "x"}}},
-            {**valid, "items": {"k" * 24: {"seq": 1, "receipt_id": "rcpt-" + "0" * 24, "reasons": ["bogus"], "held_at": "x"}}},
-            {**valid, "items": {"k" * 24: {"seq": 1, "receipt_id": "rcpt-" + "0" * 24, "reasons": ["target-cui"], "held_at": "x"}}},
+            {
+                **valid,
+                "items": {"k" * 24: {"seq": 99, "receipt_id": "rcpt-" + "0" * 24, "reasons": [], "held_at": "x"}},
+            },
+            {
+                **valid,
+                "items": {"k" * 24: {"seq": 1, "receipt_id": "rcpt-" + "0" * 24, "reasons": ["bogus"], "held_at": "x"}},
+            },
+            {
+                **valid,
+                "items": {
+                    "k" * 24: {"seq": 1, "receipt_id": "rcpt-" + "0" * 24, "reasons": ["target-cui"], "held_at": "x"}
+                },
+            },
         ]
         for payload in bad_payloads:
             self._plant(payload)
@@ -413,4 +426,3 @@ class HoldScenarios:
         self.doc("SYN-1", "1", b"ok\n")
         with self.assertRaisesRegex(PublishError, "on-policy-violation"):
             self.publish(on_policy_violation="skip")
-

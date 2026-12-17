@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import unittest
 
-from docbank_hold_scenarios import HoldScenarios
 import test_docbank_contract as contract
+from docbank_hold_scenarios import HoldScenarios
 
 
 @unittest.skipUnless(contract.BINARY, "set COLLECTOR_DOCBANK_BIN to a binary from scripts/build_scratch_docbank.py")
