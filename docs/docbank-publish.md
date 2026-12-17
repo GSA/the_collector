@@ -41,7 +41,7 @@ acknowledged. Handling refusals and API failures stop the run and print an error
 | Provenance field | Value |
 | --- | --- |
 | `source_kind` | `collector.receipt/v1` |
-| `source_description` | `<receipt_id>#primary`, or `<receipt_id>#att-<attachment_id>` for an attachment (one receipt can yield several files, so the suffix keeps lookups unique) |
+| `source_description` | `<receipt_id>#primary`, or `<receipt_id>#att-<attachment_id>` for an attachment (one receipt can yield several files, so the suffix keeps lookups unique). When one attachment ID carries several files, each tag also carries `~<8-hex of the filename>` (and `~<8-hex of the SHA-256>` for equal names), so no file replaces another |
 | `original_path` | `origin.locator`, plus `#att-<attachment_id>` for an attachment |
 | `supersedes` | the fact identity this file's previous published revision holds (revisions only) |
 
@@ -62,6 +62,10 @@ within the profile's floor **and** within the floor declared for the target vaul
 violation refuses the whole run (nothing is written, nothing is acknowledged). It never
 downgrades or strips markings. A handling-only change with identical bytes is a new
 receipt and publishes as a new revision.
+
+**Fact tags are matched exactly.** The receipt ID ends at the first `#`; everything after it is the tag. An
+attachment ID such as `x#att-1` or `p#primary` is therefore a different file from `att-1` or `primary`, and a
+lookup never matches a fact by suffix.
 
 **Durable state** (`state/docbank-publish/<consumer>.json`, `0600`, part of bucket
 backups): per upstream key and file the node ID, content version ID, fact identity,
@@ -89,6 +93,11 @@ Local state is a hint, not authority. For each file:
    - other bytes with no collector provenance: the file is **blocked** and left alone.
 4. **Nothing exists:** `POST /api/v1/uploads` with `X-Docbank-Blob-Hash`,
    `X-Docbank-Blob-Size` and the provenance header.
+
+**Recorded state is a hint.** Even when state says a file is already at this receipt, the publisher checks that the
+receipt's fact is still the node's active fact (another writer or an earlier failed run may have changed it) before it
+counts the file as unchanged. A replay of an old window also checks the item's later events: it never creates a file a
+later event no longer has (a removed attachment), and never a second node for a renamed file.
 
 **Order decides, not receipt identity.** Every comparison uses the change feed's event
 order. A file whose receipt's latest event is *later* than the event being published is
@@ -125,6 +134,12 @@ rename, not a second node), and only nodes the publisher placed are ever moved.
   reconciles the same way: it adopts a write that landed, skips when a later event landed,
   and otherwise retries with the node's current revision and **current active fact**, so a
   writer that revised the node in between never leaves the file blocked.
+- **Locking and checkpoints:** one lock per consumer is held from window selection through the final state
+  checkpoint and the acknowledgment, so two runs never share a window. State is written every
+  `DOCBANK_STATE_CHECKPOINT_WRITES` changes (moves count) and when a run ends or is interrupted.
+- **Moves:** a move whose response is lost, or whose revision is stale, reads the node back and is not repeated once it
+  landed; an interrupted move-only batch resumes with only the moves still missing. A node an operator relocated keeps
+  its place: the recorded path stays the publisher's own, so later layout changes do not drag it back.
 - **Acknowledgement:** `collector changes ack` for the consumer happens only after every
   selected file is durable in the vault and in local state, and only for the default
   window. A blocked file, an error or a handling refusal leaves the cursor where it was,

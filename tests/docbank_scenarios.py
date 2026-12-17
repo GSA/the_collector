@@ -46,15 +46,30 @@ class SpyClient(DocbankClient):
         self.writes: list[tuple[str, str]] = []
         self.lose_response: list[tuple[str, str]] = []
         self.before_write: Any = None  # callable run once before the next content replacement (a racing writer)
+        self.fail_puts = 0  # content replacements dropped before they reach the vault (nothing commits)
+        self.on_write: Any = None  # callable(method, path) run before every write
+        self.fail_get_after_patch = 0  # node reads that fail right after a move committed
+        self._patched = False
 
     def request(self, method: str, path: str, **kwargs: Any) -> Any:
         write = method in ("POST", "PUT", "PATCH") and path != "/path/mkdir"
         if method == "PUT" and self.before_write is not None:
             hook, self.before_write = self.before_write, None
             hook()
+        if method == "PUT" and self.fail_puts:
+            self.fail_puts -= 1
+            raise DocbankTransportError(f"{method} {path}: simulated dropped request")
+        if method == "GET" and self._patched and self.fail_get_after_patch:
+            self.fail_get_after_patch -= 1
+            self._patched = False
+            raise DocbankTransportError(f"{method} {path}: simulated read failure after a move")
         if write:
             self.writes.append((method, path))
+            if self.on_write is not None:
+                self.on_write(method, path)
         result = super().request(method, path, **kwargs)
+        if method == "PATCH":
+            self._patched = True
         if write and self.lose_response and (method, path.split("/")[1]) == self.lose_response[0]:
             self.lose_response.pop(0)
             raise DocbankTransportError(f"{method} {path}: simulated lost response")
@@ -483,6 +498,280 @@ class DocbankScenarios:
         assert node is not None
         self.assertEqual(node.blob_hash, hashlib.sha256(b"body three\n").hexdigest())
         self.assertEqual([f["active"] for f in (self.facts(first)[0], self.facts(second)[0])], [False, False])
+
+    # -- Carbon review of a0f7b37, case 1: order and the vault's active fact ---------------------------------
+    def test_stale_recorded_state_is_verified_against_the_vaults_active_fact(self) -> None:
+        a = self.doc("SYN-1", "1", b"body A\n")
+        self.publish()  # state now records receipt A for the file
+        b = self.doc("SYN-1", "2", b"body B\n")
+        self.publish(consumer="external-writer", from_seq=2, to_seq=2)  # another writer moves the vault to B
+        self.doc("SYN-1", "1", b"body A\n")  # upstream reverts: receipt A again, a new change event
+        result = self.publish()
+        self.assertEqual((result["revised"], result["unchanged"], result["blocked"]), (1, 0, []))
+        node = self.client().get_node(self.facts(a)[0]["node_id"])
+        assert node is not None
+        self.assertEqual(node.blob_hash, a.receipt["artifact"]["sha256"])
+        self.assertFalse(self.facts(b)[0]["active"])
+        self.assertEqual(result["acked_seq"], 3)
+
+    def test_coalesced_window_still_reconciles_with_an_external_writer(self) -> None:
+        a = self.doc("SYN-1", "1", b"body A\n")
+        self.publish()
+        self.doc("SYN-1", "2", b"body B\n")
+        self.publish(consumer="external-writer", from_seq=2, to_seq=2)
+        self.doc("SYN-1", "1", b"body A\n")
+        result = self.publish()  # window [2,3] coalesces B and the reobserved A into one A event
+        self.assertEqual(result["events"], 1)
+        node = self.client().get_node(self.facts(a)[0]["node_id"])
+        assert node is not None
+        self.assertEqual(node.blob_hash, a.receipt["artifact"]["sha256"])
+
+    def test_a_failed_write_never_acknowledges_the_inactive_historical_fact(self) -> None:
+        a = self.doc("SYN-1", "1", b"body A\n")
+        self.publish()
+        b = self.doc("SYN-1", "2", b"body B\n")
+        self.publish()
+        self.doc("SYN-1", "1", b"body A\n")
+        client = self.client()
+        client.fail_puts = 5
+        with self.assertRaises(DocbankTransportError):
+            self.publish(client)
+        self.assertEqual(load_consumer_state(self.bucket, CONSUMER)["acked_seq"], 2)
+        node = self.client().get_node(self.facts(a)[0]["node_id"])
+        assert node is not None
+        self.assertEqual(node.blob_hash, b.receipt["artifact"]["sha256"])
+        state = load_publish_state(self.bucket, CONSUMER)
+        recorded = next(iter(state["items"].values()))["files"]["primary"]
+        self.assertEqual(recorded["receipt_id"], b.receipt["receipt_id"])
+        self.assertEqual(self.publish()["revised"], 1)  # the retry completes and only then acknowledges
+
+    # -- Carbon review of a0f7b37, case 2: old windows with empty consumer state -------------------------------
+    def test_old_window_replay_after_a_rename_creates_no_duplicate_node(self) -> None:
+        self.doc("SYN-1", "1", b"body A\n", filename="old-name.md")
+        self.publish()
+        b = self.doc("SYN-1", "2", b"body B\n", filename="new-name.md")
+        self.publish()
+        node_id = self.facts(b)[0]["node_id"]
+        (self.bucket.root / "state" / "docbank-publish" / f"{CONSUMER}.json").unlink()
+        client = self.client()
+        replay = self.publish(client, from_seq=1, to_seq=1)
+        self.assertEqual((replay["created"], replay["revised"], replay["moved"]), (0, 0, 0))
+        self.assertEqual(client.writes, [])
+        parent = self.client().get_node(node_id).path.rsplit("/", 1)[0]  # type: ignore[union-attr]
+        self.assertIsNone(self.client().node_at(f"{parent}/old-name.md"))
+
+    def test_old_window_replay_does_not_resurrect_a_removed_attachment(self) -> None:
+        a = self.doc("SYN-1", "1", b"body A\n", attachments=(("att-9", "notes.txt", b"attachment bytes\n"),))
+        b = self.doc("SYN-1", "2", b"body B\n")  # the attachment was removed upstream
+        self.publish(from_seq=2, to_seq=2)
+        client = self.client()
+        replay = self.publish(client, from_seq=1, to_seq=1)
+        self.assertEqual((replay["created"], replay["revised"], replay["skipped_older"]), (0, 0, 2))
+        self.assertEqual(client.writes, [])
+        self.assertEqual(self.facts(a, "att-att-9"), [])
+        self.assertTrue(self.facts(b)[0]["active"])
+
+    def test_old_window_replay_never_overwrites_a_reversion(self) -> None:
+        a = self.doc("SYN-1", "1", b"body A\n")
+        self.publish()
+        self.doc("SYN-1", "2", b"body B\n")
+        self.publish()
+        self.doc("SYN-1", "1", b"body A\n")
+        self.publish()
+        (self.bucket.root / "state" / "docbank-publish" / f"{CONSUMER}.json").unlink()
+        node_id = self.facts(a)[0]["node_id"]
+        for window in (2, 1):
+            client = self.client()
+            self.publish(client, from_seq=window, to_seq=window)
+            self.assertEqual(client.writes, [], window)
+            node = self.client().get_node(node_id)
+            assert node is not None
+            self.assertEqual(node.blob_hash, a.receipt["artifact"]["sha256"])
+
+    # -- Carbon review of a0f7b37, case 3: attachment identity --------------------------------------------------
+    def test_one_attachment_id_with_two_filenames_keeps_both_files_and_facts(self) -> None:
+        stored = self.doc(
+            "SYN-1",
+            "1",
+            b"body\n",
+            attachments=(("att-1", "one.txt", b"first bytes\n"), ("att-1", "two.txt", b"second bytes\n")),
+        )
+        result = self.publish()
+        self.assertEqual((result["created"], result["blocked"]), (3, []))
+        state = load_publish_state(self.bucket, CONSUMER)
+        files = next(iter(state["items"].values()))["files"]
+        self.assertEqual(len(files), 3)
+        hashes = {f["sha256"] for f in files.values()}
+        self.assertEqual(
+            hashes,
+            {hashlib.sha256(x).hexdigest() for x in (b"body\n", b"first bytes\n", b"second bytes\n")},
+        )
+        self.assertEqual(len({f["node_id"] for f in files.values()}), 3)
+        rid = stored.receipt["receipt_id"]
+        for tag in files:
+            self.assertEqual(len(self.client().find_versions("collector.receipt/v1", f"{rid}#{tag}")), 1)
+        again = self.client()
+        self.publish(again, from_seq=1, to_seq=1)
+        self.assertEqual(again.writes, [])
+
+    def test_attachment_ids_that_look_like_other_tags_never_match_unrelated_facts(self) -> None:
+        atts = (("1", "f.txt", b"one\n"), ("x#att-1", "f.txt", b"two\n"), ("p#primary", "f.txt", b"three\n"))
+        first = self.doc("SYN-1", "1", b"body\n", attachments=atts)
+        self.publish()
+        second = self.doc(
+            "SYN-1",
+            "2",
+            b"body 2\n",
+            attachments=tuple((i, n, d + b"v2\n") for i, n, d in atts),
+        )
+        result = self.publish()
+        self.assertEqual((result["revised"], result["created"], result["blocked"]), (4, 0, []))
+        for att_id, _, data in atts:
+            tag = f"att-{att_id}"
+            old, new = self.facts(first, tag)[0], self.facts(second, tag)[0]
+            self.assertEqual(old["node_id"], new["node_id"])
+            self.assertFalse(old["active"])
+            self.assertTrue(new["active"])
+            node = self.client().get_node(new["node_id"])
+            assert node is not None
+            self.assertEqual(node.blob_hash, hashlib.sha256(data + b"v2\n").hexdigest())
+
+    # -- Carbon review of a0f7b37, case 4: lock scope, checkpoints, and move recovery --------------------------
+    def test_the_run_lock_is_held_from_window_selection_through_acknowledgment(self) -> None:
+        from unittest import mock
+
+        import collector.docbank_publish as module
+
+        self.doc("SYN-1", "1", b"body\n")
+        seen: list[str] = []
+
+        def contended(stage: str, real: Any) -> Any:
+            def wrapper(*args: Any, **kwargs: Any) -> Any:
+                try:
+                    with module._run_lock(self.bucket, CONSUMER):
+                        seen.append(f"{stage}: lock was free")
+                except PublishError:
+                    seen.append(f"{stage}: held")
+                return real(*args, **kwargs)
+
+            return wrapper
+
+        with (
+            mock.patch.object(module, "read_all_changes", contended("select", module.read_all_changes)),
+            mock.patch.object(module, "ack_consumer", contended("ack", module.ack_consumer)),
+            mock.patch.object(module, "save_publish_state", contended("checkpoint", module.save_publish_state)),
+        ):
+            self.publish()
+        self.assertEqual(sorted(set(seen)), ["ack: held", "checkpoint: held", "select: held"])
+
+    def test_a_move_whose_response_is_lost_is_reconciled_not_repeated(self) -> None:
+        stored = self.doc("SYN-1", "1", b"body\n")
+        self.publish()
+        node_id = self.facts(stored)[0]["node_id"]
+        client = self.client()
+        client.lose_response = [("PATCH", "nodes")]
+        result = self.publish(client, parent_path="/synthetic-moved", from_seq=1, to_seq=1)
+        self.assertEqual(result["blocked"], [])
+        self.assertEqual(len([w for w in client.writes if w[0] == "PATCH"]), 1)
+        node = self.client().get_node(node_id)
+        assert node is not None
+        self.assertTrue(node.path.startswith("/synthetic-moved/jira/SYN-1--"))
+        state = load_publish_state(self.bucket, CONSUMER)
+        self.assertEqual(next(iter(state["items"].values()))["files"]["primary"]["path"], node.path)
+
+    def test_a_read_failure_right_after_a_move_is_recovered(self) -> None:
+        first = self.doc("SYN-1", "1", b"body one\n", filename="old-name.md")
+        self.publish()
+        node_id = self.facts(first)[0]["node_id"]
+        second = self.doc("SYN-1", "2", b"body two\n", filename="new-name.md")
+        client = self.client()
+        client.fail_get_after_patch = 1
+        try:
+            self.publish(client)
+        except DocbankTransportError:
+            pass
+        rerun = self.publish()  # whether or not the first run finished, the next run converges
+        self.assertEqual(rerun["blocked"], [])
+        node = self.client().get_node(node_id)
+        assert node is not None
+        self.assertTrue(node.path.endswith("/new-name.md"))
+        self.assertEqual(node.blob_hash, second.receipt["artifact"]["sha256"])
+        self.assertEqual(load_consumer_state(self.bucket, CONSUMER)["acked_seq"], 2)
+        state = load_publish_state(self.bucket, CONSUMER)
+        entry = next(iter(state["items"].values()))["files"]["primary"]
+        self.assertEqual((entry["receipt_id"], entry["path"]), (second.receipt["receipt_id"], node.path))
+        self.assertTrue(self.facts(second)[0]["active"])
+        self.assertEqual(len(self.facts(second)), 1)
+        self.assertIsNone(self.client().node_at(node.path.rsplit("/", 1)[0] + "/old-name.md"))
+
+    def test_a_move_only_batch_checkpoints_at_the_threshold(self) -> None:
+        from unittest import mock
+
+        import collector.docbank_publish as module
+
+        for n in range(1, 6):
+            self.doc(f"SYN-{n}", "1", f"body {n}\n".encode())
+        self.publish()
+        moved_paths: list[int] = []
+
+        def snapshot(method: str, path: str) -> None:
+            if method == "PATCH":
+                state = json.loads((self.bucket.root / "state" / "docbank-publish" / f"{CONSUMER}.json").read_text())
+                moved_paths.append(
+                    sum(
+                        1
+                        for item in state["items"].values()
+                        for f in item["files"].values()
+                        if f["path"].startswith("/synthetic-moved/")
+                    )
+                )
+
+        client = self.client()
+        client.on_write = snapshot
+        with mock.patch.object(module, "DOCBANK_STATE_CHECKPOINT_WRITES", 2):
+            result = self.publish(client, parent_path="/synthetic-moved", from_seq=1, to_seq=5)
+        self.assertEqual(result["moved"], 5)
+        # Before each later move, the earlier moves are already on disk once the threshold is crossed.
+        self.assertEqual(moved_paths, [0, 0, 2, 2, 4])
+
+    def test_an_interrupted_move_only_batch_resumes_without_duplicates(self) -> None:
+        for n in range(1, 4):
+            self.doc(f"SYN-{n}", "1", f"body {n}\n".encode())
+        self.publish()
+        client = self.client()
+        calls = {"n": 0}
+
+        def crash(method: str, _path: str) -> None:
+            if method == "PATCH":
+                calls["n"] += 1
+                if calls["n"] == 3:
+                    raise KeyboardInterrupt  # the process dies before the third move
+
+        client.on_write = crash
+        with self.assertRaises(KeyboardInterrupt):
+            self.publish(client, parent_path="/synthetic-moved", from_seq=1, to_seq=3)
+        resumed = self.client()
+        result = self.publish(resumed, parent_path="/synthetic-moved", from_seq=1, to_seq=3)
+        self.assertEqual((result["moved"], result["created"], result["blocked"]), (1, 0, []))
+        self.assertEqual([w[0] for w in resumed.writes], ["PATCH"])
+
+    def test_an_operator_move_is_preserved_across_revisions_and_parent_changes(self) -> None:
+        first = self.doc("SYN-1", "1", b"body one\n")
+        self.publish()
+        node = self.client().get_node(self.facts(first)[0]["node_id"])
+        assert node is not None
+        self.client().ensure_dir("/operator-shelf")
+        self.client().move(node.id, node.revision, "/operator-shelf/kept.md")
+        self.doc("SYN-1", "2", b"body two\n")
+        self.publish()  # revised in place and recorded
+        self.doc("SYN-1", "3", b"body three\n")
+        client = self.client()
+        self.publish(client, parent_path="/synthetic-moved")  # layout changes later
+        self.assertNotIn("PATCH", [w[0] for w in client.writes])
+        kept = self.client().get_node(node.id)
+        assert kept is not None
+        self.assertEqual(kept.path, "/operator-shelf/kept.md")
+        self.assertEqual(kept.blob_hash, hashlib.sha256(b"body three\n").hexdigest())
 
     def test_lost_response_on_create_reconciles_without_a_duplicate(self) -> None:
         stored = self.doc("SYN-1", "1", b"body\n")
