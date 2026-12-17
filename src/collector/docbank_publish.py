@@ -39,8 +39,8 @@ from collector.constants import (
     DOCBANK_STATE_SCHEMA,
 )
 from collector.docbank_client import DocbankClient, DocbankError, DocbankTransportError, Node, safe_mime
-from collector.evidence_batch import assert_bucket_matches_profile, floor_violations, resolve_window
 from collector.docbank_primary import select_primary, validate_primary_mode
+from collector.evidence_batch import assert_bucket_matches_profile, floor_violations, resolve_window
 from collector.export import safe_segment
 from collector.handling import sanitize_filename
 from collector.instance import HandlingFloor, ProfileConfig

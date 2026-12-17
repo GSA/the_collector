@@ -13,9 +13,9 @@ import json
 import unittest
 from typing import Any
 
+import test_docbank_contract as contract
 from docbank_scenarios import CONSUMER, INTERNAL, PARENT, RESTRICTED_CUI, DocbankScenarios
 from fake_docbank import FakeDocbank
-import test_docbank_contract as contract
 
 from collector.bucket import AttachmentInput, BucketError, RenditionInput, StoredReceipt
 from collector.changes import load_consumer_state
