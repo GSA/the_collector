@@ -1,0 +1,569 @@
+"""Publish retained collector items into a docbank vault through its public HTTP API (docs/docbank-publish.md).
+
+The publisher is a generic plug-in, distinct from the Librarian drop. It keeps durable state per upstream key and
+file, reconciles with the vault before every write, and never assumes the target is fresh: provenance that already
+exists in the vault (from an earlier run, lost state, or another writer) is adopted instead of written again.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from collector.bucket import (
+    BucketError,
+    CollectorBucket,
+    assert_safe_storage_path,
+    blob_is_retained,
+    canonical_json_bytes,
+    receipt_is_retained,
+    receipt_upstream_key,
+    write_private_bytes,
+)
+from collector.changes import ack_consumer, load_consumer_state, read_all_changes, validate_consumer_name
+from collector.constants import (
+    DOCBANK_MAX_PROVENANCE_BYTES,
+    DOCBANK_PARENT_PATH_RE,
+    DOCBANK_SOURCE_KIND,
+    DOCBANK_STATE_CHECKPOINT_WRITES,
+    DOCBANK_STATE_DIRNAME,
+    DOCBANK_STATE_SCHEMA,
+)
+from collector.docbank_client import DocbankClient, DocbankError, DocbankTransportError, Node, safe_mime
+from collector.evidence_batch import assert_bucket_matches_profile, floor_violations, resolve_window
+from collector.export import safe_segment, select_primary_file
+from collector.handling import sanitize_filename
+from collector.instance import HandlingFloor, ProfileConfig
+
+_MAX_HISTORY_LOOKUPS = 50
+_WRITE_RETRIES = 3
+
+
+class PublishError(BucketError):
+    """Raised when a publish run must stop (fails closed; completed files stay recorded)."""
+
+
+@dataclass(frozen=True)
+class FileSpec:
+    receipt_id: str
+    upstream_key: str
+    tag: str
+    ref: Mapping[str, Any]
+    original_path: str
+    item_dir: str
+    path: str
+
+    @property
+    def description(self) -> str:
+        return f"{self.receipt_id}#{self.tag}"
+
+
+@dataclass
+class Report:
+    created: int = 0
+    revised: int = 0
+    adopted: int = 0
+    moved: int = 0
+    unchanged: int = 0
+    skipped_partial: int = 0
+    skipped_unresolved_references: int = 0
+    skipped_no_files: int = 0
+    skipped_trashed: int = 0
+    skipped_older: int = 0
+    blocked: list[dict[str, str]] = field(default_factory=list)
+    actions: list[dict[str, str]] = field(default_factory=list)
+
+
+def _state_dir(bucket: CollectorBucket) -> Path:
+    return assert_safe_storage_path(bucket.root / "state" / DOCBANK_STATE_DIRNAME)
+
+
+def _state_path(bucket: CollectorBucket, consumer: str) -> Path:
+    return assert_safe_storage_path(_state_dir(bucket) / f"{validate_consumer_name(consumer)}.json")
+
+
+@contextmanager
+def _run_lock(bucket: CollectorBucket, consumer: str) -> Iterator[None]:
+    directory = _state_dir(bucket)
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(directory, 0o700)
+    lock_path = assert_safe_storage_path(directory / f".{validate_consumer_name(consumer)}.lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise PublishError(f"Another docbank publish run holds consumer {consumer!r}") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def load_publish_state(bucket: CollectorBucket, consumer: str) -> dict[str, Any]:
+    path = _state_path(bucket, consumer)
+    if not path.exists():
+        return {"schema": DOCBANK_STATE_SCHEMA, "consumer": consumer, "vault_id": None, "items": {}}
+    if path.is_symlink() or not path.is_file():
+        raise PublishError(f"Refusing non-regular publish state file: {path}")
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise PublishError(f"Corrupt publish state {path}: {exc}") from exc
+    if (
+        not isinstance(loaded, dict)
+        or loaded.get("schema") != DOCBANK_STATE_SCHEMA
+        or loaded.get("consumer") != consumer
+        or not isinstance(loaded.get("items"), dict)
+    ):
+        raise PublishError(f"Unsupported publish state in {path}")
+    return loaded
+
+
+def save_publish_state(bucket: CollectorBucket, consumer: str, state: Mapping[str, Any]) -> None:
+    write_private_bytes(_state_path(bucket, consumer), canonical_json_bytes(dict(state)))
+
+
+def normalize_parent_path(raw: str) -> str:
+    parent = raw.rstrip("/") or "/"
+    if not DOCBANK_PARENT_PATH_RE.fullmatch(parent) or any(seg in (".", "..") for seg in parent.split("/")):
+        raise PublishError(f"--parent-path must be an absolute path without '.', '..' or empty segments: {raw!r}")
+    return parent
+
+
+def plan_files(receipt: Mapping[str, Any], parent_path: str) -> list[FileSpec]:
+    """The files one receipt publishes: its prose primary plus every retained attachment (same rules as the drop)."""
+    origin = receipt["origin"]
+    key = receipt_upstream_key(receipt)
+    leaf = f"{safe_segment(origin['upstream_id'])}--{key[:12]}"
+    item_dir = f"{parent_path.rstrip('/')}/{safe_segment(origin['system'])}/{leaf}"
+    specs: list[FileSpec] = []
+    primary = select_primary_file(dict(receipt), lambda _name: True)
+    if primary is not None and blob_is_retained(primary):
+        specs.append(
+            FileSpec(
+                receipt["receipt_id"],
+                key,
+                "primary",
+                primary,
+                origin["locator"],
+                item_dir,
+                f"{item_dir}/{sanitize_filename(primary['filename'])}",
+            )
+        )
+    for att in receipt["attachments"]:
+        if not blob_is_retained(att):
+            continue
+        att_id = att["attachment_id"]
+        leaf = f"{safe_segment(att_id)}--{sanitize_filename(att['filename'])}"
+        specs.append(
+            FileSpec(
+                receipt["receipt_id"],
+                key,
+                f"att-{att_id}",
+                att,
+                f"{origin['locator']}#att-{att_id}",
+                item_dir,
+                f"{item_dir}/attachments/{leaf}",
+            )
+        )
+    return specs
+
+
+def _provenance(spec: FileSpec, supersedes: str | None) -> dict[str, str]:
+    fact = {
+        "source_kind": DOCBANK_SOURCE_KIND,
+        "source_description": spec.description,
+        "original_path": spec.original_path,
+    }
+    if supersedes is not None:
+        fact["supersedes"] = supersedes
+    if len(json.dumps(fact, separators=(",", ":"))) > DOCBANK_MAX_PROVENANCE_BYTES:
+        raise DocbankError(422, "validation", f"provenance for {spec.description} exceeds the header limit")
+    return fact
+
+
+def _history_ids(bucket: CollectorBucket, upstream_key: str) -> list[str]:
+    index = assert_safe_storage_path(bucket.upstream_index_dir / f"{upstream_key}.json")
+    if not index.is_file():
+        return []
+    return [h["receipt_id"] for h in json.loads(index.read_text(encoding="utf-8")).get("history", [])]
+
+
+def _pick(versions: list[dict[str, Any]]) -> dict[str, Any]:
+    return sorted(versions, key=lambda v: (v["active"], v["observed_at"]))[-1]
+
+
+class _Publisher:
+    def __init__(
+        self,
+        bucket: CollectorBucket,
+        client: DocbankClient,
+        consumer: str,
+        state: dict[str, Any],
+        *,
+        dry_run: bool,
+    ) -> None:
+        self.bucket = bucket
+        self.client = client
+        self.consumer = consumer
+        self.state = state
+        self.dry_run = dry_run
+        self.report = Report()
+        self._writes_since_save = 0
+
+    # -- state -------------------------------------------------------------------------------------------------
+    def _file_state(self, spec: FileSpec) -> dict[str, Any] | None:
+        return self.state["items"].get(spec.upstream_key, {}).get("files", {}).get(spec.tag)
+
+    def _record(self, spec: FileSpec, *, node_id: int, version_id: str, identity: str, sha256: str, path: str) -> None:
+        if self.dry_run:
+            return
+        files = self.state["items"].setdefault(spec.upstream_key, {"files": {}})["files"]
+        files[spec.tag] = {
+            "receipt_id": spec.receipt_id,
+            "node_id": node_id,
+            "content_version_id": version_id,
+            "fact_identity": identity,
+            "sha256": sha256,
+            "path": path,
+        }
+        self._writes_since_save += 1
+        if self._writes_since_save >= DOCBANK_STATE_CHECKPOINT_WRITES:
+            self.checkpoint()
+
+    def checkpoint(self) -> None:
+        if not self.dry_run:
+            save_publish_state(self.bucket, self.consumer, self.state)
+            self._writes_since_save = 0
+
+    def _note(self, spec: FileSpec, action: str) -> None:
+        if self.dry_run:
+            row = {"receipt_id": spec.receipt_id, "tag": spec.tag, "action": action, "path": spec.path}
+            self.report.actions.append(row)
+
+    def _block(self, spec: FileSpec, reason: str) -> None:
+        self.report.blocked.append({"receipt_id": spec.receipt_id, "tag": spec.tag, "reason": reason})
+
+    # -- vault reads -------------------------------------------------------------------------------------------
+    def _existing_fact(self, spec: FileSpec) -> dict[str, Any] | None:
+        found = self.client.find_versions(DOCBANK_SOURCE_KIND, spec.description)
+        return _pick(found) if found else None
+
+    def _predecessor(self, spec: FileSpec) -> tuple[int, str] | str | None:
+        """The (node_id, fact identity) this file's new revision supersedes.
+
+        Returns None for a new item, or a reason string when the earlier publication must not be touched.
+        Order: durable state, then the vault's record of the item's earlier receipts, then the node already at
+        the item's path.
+        """
+        history = _history_ids(self.bucket, spec.upstream_key)
+        position = history.index(spec.receipt_id) if spec.receipt_id in history else len(history)
+        recorded = self._file_state(spec)
+        if recorded is not None:
+            later = recorded["receipt_id"] in history and history.index(recorded["receipt_id"]) > position
+            if later:
+                return "older_than_published"
+            return recorded["node_id"], recorded["fact_identity"]
+        for earlier in reversed(history[:position][-_MAX_HISTORY_LOOKUPS:]):
+            hit = self.client.find_versions(DOCBANK_SOURCE_KIND, f"{earlier}#{spec.tag}")
+            if hit:
+                best = _pick(hit)
+                return best["node_id"], best["provenance_identity"]
+        return None
+
+    # -- one file ----------------------------------------------------------------------------------------------
+    def publish(self, spec: FileSpec) -> None:
+        recorded = self._file_state(spec)
+        if recorded is not None and recorded["receipt_id"] == spec.receipt_id:
+            if recorded["path"] != spec.path:
+                node = self.client.get_node(recorded["node_id"])
+                if node is not None:
+                    recorded["path"] = self._ensure_path(spec, node, owned_path=recorded["path"])
+                    self._writes_since_save += 1
+                    return
+            self.report.unchanged += 1
+            return
+        existing = self._existing_fact(spec)
+        if existing is not None:
+            self._adopt(spec, existing)
+            return
+        predecessor = self._predecessor(spec)
+        if predecessor == "older_than_published":
+            self.report.skipped_older += 1
+            return
+        if isinstance(predecessor, tuple):
+            self._revise(spec, *predecessor)
+            return
+        self._create(spec)
+
+    def _adopt(self, spec: FileSpec, fact: Mapping[str, Any]) -> None:
+        if not fact["active"]:
+            # A later fact already replaced this one (for example after local state was lost): never roll back.
+            self.report.skipped_older += 1
+            return
+        node = self.client.get_node(fact["node_id"])
+        if node is None:
+            self.report.skipped_trashed += 1
+            return
+        path = self._ensure_path(spec, node)
+        self._record(
+            spec,
+            node_id=node.id,
+            version_id=fact["content_version_id"],
+            identity=fact["provenance_identity"],
+            sha256=fact["blob_hash"],
+            path=path,
+        )
+        self.report.adopted += 1
+        self._note(spec, "adopt")
+
+    def _create(self, spec: FileSpec) -> None:
+        data = self.bucket.read_blob(dict(spec.ref))
+        occupant = self.client.node_at(spec.path)
+        if occupant is not None:
+            if occupant.kind != "file":
+                self._block(spec, f"a directory occupies {spec.path}")
+                return
+            latest = self._latest_collector_fact(occupant.id, spec.tag)
+            if latest is not None:
+                self._revise(spec, occupant.id, latest["identity"])
+                return
+            if occupant.blob_hash != spec.ref["sha256"]:
+                self._block(spec, f"{spec.path} holds other content with no collector provenance; not overwriting")
+                return
+            # Same bytes already stored there by another writer: the upload converges on that node and binds our fact.
+        self._note(spec, "create")
+        if self.dry_run:
+            self.report.created += 1
+            return
+        parent = spec.path.rsplit("/", 1)[0]
+        self.client.ensure_dir(parent)
+        name = spec.path.rsplit("/", 1)[1]
+        for attempt in range(2):
+            try:
+                _, node = self.client.upload(
+                    parent, name, data, spec.ref["sha256"], safe_mime(spec.ref["mime"]), _provenance(spec, None)
+                )
+                break
+            except DocbankTransportError:
+                landed = self._existing_fact(spec)
+                if landed is not None:
+                    self._adopt(spec, landed)
+                    return
+                if attempt:
+                    raise
+        self._confirm(spec, node, created=True)
+
+    def _latest_collector_fact(self, node_id: int, tag: str) -> dict[str, Any] | None:
+        for fact in self.client.node_facts(node_id):
+            if (
+                fact["source_kind"] == DOCBANK_SOURCE_KIND
+                and fact["active"]
+                and fact["source_description"].endswith(f"#{tag}")
+            ):
+                return fact
+        return None
+
+    def _revise(self, spec: FileSpec, node_id: int, supersedes: str) -> None:
+        node = self.client.get_node(node_id)
+        if node is None:
+            self.report.skipped_trashed += 1
+            return
+        self._note(spec, "revise")
+        if self.dry_run:
+            self.report.revised += 1
+            return
+        data = self.bucket.read_blob(dict(spec.ref))
+        uncertain = 0
+        for _ in range(_WRITE_RETRIES):
+            try:
+                node = self.client.replace_content(
+                    node_id,
+                    node.revision,
+                    data,
+                    spec.ref["sha256"],
+                    safe_mime(spec.ref["mime"]),
+                    _provenance(spec, supersedes),
+                )
+                break
+            except DocbankError as exc:
+                if exc.status != 412:
+                    raise
+                fresh = self.client.get_node(node_id)
+                if fresh is None:
+                    self.report.skipped_trashed += 1
+                    return
+                node = fresh
+            except DocbankTransportError:
+                landed = self._existing_fact(spec)
+                if landed is not None:
+                    self._adopt(spec, landed)
+                    return
+                uncertain += 1
+                if uncertain > 1:
+                    raise
+                fresh = self.client.get_node(node_id)
+                if fresh is None:
+                    self.report.skipped_trashed += 1
+                    return
+                node = fresh
+        else:
+            raise PublishError(f"{spec.description}: node {node_id} kept changing; stopping")
+        node = self._moved(spec, node)
+        self._confirm(spec, node, created=False)
+
+    def _confirm(self, spec: FileSpec, node: Node, *, created: bool) -> None:
+        """Read back the fact the write bound, and record it as durable state."""
+        found = self.client.find_versions(DOCBANK_SOURCE_KIND, spec.description)
+        versions = [v for v in found if v["node_id"] == node.id]
+        if not versions:
+            raise PublishError(f"{spec.description}: the vault does not report the fact just written")
+        bound = _pick(versions)
+        live = self.client.get_node(node.id)
+        self._record(
+            spec,
+            node_id=node.id,
+            version_id=bound["content_version_id"],
+            identity=bound["provenance_identity"],
+            sha256=spec.ref["sha256"],
+            path=(live.path if live is not None and live.path else spec.path),
+        )
+        if created:
+            self.report.created += 1
+        else:
+            self.report.revised += 1
+
+    def _moved(self, spec: FileSpec, node: Node) -> Node:
+        """`node` after `_ensure_path`. Write responses carry no path, so read the node back first."""
+        current = self.client.get_node(node.id) or node
+        self._ensure_path(spec, current)
+        return self.client.get_node(node.id) or current
+
+    def _ensure_path(self, spec: FileSpec, node: Node, *, owned_path: str | None = None) -> str:
+        """Rename or move our own node to the item's current path; return the path the node ends up at.
+
+        A node is ours when it still sits where this publisher put it (`owned_path`) or inside the item's directory.
+        Anything an operator moved elsewhere stays where they put it.
+        """
+        current = node.path or spec.path
+        if current == spec.path or (current != owned_path and not current.startswith(spec.item_dir + "/")):
+            return current
+        self._note(spec, "move")
+        if self.dry_run:
+            self.report.moved += 1
+            return spec.path
+        self.client.ensure_dir(spec.path.rsplit("/", 1)[0])
+        try:
+            self.client.move(node.id, node.revision, spec.path)
+        except DocbankError as exc:
+            if exc.status == 409 and exc.code == "exists":
+                self._block(spec, f"cannot move {current} to {spec.path}: the destination exists")
+                return current
+            raise
+        self.report.moved += 1
+        return spec.path
+
+
+def publish_to_docbank(
+    bucket: CollectorBucket,
+    client: DocbankClient,
+    *,
+    profile: ProfileConfig,
+    consumer: str,
+    target_floor: HandlingFloor,
+    parent_path: str = "/",
+    from_seq: int | None = None,
+    to_seq: int | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Publish the retained files of one change-feed window into a docbank vault, then acknowledge the window.
+
+    Nothing is written when a selected receipt exceeds the profile floor or the declared target floor. The window
+    is acknowledged for `consumer` only after every selected file is durable in the vault and in local state, and
+    only for the default window (explicit `from_seq`/`to_seq` replays never move the cursor).
+    """
+    consumer = validate_consumer_name(consumer)
+    parent = normalize_parent_path(parent_path)
+    assert_bucket_matches_profile(bucket, profile)
+    shared = load_consumer_state(bucket, consumer)
+    if shared["items"]:
+        raise PublishError(f"Consumer {consumer!r} already tracks another export; use a dedicated --consumer")
+
+    events = read_all_changes(bucket)
+    max_seq = events[-1]["seq"] if events else 0
+    start, end = resolve_window(bucket, consumer, from_seq, to_seq, max_seq)
+    base: dict[str, Any] = {"consumer": consumer, "profile": profile.name, "from_seq": start, "to_seq": end}
+    if start > end:
+        return {**base, "published": False, "events": 0, "dry_run": dry_run, "blocked": []}
+
+    latest: dict[str, dict[str, Any]] = {}
+    for event in events:
+        if start <= event["seq"] <= end:
+            latest[event["upstream_key"]] = event
+    report = Report()
+    planned: list[tuple[Mapping[str, Any], list[FileSpec]]] = []
+    refused: list[str] = []
+    for event in latest.values():
+        receipt = bucket.get_receipt(event["receipt_id"])
+        if not receipt_is_retained(receipt):
+            report.skipped_unresolved_references += 1
+        elif receipt["scan_completeness"] != "complete":
+            report.skipped_partial += 1
+        elif not (specs := plan_files(receipt, parent)):
+            report.skipped_no_files += 1
+        else:
+            for owner, floor in (("profile", profile.handling), ("target vault", target_floor)):
+                refused.extend(
+                    f"{receipt['receipt_id']}: {problem}"
+                    for problem in floor_violations(floor, receipt["handling"], owner=owner)
+                )
+            planned.append((receipt, specs))
+    if refused:
+        raise PublishError("Refusing to publish (nothing written): " + "; ".join(refused))
+
+    with _run_lock(bucket, consumer):
+        state = load_publish_state(bucket, consumer)
+        vault_id = client.vault_id()
+        if state["vault_id"] not in (None, vault_id):
+            raise PublishError(
+                f"Publish state for consumer {consumer!r} belongs to vault {state['vault_id']}, not {vault_id}; "
+                "use a new --consumer for another vault"
+            )
+        state["vault_id"] = vault_id
+        publisher = _Publisher(bucket, client, consumer, state, dry_run=dry_run)
+        publisher.report = report
+        try:
+            for _receipt, specs in planned:
+                for spec in specs:
+                    try:
+                        publisher.publish(spec)
+                    except DocbankError as exc:
+                        if exc.status in (401, 403):
+                            raise PublishError(str(exc)) from exc
+                        publisher._block(spec, str(exc))
+        finally:
+            publisher.checkpoint()
+
+    complete = not report.blocked
+    acked: int | None = None
+    if complete and not dry_run and from_seq is None and to_seq is None:
+        acked = ack_consumer(bucket, consumer, end)["acked_seq"]
+    result = {
+        **base,
+        "published": complete and not dry_run,
+        "dry_run": dry_run,
+        "vault_id": vault_id,
+        "events": len(latest),
+        **{k: v for k, v in vars(report).items() if k != "actions"},
+    }
+    if dry_run:
+        result["actions"] = report.actions
+    if acked is not None:
+        result["acked_seq"] = acked
+    return result

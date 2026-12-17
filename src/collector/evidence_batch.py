@@ -141,7 +141,7 @@ def _receipt_files(receipt: Mapping[str, Any]) -> tuple[list[dict[str, Any]], li
     return entries, [ref for _, ref, _ in refs if blob_is_retained(ref)]
 
 
-def _resolve_window(
+def resolve_window(
     bucket: CollectorBucket,
     consumer: str,
     from_seq: int | None,
@@ -229,7 +229,7 @@ def _export_evidence_batch_locked(
     # Snapshot the feed once so events arriving mid-run stay pending for the next batch.
     events = read_all_changes(bucket)
     max_seq = events[-1]["seq"] if events else 0
-    start, end = _resolve_window(bucket, consumer, from_seq, to_seq, max_seq)
+    start, end = resolve_window(bucket, consumer, from_seq, to_seq, max_seq)
     if start > end:
         return {
             "staged": False,

@@ -444,6 +444,7 @@ stronger than the profile floor. Details: the architecture document, "Structured
   and `upstream_version` rules are in the architecture document)
 - Diff and materiality schema: [`schemas/collector-diff-v1.schema.json`](schemas/collector-diff-v1.schema.json)
 - Evidence batch schema: [`schemas/collector-batch-v1.schema.json`](schemas/collector-batch-v1.schema.json)
+- Publishing to a docbank vault: [`docs/docbank-publish.md`](docs/docbank-publish.md)
 - Contributing guide: [`CONTRIBUTING.md`](CONTRIBUTING.md)
 
 ## Development checks

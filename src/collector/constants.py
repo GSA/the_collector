@@ -107,6 +107,24 @@ SERVICENOW_PUBLISHED_STATE = "published"
 SERVICENOW_MAX_QUERY_LENGTH = 2000
 SERVICENOW_MAX_BACKOFF_SECONDS = 60
 
+# Generic publisher for any docbank vault over its public HTTP API (docs/docbank-publish.md).
+DOCBANK_STATE_SCHEMA = "collector.docbank-publish/v1"
+DOCBANK_STATE_DIRNAME = "docbank-publish"
+DOCBANK_SOURCE_KIND = RECEIPT_SCHEMA
+DOCBANK_DEFAULT_PARENT_PATH = "/"
+DOCBANK_API_PREFIX = "/api/v1"
+DOCBANK_PROVENANCE_HEADER = "X-Docbank-Provenance"
+DOCBANK_BLOB_HASH_HEADER = "X-Docbank-Blob-Hash"
+DOCBANK_BLOB_SIZE_HEADER = "X-Docbank-Blob-Size"
+DOCBANK_API_KEY_HEADER = "X-Api-Key"
+DOCBANK_MAX_PROVENANCE_BYTES = 8 << 10
+DOCBANK_REQUEST_TIMEOUT_SECONDS = 60
+DOCBANK_LOOKUP_PAGE_SIZE = 1000
+DOCBANK_STATE_CHECKPOINT_WRITES = 25
+DOCBANK_PARENT_PATH_RE = re.compile(r"^/(?:[^/\x00]+(?:/[^/\x00]+)*)?$")
+ENV_DOCBANK_URL = ("COLLECTOR_DOCBANK_URL",)
+ENV_DOCBANK_API_KEY_FILE = ("COLLECTOR_DOCBANK_API_KEY_FILE",)
+
 PROFILES_LOCAL_RELATIVE = "config/profiles.local.json"
 PROFILES_EXAMPLE_RELATIVE = "config/profiles.example.json"
 # Gitignored by the existing `config/*.local.json` rule; one registry per profile.

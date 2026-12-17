@@ -42,7 +42,7 @@ def _librarian_format_for(filename: str) -> str | None:
     return LIBRARIAN_EXTENSION_FORMATS.get(ext)
 
 
-def _safe_segment(raw: str) -> str:
+def safe_segment(raw: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw.strip()).strip("._-")
     return cleaned[:120] or "item"
 
@@ -413,7 +413,7 @@ def export_cohort_inbox(
             # Preserve safe relative paths under system root for local-path dropboxes,
             # disambiguating with the upstream identity digest on file or directory collision.
             rel_parts = [p for p in Path(receipt["origin"]["upstream_id"]).parts if p not in ("", ".", "..")]
-            item_dir = dest / _safe_segment(receipt["origin"]["system"])
+            item_dir = dest / safe_segment(receipt["origin"]["system"])
             claimed_dirs.add(item_dir)
             for raw_dir in rel_parts[:-1]:
                 seg = _safe_local_component(raw_dir)
@@ -441,8 +441,8 @@ def export_cohort_inbox(
 
         item_dir = (
             dest
-            / _safe_segment(receipt["origin"]["system"])
-            / f"{_safe_segment(receipt['origin']['upstream_id'])}--{id_tag}"
+            / safe_segment(receipt["origin"]["system"])
+            / f"{safe_segment(receipt['origin']['upstream_id'])}--{id_tag}"
         )
         claimed_dirs.add(item_dir.parent)
         claimed_dirs.add(item_dir)
@@ -612,7 +612,7 @@ def export_jira_ticket(
         if prev_receipt_id == candidate["receipt_id"]:
             continue
         id_tag = ukey[:12]
-        item_dir = dest / f"{_safe_segment(candidate['origin']['upstream_id'])}--{id_tag}"
+        item_dir = dest / f"{safe_segment(candidate['origin']['upstream_id'])}--{id_tag}"
         bundle = _stage_single_ticket_bundle(
             bucket,
             candidate,
