@@ -40,12 +40,13 @@ publish state (`primary_mode`, absent for `prose`), and the collector refuses to
 
 ### Safe path for a new consumer
 
-1. Choose a new `--consumer` and a target vault (or `--parent-path` tree) that holds no files for these items.
+1. Choose a new `--consumer` and a target vault that holds no files for these items. Provenance lookup is vault-wide,
+   so a different `--parent-path` in a vault that already holds the other mode's facts does not isolate the modes.
 2. Run with `--primary-mode original --dry-run` and confirm the `actions` show `create` with the `.json` (or original)
    filenames and no `blocked` entries.
 3. Run without `--dry-run`. The default window is acknowledged only when every selected file is durable.
 
-Keep running the same consumer with `--primary-mode original`; to return to prose, use another new consumer and target.
+Keep running the same consumer with `--primary-mode original`; to return to prose, use another new consumer and a vault without those facts.
 
 ## Shared selector
 

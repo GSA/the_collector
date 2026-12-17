@@ -410,8 +410,8 @@ class _Publisher:
         expected = next((f for f in plan_files(earlier, "/", 0, self.primary_mode) if f.tag == spec.tag), None)
         held = [v for v in self.client.find_versions(DOCBANK_SOURCE_KIND, active["source_description"])]
         held = [v for v in held if v["node_id"] == node_id and v["active"]]
-        if expected is None or not held or all(v["blob_hash"] == expected.ref["sha256"] for v in held):
-            return None
+        if not held or (expected is not None and all(v["blob_hash"] == expected.ref["sha256"] for v in held)):
+            return None  # no active fact to compare, or the node holds exactly what this mode selects for it
         return _IDENTITY_CONFLICT + f" (node {node_id} was published under another primary mode)"
 
     # -- one file ----------------------------------------------------------------------------------------------

@@ -256,6 +256,31 @@ class PrimaryModeScenarios(_Fixtures):
         self.assertEqual(client.writes, [])
         self.assertEqual(self.node_hash(first), _sha(MD_BYTES))
 
+    def test_a_prose_revision_never_replaces_structured_only_json_published_in_original_mode(self) -> None:
+        first = self.structured_only("REC-1", b'{"v": 1}\n')
+        self.publish(primary_mode="original")
+        self.bucket.record(
+            connector="servicenow",
+            origin_kind="declared-remote",
+            system="servicenow",
+            instance="https://synthetic.service-now.example.test",
+            upstream_id="REC-1",
+            upstream_version="2@2026-12-10T12:00:00Z",
+            locator="https://synthetic.service-now.example.test/REC-1",
+            artifact_bytes=b'{"v": 2}\n',
+            artifact_filename="REC-1.json",
+            artifact_mime="application/json",
+            renditions=[RenditionInput(role="markdown", data=b"# v2\n", filename="REC-1.md", mime="text/markdown")],
+            handling=INTERNAL,
+        )
+        client = self.client()
+        result = self.publish(client, consumer="prose-vault")
+        self.assertEqual([b["tag"] for b in result["blocked"]], ["primary"])
+        self.assertEqual(client.writes, [])
+        self.assertNotIn("acked_seq", result)
+        self.assertEqual(load_consumer_state(self.bucket, "prose-vault")["acked_seq"], 0)
+        self.assertEqual(self.node_hash(first), _sha(b'{"v": 1}\n'))
+
     def test_recorded_state_with_other_bytes_blocks_instead_of_settling(self) -> None:
         stored = self.json_with_markdown()
         self.publish(primary_mode="original")
