@@ -401,7 +401,9 @@ def _validate_receipt_federation(receipt: dict[str, Any], *, federated: bool) ->
         raise BucketError(f"Invalid federation.mode: {fed['mode']!r}")
     if fed["origin_connector"] not in CONNECTORS - {FEDERATION_CONNECTOR}:
         raise BucketError(f"Invalid federation.origin_connector: {fed['origin_connector']!r}")
-    refs_retained = [blob_is_retained(r) for r in (receipt["artifact"], *receipt["renditions"], *receipt["attachments"])]
+    refs_retained = [
+        blob_is_retained(r) for r in (receipt["artifact"], *receipt["renditions"], *receipt["attachments"])
+    ]
     if fed["mode"] == "reference" and any(refs_retained):
         raise BucketError("reference receipts must mark every blob reference retained=false")
     if fed["mode"] == "mirror" and not all(refs_retained):
@@ -876,7 +878,7 @@ class CollectorBucket:
         receipt: dict[str, Any],
         policy: DiffPolicy,
     ) -> tuple[dict[str, Any] | None, str | None]:
-        """Return `(identical_diff, None)` when change-feed already recorded `receipt`, else `(None, recovered_prev)`."""
+        """Return `(identical_diff, None)` if the feed recorded `receipt`, else `(None, recovered_prev)`."""
         from collector.changes import read_all_changes
 
         events = read_all_changes(self)
