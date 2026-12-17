@@ -30,6 +30,7 @@ from collector.bucket import (
 )
 from collector.changes import ack_consumer, load_consumer_state, read_all_changes, validate_consumer_name
 from collector.constants import (
+    DOCBANK_DEFAULT_PRIMARY_MODE,
     DOCBANK_MAX_PROVENANCE_BYTES,
     DOCBANK_PARENT_PATH_RE,
     DOCBANK_SOURCE_KIND,
@@ -39,11 +40,15 @@ from collector.constants import (
 )
 from collector.docbank_client import DocbankClient, DocbankError, DocbankTransportError, Node, safe_mime
 from collector.evidence_batch import assert_bucket_matches_profile, floor_violations, resolve_window
-from collector.export import safe_segment, select_primary_file
+from collector.docbank_primary import select_primary, validate_primary_mode
+from collector.export import safe_segment
 from collector.handling import sanitize_filename
 from collector.instance import HandlingFloor, ProfileConfig
 
 _WRITE_RETRIES = 3
+_IDENTITY_CONFLICT = (
+    "conflicting primary-file identity; use a new --consumer and an empty target to change --primary-mode"
+)
 
 
 class PublishError(BucketError):
@@ -127,6 +132,30 @@ def load_publish_state(bucket: CollectorBucket, consumer: str) -> dict[str, Any]
     return loaded
 
 
+def recorded_primary_mode(state: Mapping[str, Any]) -> str:
+    """The primary mode a consumer's publish state was written under (`prose` when none is recorded)."""
+    return state.get("primary_mode", DOCBANK_DEFAULT_PRIMARY_MODE)
+
+
+def bind_primary_mode(state: dict[str, Any], consumer: str, primary_mode: str, *, existed: bool) -> None:
+    """Pin the consumer's state to one primary mode; refuse to reuse state recorded under another.
+
+    State written before the mode existed, and state of the default mode, carry no `primary_mode` key (so default
+    state files are unchanged). A recorded or implied mode that differs from the requested one is a conflict, even
+    when no file is recorded yet, because the cursor may already have moved past events chosen under that mode.
+    """
+    recorded = recorded_primary_mode(state)
+    if existed and recorded != primary_mode:
+        raise PublishError(
+            f"Publish state for consumer {consumer!r} was written with --primary-mode {recorded}, not {primary_mode}; "
+            "use a new --consumer and an empty target to change the primary mode"
+        )
+    if primary_mode == DOCBANK_DEFAULT_PRIMARY_MODE:
+        state.pop("primary_mode", None)
+    else:
+        state["primary_mode"] = primary_mode
+
+
 def save_publish_state(bucket: CollectorBucket, consumer: str, state: Mapping[str, Any]) -> None:
     write_private_bytes(_state_path(bucket, consumer), canonical_json_bytes(dict(state)))
 
@@ -138,15 +167,17 @@ def normalize_parent_path(raw: str) -> str:
     return parent
 
 
-def plan_files(receipt: Mapping[str, Any], parent_path: str, seq: int = 0) -> list[FileSpec]:
-    """The files one receipt publishes at change-event `seq`: the prose primary plus retained attachments."""
+def plan_files(
+    receipt: Mapping[str, Any], parent_path: str, seq: int = 0, primary_mode: str = DOCBANK_DEFAULT_PRIMARY_MODE
+) -> list[FileSpec]:
+    """The files one receipt publishes at change-event `seq`: its primary (per `primary_mode`) plus attachments."""
     origin = receipt["origin"]
     key = receipt_upstream_key(receipt)
     leaf = f"{safe_segment(origin['upstream_id'])}--{key[:12]}"
     item_dir = f"{parent_path.rstrip('/')}/{safe_segment(origin['system'])}/{leaf}"
     specs: list[FileSpec] = []
-    primary = select_primary_file(dict(receipt), lambda _name: True)
-    if primary is not None and blob_is_retained(primary):
+    primary = select_primary(receipt, primary_mode)
+    if primary is not None:
         specs.append(
             FileSpec(
                 receipt["receipt_id"],
@@ -230,7 +261,9 @@ class _Publisher:
         dry_run: bool,
         last_seq: Mapping[str, int] | None = None,
         item_events: Mapping[str, list[tuple[int, str]]] | None = None,
+        primary_mode: str = DOCBANK_DEFAULT_PRIMARY_MODE,
     ) -> None:
+        self.primary_mode = primary_mode
         self.last_seq = last_seq or {}
         self.item_events = item_events or {}
         self.bucket = bucket
@@ -354,21 +387,50 @@ class _Publisher:
             later = self.bucket.get_receipt(receipt_id)
             if not receipt_is_retained(later) or later["scan_completeness"] != "complete":
                 continue
-            for other in plan_files(later, "/", seq):
+            for other in plan_files(later, "/", seq, self.primary_mode):
                 if self.client.find_versions(DOCBANK_SOURCE_KIND, other.description):
                     return True
         return False
+
+    def _lineage_conflict(self, spec: FileSpec, node_id: int) -> str | None:
+        """A reason to refuse when the node's active fact holds bytes this run's selection would not have chosen.
+
+        A revision continues the node's lineage. When the active fact's receipt is in this bucket and its file under
+        the current primary mode has other bytes than the vault holds, an earlier run used a different selection:
+        revising would silently switch the node's byte selection, so the file is blocked instead.
+        """
+        active = self._active_fact(node_id, spec.tag)
+        if active is None:
+            return None
+        receipt_id = fact_parts(active["source_description"])[0]
+        try:
+            earlier = self.bucket.get_receipt(receipt_id)
+        except BucketError:
+            return None  # another writer's fact: nothing to compare against
+        expected = next((f for f in plan_files(earlier, "/", 0, self.primary_mode) if f.tag == spec.tag), None)
+        held = [v for v in self.client.find_versions(DOCBANK_SOURCE_KIND, active["source_description"])]
+        held = [v for v in held if v["node_id"] == node_id and v["active"]]
+        if expected is None or not held or all(v["blob_hash"] == expected.ref["sha256"] for v in held):
+            return None
+        return _IDENTITY_CONFLICT + f" (node {node_id} was published under another primary mode)"
 
     # -- one file ----------------------------------------------------------------------------------------------
     def publish(self, spec: FileSpec) -> None:
         recorded = self._file_state(spec)
         if recorded is not None and recorded["receipt_id"] == spec.receipt_id:
+            if recorded["sha256"] != spec.ref["sha256"]:
+                self._block(spec, _IDENTITY_CONFLICT + " (recorded state holds other bytes for this file)")
+                return
             active = self._active_fact(recorded["node_id"], spec.tag)
             if active is not None and active["source_description"] == spec.description:
                 self._settle(spec, recorded)
                 return
             # Recorded state is only a hint: another writer or an earlier failed run changed the vault since.
-        existing = self._existing_fact(spec)
+        found = self.client.find_versions(DOCBANK_SOURCE_KIND, spec.description)
+        if any(v["blob_hash"] != spec.ref["sha256"] for v in found):
+            self._block(spec, _IDENTITY_CONFLICT + " (the vault holds this fact with other bytes)")
+            return
+        existing = _pick(found) if found else None
         if existing is not None and existing["active"]:
             self._adopt(spec, existing)
             return
@@ -479,6 +541,9 @@ class _Publisher:
         node = self.client.get_node(node_id)
         if node is None:
             self.report.skipped_trashed += 1
+            return
+        if (conflict := self._lineage_conflict(spec, node_id)) is not None:
+            self._block(spec, conflict)
             return
         self._note(spec, "revise")
         if self.dry_run:
@@ -601,6 +666,7 @@ def publish_to_docbank(
     from_seq: int | None = None,
     to_seq: int | None = None,
     dry_run: bool = False,
+    primary_mode: str = DOCBANK_DEFAULT_PRIMARY_MODE,
 ) -> dict[str, Any]:
     """Publish the retained files of one change-feed window into a docbank vault, then acknowledge the window.
 
@@ -610,6 +676,7 @@ def publish_to_docbank(
     """
     consumer = validate_consumer_name(consumer)
     parent = normalize_parent_path(parent_path)
+    primary_mode = validate_primary_mode(primary_mode)
     assert_bucket_matches_profile(bucket, profile)
     bucket.initialize()
     with _run_lock(bucket, consumer):
@@ -623,6 +690,7 @@ def publish_to_docbank(
             from_seq=from_seq,
             to_seq=to_seq,
             dry_run=dry_run,
+            primary_mode=primary_mode,
         )
 
 
@@ -637,11 +705,15 @@ def _publish_locked(
     from_seq: int | None,
     to_seq: int | None,
     dry_run: bool,
+    primary_mode: str = DOCBANK_DEFAULT_PRIMARY_MODE,
 ) -> dict[str, Any]:
     """The body of one publish run. The caller holds the consumer's run lock from here to the acknowledgment."""
     shared = load_consumer_state(bucket, consumer)
     if shared["items"]:
         raise PublishError(f"Consumer {consumer!r} already tracks another export; use a dedicated --consumer")
+
+    state = load_publish_state(bucket, consumer)
+    bind_primary_mode(state, consumer, primary_mode, existed=_state_path(bucket, consumer).exists())
 
     events = read_all_changes(bucket)
     max_seq = events[-1]["seq"] if events else 0
@@ -667,7 +739,7 @@ def _publish_locked(
             report.skipped_unresolved_references += 1
         elif receipt["scan_completeness"] != "complete":
             report.skipped_partial += 1
-        elif not (specs := plan_files(receipt, parent, event["seq"])):
+        elif not (specs := plan_files(receipt, parent, event["seq"], primary_mode)):
             report.skipped_no_files += 1
         else:
             for owner, floor in (("profile", profile.handling), ("target vault", target_floor)):
@@ -679,7 +751,6 @@ def _publish_locked(
     if refused:
         raise PublishError("Refusing to publish (nothing written): " + "; ".join(refused))
 
-    state = load_publish_state(bucket, consumer)
     vault_id = client.vault_id()
     if state["vault_id"] not in (None, vault_id):
         raise PublishError(
@@ -687,7 +758,16 @@ def _publish_locked(
             "use a new --consumer for another vault"
         )
     state["vault_id"] = vault_id
-    publisher = _Publisher(bucket, client, consumer, state, dry_run=dry_run, last_seq=last_seq, item_events=item_events)
+    publisher = _Publisher(
+        bucket,
+        client,
+        consumer,
+        state,
+        dry_run=dry_run,
+        last_seq=last_seq,
+        item_events=item_events,
+        primary_mode=primary_mode,
+    )
     publisher.report = report
     try:
         for _receipt, specs in planned:
@@ -713,6 +793,8 @@ def _publish_locked(
         "events": len(latest),
         **{k: v for k, v in vars(report).items() if k != "actions"},
     }
+    if primary_mode != DOCBANK_DEFAULT_PRIMARY_MODE:
+        result["primary_mode"] = primary_mode
     if dry_run:
         result["actions"] = report.actions
     if acked is not None:
