@@ -6,7 +6,7 @@ import json
 import os
 import re
 import stat
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,6 +17,7 @@ from collector.bucket import (
     assert_safe_storage_path,
     canonical_json_bytes,
     ensure_private_directory,
+    paths_overlap,
     utc_now_iso,
     write_private_bytes,
 )
@@ -334,10 +335,6 @@ def read_private_json_file(path: Path | str, *, require_private_mode: bool = Tru
     return data
 
 
-def _paths_overlap(a: Path, b: Path) -> bool:
-    return a == b or a in b.parents or b in a.parents
-
-
 def extract_jira_project_key(issue_key: str, *, error_cls: type[Exception] = ConfigError) -> str:
     cleaned = issue_key.strip().upper()
     if not JIRA_KEY_RE.fullmatch(cleaned):
@@ -407,6 +404,45 @@ def _split_order_by(query: str, *, error_cls: type[Exception] = ConfigError) -> 
     return where_part, order_part or ""
 
 
+def _first_match_group(match: re.Match[str]) -> str:
+    return (match.group(1) or match.group(2) or match.group(3) or "").strip()
+
+
+def _combine_scoped_query(
+    raw: str,
+    scope_clause: str,
+    *,
+    allow_prefix_passthrough: bool,
+    error_cls: type[Exception],
+) -> str:
+    where_part, order_part = _split_order_by(raw, error_cls=error_cls)
+    if not where_part or where_part.upper() == scope_clause.upper():
+        scoped_where = scope_clause
+    elif allow_prefix_passthrough and where_part.upper().startswith(f"{scope_clause.upper()} AND "):
+        scoped_where = where_part
+    else:
+        scoped_where = f"{scope_clause} AND ({where_part})"
+    return f"{scoped_where} ORDER BY {order_part}" if order_part else scoped_where
+
+
+def _iter_referenced_jira_projects(raw: str) -> Iterable[str]:
+    for match in _JIRA_EQ_PROJECT_RE.finditer(raw):
+        if proj := _first_match_group(match):
+            yield proj
+    for match in _JIRA_IN_PROJECT_RE.finditer(raw):
+        yield from _parse_token_list(match.group(1))
+    for match in _JIRA_EQ_ISSUE_RE.finditer(raw):
+        token = _first_match_group(match)
+        if "-" in token:
+            yield token.split("-", 1)[0]
+    for match in _JIRA_IN_ISSUE_RE.finditer(raw):
+        for token in _parse_token_list(match.group(1)):
+            if "-" in token:
+                yield token.split("-", 1)[0]
+    for match in _JIRA_ISSUE_TOKEN_RE.finditer(mask_quoted_literals(raw)):
+        yield match.group(1)
+
+
 def scope_jira_jql(
     jql: str | None,
     allow_projects: Sequence[str],
@@ -419,54 +455,14 @@ def scope_jira_jql(
     allowed_set = set(allowed)
 
     raw = (jql or "").strip()
-    if raw:
-        masked = mask_quoted_literals(raw)
-        for match in _JIRA_EQ_PROJECT_RE.finditer(raw):
-            proj = (match.group(1) or match.group(2) or match.group(3) or "").strip().upper()
-            if proj and proj not in allowed_set:
-                raise error_cls(
-                    f"JQL references disallowed Jira project {proj!r}; allowed: {', '.join(allowed)}"
-                )
-        for match in _JIRA_IN_PROJECT_RE.finditer(raw):
-            for proj in _parse_token_list(match.group(1)):
-                if proj.upper() not in allowed_set:
-                    raise error_cls(
-                        f"JQL references disallowed Jira project {proj!r}; allowed: {', '.join(allowed)}"
-                    )
-        for match in _JIRA_EQ_ISSUE_RE.finditer(raw):
-            token = (match.group(1) or match.group(2) or match.group(3) or "").strip()
-            if "-" in token:
-                proj = token.split("-", 1)[0].upper()
-                if proj not in allowed_set:
-                    raise error_cls(
-                        f"JQL references disallowed Jira project {proj!r}; allowed: {', '.join(allowed)}"
-                    )
-        for match in _JIRA_IN_ISSUE_RE.finditer(raw):
-            for token in _parse_token_list(match.group(1)):
-                if "-" in token:
-                    proj = token.split("-", 1)[0].upper()
-                    if proj not in allowed_set:
-                        raise error_cls(
-                            f"JQL references disallowed Jira project {proj!r}; allowed: {', '.join(allowed)}"
-                        )
-        for match in _JIRA_ISSUE_TOKEN_RE.finditer(masked):
-            proj = match.group(1).upper()
-            if proj not in allowed_set:
-                raise error_cls(
-                    f"JQL references disallowed Jira project {proj!r}; allowed: {', '.join(allowed)}"
-                )
+    for proj in _iter_referenced_jira_projects(raw) if raw else ():
+        if proj.upper() not in allowed_set:
+            raise error_cls(f"JQL references disallowed Jira project {proj!r}; allowed: {', '.join(allowed)}")
 
     proj_clause = f"project IN ({', '.join(allowed)})"
     if not raw:
         return f"{proj_clause} ORDER BY updated DESC"
-
-    where_part, order_part = _split_order_by(raw, error_cls=error_cls)
-
-    if not where_part or where_part.upper() == proj_clause.upper():
-        scoped_where = proj_clause
-    else:
-        scoped_where = f"{proj_clause} AND ({where_part})"
-    return f"{scoped_where} ORDER BY {order_part}" if order_part else scoped_where
+    return _combine_scoped_query(raw, proj_clause, allow_prefix_passthrough=False, error_cls=error_cls)
 
 
 def assert_confluence_space_allowed(
@@ -489,6 +485,14 @@ def assert_confluence_space_allowed(
     return allowed_map[cleaned.upper()]
 
 
+def _iter_referenced_confluence_spaces(raw: str) -> Iterable[str]:
+    for match in _CONF_EQ_SPACE_RE.finditer(raw):
+        if sp := _first_match_group(match):
+            yield sp
+    for match in _CONF_IN_SPACE_RE.finditer(raw):
+        yield from _parse_token_list(match.group(1))
+
+
 def scope_confluence_cql(
     cql: str | None,
     allow_spaces: Sequence[str],
@@ -501,34 +505,14 @@ def scope_confluence_cql(
     allowed_upper = {s.upper() for s in allowed}
 
     raw = (cql or "").strip()
-    if raw:
-        for match in _CONF_EQ_SPACE_RE.finditer(raw):
-            sp = (match.group(1) or match.group(2) or match.group(3) or "").strip()
-            if sp and sp.upper() not in allowed_upper:
-                raise error_cls(
-                    f"CQL references disallowed Confluence space {sp!r}; allowed: {', '.join(allowed)}"
-                )
-        for match in _CONF_IN_SPACE_RE.finditer(raw):
-            for sp in _parse_token_list(match.group(1)):
-                if sp.upper() not in allowed_upper:
-                    raise error_cls(
-                        f"CQL references disallowed Confluence space {sp!r}; allowed: {', '.join(allowed)}"
-                    )
+    for sp in _iter_referenced_confluence_spaces(raw) if raw else ():
+        if sp.upper() not in allowed_upper:
+            raise error_cls(f"CQL references disallowed Confluence space {sp!r}; allowed: {', '.join(allowed)}")
 
-    quoted_spaces = ", ".join(f'"{s}"' for s in allowed)
-    space_clause = f"space IN ({quoted_spaces})"
+    space_clause = f"space IN ({', '.join(f'\"{s}\"' for s in allowed)})"
     if not raw:
         return f"{space_clause} AND type = page ORDER BY id ASC"
-
-    where_part, order_part = _split_order_by(raw, error_cls=error_cls)
-
-    if not where_part or where_part.upper() == space_clause.upper():
-        scoped_where = space_clause
-    elif where_part.upper().startswith(f"{space_clause.upper()} AND "):
-        scoped_where = where_part
-    else:
-        scoped_where = f"{space_clause} AND ({where_part})"
-    return f"{scoped_where} ORDER BY {order_part}" if order_part else scoped_where
+    return _combine_scoped_query(raw, space_clause, allow_prefix_passthrough=True, error_cls=error_cls)
 
 
 def merge_handling_floor(
@@ -562,6 +546,344 @@ def merge_handling_floor(
     return cui, merged_markings, effective_scope
 
 
+def _optional_section(spec: Mapping[str, Any], key: str, profile_name: str) -> dict[str, Any]:
+    raw = spec.get(key)
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError(f"Profile {profile_name!r} {key} section must be an object")
+    return raw
+
+
+def _require_str_list(raw: Any, label: str, *, nonempty: bool = False) -> list[str]:
+    if not isinstance(raw, list) or not all(isinstance(v, str) and (not nonempty or v.strip()) for v in raw):
+        suffix = "non-empty strings" if nonempty else "strings"
+        raise ConfigError(f"{label} must be a list of {suffix}")
+    return raw
+
+
+def _parse_regex_tokens(
+    raw: Any,
+    pattern: re.Pattern[str],
+    *,
+    list_label: str,
+    item_err: Callable[[str], str],
+    upper: bool = False,
+) -> tuple[str, ...]:
+    items = _require_str_list(raw, list_label)
+    out: list[str] = []
+    for item in items:
+        cleaned = item.strip().upper() if upper else item.strip()
+        if not pattern.fullmatch(cleaned):
+            raise ConfigError(item_err(item))
+        if cleaned not in out:
+            out.append(cleaned)
+    return tuple(out)
+
+
+def _parse_handling_floor(raw_name: str, spec: Mapping[str, Any]) -> HandlingFloor:
+    raw_handling = spec.get("handling")
+    if not isinstance(raw_handling, dict):
+        raise ConfigError(f"Profile {raw_name!r} must declare a 'handling' object (fail-closed)")
+    source_scope = raw_handling.get("source_scope")
+    if source_scope not in SOURCE_SCOPES:
+        raise ConfigError(f"Profile {raw_name!r} handling.source_scope must be one of {sorted(SOURCE_SCOPES)}")
+    cui_val = raw_handling.get("cui")
+    if not isinstance(cui_val, bool):
+        raise ConfigError(f"Profile {raw_name!r} handling.cui must be a boolean")
+    raw_markings = _require_str_list(
+        raw_handling.get("markings"),
+        f"Profile {raw_name!r} handling.markings",
+        nonempty=True,
+    )
+    return HandlingFloor(
+        source_scope=str(source_scope),
+        cui=cui_val,
+        markings=tuple(dict.fromkeys(m.strip() for m in raw_markings)),
+    )
+
+
+def _parse_profile_dirs(
+    root: Path,
+    raw_name: str,
+    spec: Mapping[str, Any],
+    profile_roots: list[tuple[str, str, Path]],
+    *,
+    enforce_private: bool,
+) -> tuple[Path, Path, Path]:
+    bucket_dir = resolve_profile_path(
+        root, spec.get("bucket", f".local/bucket/{raw_name}"), field_name=f"{raw_name}.bucket", enforce_private=enforce_private
+    )
+    state_dir = resolve_profile_path(
+        root, spec.get("state_dir", f".local/state/{raw_name}"), field_name=f"{raw_name}.state_dir", enforce_private=enforce_private
+    )
+    outbox_dir = resolve_profile_path(
+        root, spec.get("outbox_dir", f".local/outbox/{raw_name}"), field_name=f"{raw_name}.outbox_dir", enforce_private=enforce_private
+    )
+    if (
+        paths_overlap(bucket_dir, state_dir)
+        or paths_overlap(bucket_dir, outbox_dir)
+        or paths_overlap(state_dir, outbox_dir)
+    ):
+        raise ConfigError(f"Profile {raw_name!r} bucket, state_dir, and outbox_dir must be non-overlapping directories")
+
+    current_dirs = (("bucket", bucket_dir), ("state_dir", state_dir), ("outbox_dir", outbox_dir))
+    for other_prof, other_field, other_path in profile_roots:
+        for cur_field, cur_path in current_dirs:
+            if paths_overlap(cur_path, other_path):
+                raise ConfigError(
+                    f"Profile {raw_name!r} {cur_field} ({cur_path}) overlaps with "
+                    f"profile {other_prof!r} {other_field} ({other_path})"
+                )
+    profile_roots.extend((raw_name, field_name, path) for field_name, path in current_dirs)
+    return bucket_dir, state_dir, outbox_dir
+
+
+def _parse_jira_section(raw_name: str, spec: Mapping[str, Any]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    raw_jira = _optional_section(spec, "jira", raw_name)
+    projects = _parse_regex_tokens(
+        raw_jira.get("allow_projects", []),
+        JIRA_PROJECT_KEY_RE,
+        list_label=f"Profile {raw_name!r} jira.allow_projects",
+        item_err=lambda p: f"Profile {raw_name!r} has invalid Jira project key: {p!r}",
+        upper=True,
+    )
+    jql_scopes = _require_str_list(raw_jira.get("jql_scopes", []), f"Profile {raw_name!r} jira.jql_scopes", nonempty=True)
+    return projects, tuple(scope_jira_jql(q, projects) for q in jql_scopes)
+
+
+def _parse_confluence_section(raw_name: str, spec: Mapping[str, Any]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    raw_conf = _optional_section(spec, "confluence", raw_name)
+    spaces = _parse_regex_tokens(
+        raw_conf.get("allow_spaces", []),
+        CONFLUENCE_SPACE_KEY_RE,
+        list_label=f"Profile {raw_name!r} confluence.allow_spaces",
+        item_err=lambda s: f"Profile {raw_name!r} has invalid Confluence space key: {s!r}",
+    )
+    cql_scopes = _require_str_list(raw_conf.get("cql_scopes", []), f"Profile {raw_name!r} confluence.cql_scopes", nonempty=True)
+    return spaces, tuple(scope_confluence_cql(q, spaces) for q in cql_scopes)
+
+
+def _parse_path_list(root: Path, raw_paths: Any, *, list_err: str, field_name: str) -> tuple[Path, ...]:
+    if not isinstance(raw_paths, list):
+        raise ConfigError(list_err)
+    return tuple(resolve_profile_path(root, p, field_name=field_name, enforce_private=False) for p in raw_paths)
+
+
+def _parse_email_section(root: Path, raw_name: str, spec: Mapping[str, Any]) -> tuple[tuple[str, ...], tuple[Path, ...]]:
+    raw_email = _optional_section(spec, "email", raw_name)
+    queries = _require_str_list(raw_email.get("queries", []), f"Profile {raw_name!r} email.queries", nonempty=True)
+    eml_paths = _parse_path_list(
+        root,
+        raw_email.get("eml_paths", []),
+        list_err=f"Profile {raw_name!r} email.eml_paths must be a list",
+        field_name=f"{raw_name}.email.eml_paths",
+    )
+    return tuple(q.strip() for q in queries), eml_paths
+
+
+def _parse_dropbox_section(root: Path, raw_name: str, spec: Mapping[str, Any]) -> tuple[tuple[Path, ...], str]:
+    raw_dropbox = _optional_section(spec, "dropbox", raw_name)
+    dropbox_paths = _parse_path_list(
+        root,
+        raw_dropbox.get("paths", []),
+        list_err=f"Profile {raw_name!r} dropbox.paths must be a list",
+        field_name=f"{raw_name}.dropbox.paths",
+    )
+    dropbox_system = str(raw_dropbox.get("system") or "human-dropbox").strip()
+    if not dropbox_system:
+        raise ConfigError(f"Profile {raw_name!r} dropbox.system must be non-empty")
+    return dropbox_paths, dropbox_system
+
+
+def _parse_gdrive_ids(raw: Any, err_msg: str) -> tuple[str, ...]:
+    if not isinstance(raw, list) or not all(isinstance(v, str) and GDRIVE_ID_RE.fullmatch(v.strip()) for v in raw):
+        raise ConfigError(err_msg)
+    return tuple(dict.fromkeys(v.strip() for v in raw))
+
+
+def _parse_gdrive_section(
+    raw_name: str, spec: Mapping[str, Any]
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    raw_gdrive = _optional_section(spec, "gdrive", raw_name)
+    raw_collections = raw_gdrive.get("collections", [])
+    if not isinstance(raw_collections, list) or not all(c in GDRIVE_COLLECTIONS for c in raw_collections):
+        raise ConfigError(f"Profile {raw_name!r} gdrive.collections must be a list of {list(GDRIVE_COLLECTIONS)}")
+    drives = _parse_gdrive_ids(
+        raw_gdrive.get("allow_drives", []),
+        f"Profile {raw_name!r} gdrive.allow_drives must be a list of shared-drive IDs",
+    )
+    roots = _parse_gdrive_ids(
+        raw_gdrive.get("collect_roots", []),
+        f"Profile {raw_name!r} gdrive.collect_roots must be a list of Drive folder or shared-drive IDs",
+    )
+    collections = tuple(dict.fromkeys(raw_collections))
+    if "shared-drive" in collections and not drives:
+        raise ConfigError(f"Profile {raw_name!r} gdrive.collections lists shared-drive but allow_drives is empty")
+    if drives and "shared-drive" not in collections:
+        collections = (*collections, "shared-drive")
+    return collections, drives, roots
+
+
+def _parse_servicenow_section(
+    raw_name: str, spec: Mapping[str, Any]
+) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...], bool, tuple[str, ...]]:
+    raw_snow = _optional_section(spec, "servicenow", raw_name)
+    supported_tables = (*SERVICENOW_TABLES, *SERVICENOW_CHILD_TABLES)
+    raw_tables = _require_str_list(raw_snow.get("allow_tables", []), f"Profile {raw_name!r} servicenow.allow_tables")
+    snow_tables: list[str] = []
+    for tbl in raw_tables:
+        cleaned_tbl = tbl.strip()
+        if not SERVICENOW_TABLE_RE.fullmatch(cleaned_tbl) or cleaned_tbl not in supported_tables:
+            raise ConfigError(
+                f"Profile {raw_name!r} has unsupported ServiceNow table: {tbl!r} "
+                f"(supported: {', '.join(supported_tables)})"
+            )
+        if cleaned_tbl not in snow_tables:
+            snow_tables.append(cleaned_tbl)
+
+    raw_queries = raw_snow.get("queries", {})
+    if not isinstance(raw_queries, dict):
+        raise ConfigError(f"Profile {raw_name!r} servicenow.queries must be an object keyed by table")
+    snow_queries: list[tuple[str, str]] = []
+    for qtable, qtext in raw_queries.items():
+        if qtable not in snow_tables:
+            raise ConfigError(f"Profile {raw_name!r} servicenow.queries table {qtable!r} is not in allow_tables")
+        if qtable in SERVICENOW_CHILD_TABLES:
+            raise ConfigError(
+                f"Profile {raw_name!r} servicenow.queries cannot scope child table {qtable!r}; "
+                "scope the parent ticket table instead"
+            )
+        if not isinstance(qtext, str) or not qtext.strip():
+            raise ConfigError(f"Profile {raw_name!r} servicenow.queries[{qtable!r}] must be a non-empty string")
+        try:
+            snow_queries.append((qtable, _validate_servicenow_query(qtext)))
+        except ConfigError as exc:
+            raise ConfigError(f"Profile {raw_name!r} servicenow.queries[{qtable!r}]: {exc}") from exc
+
+    snow_drafts = raw_snow.get("include_drafts", False)
+    if not isinstance(snow_drafts, bool):
+        raise ConfigError(f"Profile {raw_name!r} servicenow.include_drafts must be a boolean")
+
+    raw_classes = _require_str_list(raw_snow.get("cmdb_classes", []), f"Profile {raw_name!r} servicenow.cmdb_classes")
+    from collector.connectors.servicenow import ServiceNowError, validate_cmdb_classes
+
+    try:
+        snow_classes = validate_cmdb_classes(raw_classes)
+    except ServiceNowError as exc:
+        raise ConfigError(f"Profile {raw_name!r} servicenow.cmdb_classes: {exc}") from exc
+    if any(t in SERVICENOW_CMDB_TABLES for t in snow_tables) and not snow_classes:
+        raise ConfigError(
+            f"Profile {raw_name!r} lists CMDB tables in servicenow.allow_tables but no servicenow.cmdb_classes"
+        )
+    return tuple(snow_tables), tuple(snow_queries), snow_drafts, snow_classes
+
+
+def _parse_consumers_section(
+    root: Path,
+    raw_name: str,
+    spec: Mapping[str, Any],
+    outbox_dir: Path,
+    *,
+    enforce_private: bool,
+) -> tuple[ConsumerConfig, ...]:
+    raw_consumers = _optional_section(spec, "consumers", raw_name)
+    consumers: list[ConsumerConfig] = []
+    seen_dirs: list[Path] = []
+    for cname, cspec in raw_consumers.items():
+        if not isinstance(cname, str) or not PROFILE_NAME_RE.fullmatch(cname):
+            raise ConfigError(f"Invalid consumer name {cname!r} in profile {raw_name!r}")
+        if not isinstance(cspec, dict):
+            raise ConfigError(f"Consumer {cname!r} in profile {raw_name!r} must be an object")
+        kind = cspec.get("kind")
+        if kind not in CONSUMER_KINDS:
+            raise ConfigError(f"Consumer {cname!r} in profile {raw_name!r} kind must be one of {sorted(CONSUMER_KINDS)}")
+        c_out = resolve_profile_path(
+            root,
+            cspec.get("out_dir", f".local/outbox/{raw_name}/{cname}"),
+            field_name=f"{raw_name}.consumers.{cname}.out_dir",
+            enforce_private=enforce_private,
+        )
+        if c_out != outbox_dir and outbox_dir not in c_out.parents:
+            raise ConfigError(
+                f"Consumer {cname!r} out_dir ({c_out}) must reside inside profile {raw_name!r} "
+                f"outbox_dir ({outbox_dir})"
+            )
+        if any(paths_overlap(c_out, prev_dir) for prev_dir in seen_dirs):
+            raise ConfigError(
+                f"Consumer {cname!r} out_dir ({c_out}) overlaps another consumer out_dir in {raw_name!r}"
+            )
+        seen_dirs.append(c_out)
+        consumers.append(
+            ConsumerConfig(
+                name=cname,
+                kind=str(kind),
+                out_dir=c_out,
+                actor=str(cspec.get("actor") or f"collector:{raw_name}").strip(),
+                reason=str(cspec.get("reason") or f"Profile export for {raw_name}").strip(),
+                include_attachments=bool(cspec.get("include_attachments", True)),
+                receipt_identity=cspec.get("receipt_identity", False) is True,
+            )
+        )
+    return tuple(consumers)
+
+
+def _parse_single_profile(
+    root: Path,
+    raw_name: Any,
+    spec: Any,
+    profile_roots: list[tuple[str, str, Path]],
+    *,
+    enforce_private: bool,
+) -> ProfileConfig:
+    if not isinstance(raw_name, str) or not PROFILE_NAME_RE.fullmatch(raw_name):
+        raise ConfigError(f"Invalid profile name: {raw_name!r}")
+    if not isinstance(spec, dict):
+        raise ConfigError(f"Profile {raw_name!r} definition must be an object")
+    audience = spec.get("audience")
+    if not isinstance(audience, str) or not audience.strip():
+        raise ConfigError(f"Profile {raw_name!r} must declare a non-empty 'audience' (fail-closed)")
+
+    handling = _parse_handling_floor(raw_name, spec)
+    bucket_dir, state_dir, outbox_dir = _parse_profile_dirs(
+        root, raw_name, spec, profile_roots, enforce_private=enforce_private
+    )
+    jira_projects, scoped_jqls = _parse_jira_section(raw_name, spec)
+    conf_spaces, scoped_cqls = _parse_confluence_section(raw_name, spec)
+    email_queries, eml_paths = _parse_email_section(root, raw_name, spec)
+    dropbox_paths, dropbox_system = _parse_dropbox_section(root, raw_name, spec)
+    gdrive_collections, gdrive_drives, gdrive_roots = _parse_gdrive_section(raw_name, spec)
+    snow_tables, snow_queries, snow_drafts, snow_classes = _parse_servicenow_section(raw_name, spec)
+    consumers = _parse_consumers_section(root, raw_name, spec, outbox_dir, enforce_private=enforce_private)
+
+    return ProfileConfig(
+        name=raw_name,
+        description=str(spec.get("description") or "").strip(),
+        audience=audience.strip(),
+        bucket_dir=bucket_dir,
+        state_dir=state_dir,
+        outbox_dir=outbox_dir,
+        handling=handling,
+        jira_allow_projects=jira_projects,
+        jira_jql_scopes=scoped_jqls,
+        confluence_allow_spaces=conf_spaces,
+        confluence_cql_scopes=scoped_cqls,
+        email_queries=email_queries,
+        email_eml_paths=eml_paths,
+        dropbox_paths=dropbox_paths,
+        dropbox_system=dropbox_system,
+        consumers=consumers,
+        instance_root=root,
+        gdrive_collections=gdrive_collections,
+        gdrive_allow_drives=gdrive_drives,
+        servicenow_allow_tables=snow_tables,
+        servicenow_queries=snow_queries,
+        servicenow_include_drafts=snow_drafts,
+        gdrive_collect_roots=gdrive_roots,
+        servicenow_cmdb_classes=snow_classes,
+    )
+
+
 def validate_profiles_payload(
     payload: dict[str, Any],
     *,
@@ -579,319 +901,11 @@ def validate_profiles_payload(
     if not isinstance(raw_profiles, dict) or not raw_profiles:
         raise ConfigError("Profiles configuration must define a non-empty 'profiles' object")
 
-    parsed_profiles: dict[str, ProfileConfig] = {}
     profile_roots: list[tuple[str, str, Path]] = []
-
-    for raw_name, spec in raw_profiles.items():
-        if not isinstance(raw_name, str) or not PROFILE_NAME_RE.fullmatch(raw_name):
-            raise ConfigError(f"Invalid profile name: {raw_name!r}")
-        if not isinstance(spec, dict):
-            raise ConfigError(f"Profile {raw_name!r} definition must be an object")
-
-        audience = spec.get("audience")
-        if not isinstance(audience, str) or not audience.strip():
-            raise ConfigError(f"Profile {raw_name!r} must declare a non-empty 'audience' (fail-closed)")
-
-        raw_handling = spec.get("handling")
-        if not isinstance(raw_handling, dict):
-            raise ConfigError(f"Profile {raw_name!r} must declare a 'handling' object (fail-closed)")
-        source_scope = raw_handling.get("source_scope")
-        if source_scope not in SOURCE_SCOPES:
-            raise ConfigError(
-                f"Profile {raw_name!r} handling.source_scope must be one of {sorted(SOURCE_SCOPES)}"
-            )
-        cui_val = raw_handling.get("cui")
-        if not isinstance(cui_val, bool):
-            raise ConfigError(f"Profile {raw_name!r} handling.cui must be a boolean")
-        raw_markings = raw_handling.get("markings")
-        if not isinstance(raw_markings, list) or not all(
-            isinstance(m, str) and m.strip() for m in raw_markings
-        ):
-            raise ConfigError(f"Profile {raw_name!r} handling.markings must be a list of non-empty strings")
-        handling = HandlingFloor(
-            source_scope=str(source_scope),
-            cui=cui_val,
-            markings=tuple(dict.fromkeys(m.strip() for m in raw_markings)),
-        )
-
-        bucket_dir = resolve_profile_path(
-            root,
-            spec.get("bucket", f".local/bucket/{raw_name}"),
-            field_name=f"{raw_name}.bucket",
-            enforce_private=enforce_private,
-        )
-        state_dir = resolve_profile_path(
-            root,
-            spec.get("state_dir", f".local/state/{raw_name}"),
-            field_name=f"{raw_name}.state_dir",
-            enforce_private=enforce_private,
-        )
-        outbox_dir = resolve_profile_path(
-            root,
-            spec.get("outbox_dir", f".local/outbox/{raw_name}"),
-            field_name=f"{raw_name}.outbox_dir",
-            enforce_private=enforce_private,
-        )
-
-        # Within a profile, bucket, state_dir, and outbox_dir must be distinct.
-        if (
-            _paths_overlap(bucket_dir, state_dir)
-            or _paths_overlap(bucket_dir, outbox_dir)
-            or _paths_overlap(state_dir, outbox_dir)
-        ):
-            raise ConfigError(
-                f"Profile {raw_name!r} bucket, state_dir, and outbox_dir must be non-overlapping directories"
-            )
-
-        # Across profiles, bucket, state_dir, and outbox_dir must never overlap.
-        for other_prof, other_field, other_path in profile_roots:
-            for cur_field, cur_path in (
-                ("bucket", bucket_dir),
-                ("state_dir", state_dir),
-                ("outbox_dir", outbox_dir),
-            ):
-                if _paths_overlap(cur_path, other_path):
-                    raise ConfigError(
-                        f"Profile {raw_name!r} {cur_field} ({cur_path}) overlaps with "
-                        f"profile {other_prof!r} {other_field} ({other_path})"
-                    )
-        profile_roots.extend(
-            [
-                (raw_name, "bucket", bucket_dir),
-                (raw_name, "state_dir", state_dir),
-                (raw_name, "outbox_dir", outbox_dir),
-            ]
-        )
-
-        # Jira settings
-        raw_jira = spec.get("jira") or {}
-        if not isinstance(raw_jira, dict):
-            raise ConfigError(f"Profile {raw_name!r} jira section must be an object")
-        raw_jira_projects = raw_jira.get("allow_projects", [])
-        if not isinstance(raw_jira_projects, list) or not all(isinstance(p, str) for p in raw_jira_projects):
-            raise ConfigError(f"Profile {raw_name!r} jira.allow_projects must be a list of strings")
-        jira_projects: list[str] = []
-        for proj in raw_jira_projects:
-            cleaned_proj = proj.strip().upper()
-            if not JIRA_PROJECT_KEY_RE.fullmatch(cleaned_proj):
-                raise ConfigError(f"Profile {raw_name!r} has invalid Jira project key: {proj!r}")
-            if cleaned_proj not in jira_projects:
-                jira_projects.append(cleaned_proj)
-
-        raw_jql_scopes = raw_jira.get("jql_scopes", [])
-        if not isinstance(raw_jql_scopes, list) or not all(
-            isinstance(q, str) and q.strip() for q in raw_jql_scopes
-        ):
-            raise ConfigError(f"Profile {raw_name!r} jira.jql_scopes must be a list of non-empty strings")
-        scoped_jqls = tuple(scope_jira_jql(q, jira_projects) for q in raw_jql_scopes)
-
-        # Confluence settings
-        raw_conf = spec.get("confluence") or {}
-        if not isinstance(raw_conf, dict):
-            raise ConfigError(f"Profile {raw_name!r} confluence section must be an object")
-        raw_conf_spaces = raw_conf.get("allow_spaces", [])
-        if not isinstance(raw_conf_spaces, list) or not all(isinstance(s, str) for s in raw_conf_spaces):
-            raise ConfigError(f"Profile {raw_name!r} confluence.allow_spaces must be a list of strings")
-        conf_spaces: list[str] = []
-        for sp in raw_conf_spaces:
-            cleaned_sp = sp.strip()
-            if not CONFLUENCE_SPACE_KEY_RE.fullmatch(cleaned_sp):
-                raise ConfigError(f"Profile {raw_name!r} has invalid Confluence space key: {sp!r}")
-            if cleaned_sp not in conf_spaces:
-                conf_spaces.append(cleaned_sp)
-
-        raw_cql_scopes = raw_conf.get("cql_scopes", [])
-        if not isinstance(raw_cql_scopes, list) or not all(
-            isinstance(q, str) and q.strip() for q in raw_cql_scopes
-        ):
-            raise ConfigError(f"Profile {raw_name!r} confluence.cql_scopes must be a list of non-empty strings")
-        scoped_cqls = tuple(scope_confluence_cql(q, conf_spaces) for q in raw_cql_scopes)
-
-        # Email settings
-        raw_email = spec.get("email") or {}
-        if not isinstance(raw_email, dict):
-            raise ConfigError(f"Profile {raw_name!r} email section must be an object")
-        raw_email_queries = raw_email.get("queries", [])
-        if not isinstance(raw_email_queries, list) or not all(
-            isinstance(q, str) and q.strip() for q in raw_email_queries
-        ):
-            raise ConfigError(f"Profile {raw_name!r} email.queries must be a list of non-empty strings")
-        raw_eml_paths = raw_email.get("eml_paths", [])
-        if not isinstance(raw_eml_paths, list):
-            raise ConfigError(f"Profile {raw_name!r} email.eml_paths must be a list")
-        eml_paths = tuple(
-            resolve_profile_path(root, p, field_name=f"{raw_name}.email.eml_paths", enforce_private=False)
-            for p in raw_eml_paths
-        )
-
-        # Dropbox settings
-        raw_dropbox = spec.get("dropbox") or {}
-        if not isinstance(raw_dropbox, dict):
-            raise ConfigError(f"Profile {raw_name!r} dropbox section must be an object")
-        raw_dropbox_paths = raw_dropbox.get("paths", [])
-        if not isinstance(raw_dropbox_paths, list):
-            raise ConfigError(f"Profile {raw_name!r} dropbox.paths must be a list")
-        dropbox_paths = tuple(
-            resolve_profile_path(root, p, field_name=f"{raw_name}.dropbox.paths", enforce_private=False)
-            for p in raw_dropbox_paths
-        )
-        dropbox_system = str(raw_dropbox.get("system") or "human-dropbox").strip()
-        if not dropbox_system:
-            raise ConfigError(f"Profile {raw_name!r} dropbox.system must be non-empty")
-
-        # Google Drive inventory scope (fail-closed: nothing is inventoried unless listed)
-        raw_gdrive = spec.get("gdrive") or {}
-        if not isinstance(raw_gdrive, dict):
-            raise ConfigError(f"Profile {raw_name!r} gdrive section must be an object")
-        raw_collections = raw_gdrive.get("collections", [])
-        if not isinstance(raw_collections, list) or not all(c in GDRIVE_COLLECTIONS for c in raw_collections):
-            raise ConfigError(f"Profile {raw_name!r} gdrive.collections must be a list of {list(GDRIVE_COLLECTIONS)}")
-        raw_drives = raw_gdrive.get("allow_drives", [])
-        if not isinstance(raw_drives, list) or not all(
-            isinstance(d, str) and GDRIVE_ID_RE.fullmatch(d.strip()) for d in raw_drives
-        ):
-            raise ConfigError(f"Profile {raw_name!r} gdrive.allow_drives must be a list of shared-drive IDs")
-        gdrive_drives = tuple(dict.fromkeys(d.strip() for d in raw_drives))
-        raw_roots = raw_gdrive.get("collect_roots", [])
-        if not isinstance(raw_roots, list) or not all(
-            isinstance(r, str) and GDRIVE_ID_RE.fullmatch(r.strip()) for r in raw_roots
-        ):
-            raise ConfigError(
-                f"Profile {raw_name!r} gdrive.collect_roots must be a list of Drive folder or shared-drive IDs"
-            )
-        gdrive_roots = tuple(dict.fromkeys(r.strip() for r in raw_roots))
-        gdrive_collections = tuple(dict.fromkeys(raw_collections))
-        if "shared-drive" in gdrive_collections and not gdrive_drives:
-            raise ConfigError(f"Profile {raw_name!r} gdrive.collections lists shared-drive but allow_drives is empty")
-        if gdrive_drives and "shared-drive" not in gdrive_collections:
-            gdrive_collections = (*gdrive_collections, "shared-drive")
-
-        # ServiceNow settings (fail-closed: nothing is collected unless the table is listed)
-        raw_snow = spec.get("servicenow") or {}
-        if not isinstance(raw_snow, dict):
-            raise ConfigError(f"Profile {raw_name!r} servicenow section must be an object")
-        raw_tables = raw_snow.get("allow_tables", [])
-        if not isinstance(raw_tables, list) or not all(isinstance(t, str) for t in raw_tables):
-            raise ConfigError(f"Profile {raw_name!r} servicenow.allow_tables must be a list of strings")
-        snow_tables: list[str] = []
-        for tbl in raw_tables:
-            cleaned_tbl = tbl.strip()
-            if not SERVICENOW_TABLE_RE.fullmatch(cleaned_tbl) or cleaned_tbl not in (
-                *SERVICENOW_TABLES,
-                *SERVICENOW_CHILD_TABLES,
-            ):
-                raise ConfigError(
-                    f"Profile {raw_name!r} has unsupported ServiceNow table: {tbl!r} "
-                    f"(supported: {', '.join((*SERVICENOW_TABLES, *SERVICENOW_CHILD_TABLES))})"
-                )
-            if cleaned_tbl not in snow_tables:
-                snow_tables.append(cleaned_tbl)
-        raw_snow_queries = raw_snow.get("queries", {})
-        if not isinstance(raw_snow_queries, dict):
-            raise ConfigError(f"Profile {raw_name!r} servicenow.queries must be an object keyed by table")
-        snow_queries: list[tuple[str, str]] = []
-        for qtable, qtext in raw_snow_queries.items():
-            if qtable not in snow_tables:
-                raise ConfigError(f"Profile {raw_name!r} servicenow.queries table {qtable!r} is not in allow_tables")
-            if qtable in SERVICENOW_CHILD_TABLES:
-                raise ConfigError(
-                    f"Profile {raw_name!r} servicenow.queries cannot scope child table {qtable!r}; "
-                    "scope the parent ticket table instead"
-                )
-            if not isinstance(qtext, str) or not qtext.strip():
-                raise ConfigError(f"Profile {raw_name!r} servicenow.queries[{qtable!r}] must be a non-empty string")
-            try:
-                snow_queries.append((qtable, _validate_servicenow_query(qtext)))
-            except ConfigError as exc:
-                raise ConfigError(f"Profile {raw_name!r} servicenow.queries[{qtable!r}]: {exc}") from exc
-        snow_drafts = raw_snow.get("include_drafts", False)
-        if not isinstance(snow_drafts, bool):
-            raise ConfigError(f"Profile {raw_name!r} servicenow.include_drafts must be a boolean")
-        raw_classes = raw_snow.get("cmdb_classes", [])
-        if not isinstance(raw_classes, list) or not all(isinstance(c, str) for c in raw_classes):
-            raise ConfigError(f"Profile {raw_name!r} servicenow.cmdb_classes must be a list of strings")
-        from collector.connectors.servicenow import ServiceNowError, validate_cmdb_classes
-
-        try:
-            snow_classes = validate_cmdb_classes(raw_classes)
-        except ServiceNowError as exc:
-            raise ConfigError(f"Profile {raw_name!r} servicenow.cmdb_classes: {exc}") from exc
-        if any(t in SERVICENOW_CMDB_TABLES for t in snow_tables) and not snow_classes:
-            raise ConfigError(
-                f"Profile {raw_name!r} lists CMDB tables in servicenow.allow_tables but no servicenow.cmdb_classes"
-            )
-
-        # Consumers
-        raw_consumers = spec.get("consumers") or {}
-        if not isinstance(raw_consumers, dict):
-            raise ConfigError(f"Profile {raw_name!r} consumers section must be an object")
-        consumers: list[ConsumerConfig] = []
-        seen_consumer_dirs: list[Path] = []
-        for cname, cspec in raw_consumers.items():
-            if not isinstance(cname, str) or not PROFILE_NAME_RE.fullmatch(cname):
-                raise ConfigError(f"Invalid consumer name {cname!r} in profile {raw_name!r}")
-            if not isinstance(cspec, dict):
-                raise ConfigError(f"Consumer {cname!r} in profile {raw_name!r} must be an object")
-            kind = cspec.get("kind")
-            if kind not in CONSUMER_KINDS:
-                raise ConfigError(
-                    f"Consumer {cname!r} in profile {raw_name!r} kind must be one of {sorted(CONSUMER_KINDS)}"
-                )
-            c_out = resolve_profile_path(
-                root,
-                cspec.get("out_dir", f".local/outbox/{raw_name}/{cname}"),
-                field_name=f"{raw_name}.consumers.{cname}.out_dir",
-                enforce_private=enforce_private,
-            )
-            if c_out != outbox_dir and outbox_dir not in c_out.parents:
-                raise ConfigError(
-                    f"Consumer {cname!r} out_dir ({c_out}) must reside inside profile {raw_name!r} "
-                    f"outbox_dir ({outbox_dir})"
-                )
-            for prev_dir in seen_consumer_dirs:
-                if _paths_overlap(c_out, prev_dir):
-                    raise ConfigError(
-                        f"Consumer {cname!r} out_dir ({c_out}) overlaps another consumer out_dir in {raw_name!r}"
-                    )
-            seen_consumer_dirs.append(c_out)
-            consumers.append(
-                ConsumerConfig(
-                    name=cname,
-                    kind=str(kind),
-                    out_dir=c_out,
-                    actor=str(cspec.get("actor") or f"collector:{raw_name}").strip(),
-                    reason=str(cspec.get("reason") or f"Profile export for {raw_name}").strip(),
-                    include_attachments=bool(cspec.get("include_attachments", True)),
-                    receipt_identity=cspec.get("receipt_identity", False) is True,
-                )
-            )
-
-        parsed_profiles[raw_name] = ProfileConfig(
-            name=raw_name,
-            description=str(spec.get("description") or "").strip(),
-            audience=audience.strip(),
-            bucket_dir=bucket_dir,
-            state_dir=state_dir,
-            outbox_dir=outbox_dir,
-            handling=handling,
-            jira_allow_projects=tuple(jira_projects),
-            jira_jql_scopes=scoped_jqls,
-            confluence_allow_spaces=tuple(conf_spaces),
-            confluence_cql_scopes=scoped_cqls,
-            email_queries=tuple(q.strip() for q in raw_email_queries),
-            email_eml_paths=eml_paths,
-            dropbox_paths=dropbox_paths,
-            dropbox_system=dropbox_system,
-            consumers=tuple(consumers),
-            instance_root=root,
-            gdrive_collections=gdrive_collections,
-            gdrive_allow_drives=gdrive_drives,
-            servicenow_allow_tables=tuple(snow_tables),
-            servicenow_queries=tuple(snow_queries),
-            servicenow_include_drafts=snow_drafts,
-            gdrive_collect_roots=gdrive_roots,
-            servicenow_cmdb_classes=snow_classes,
-        )
+    parsed_profiles = {
+        str(raw_name): _parse_single_profile(root, raw_name, spec, profile_roots, enforce_private=enforce_private)
+        for raw_name, spec in raw_profiles.items()
+    }
 
     default_profile = payload.get("default_profile")
     if default_profile is not None:
@@ -960,6 +974,34 @@ def _mkdir_private(path: Path) -> None:
     os.chmod(path, 0o700)
 
 
+def _ensure_profiles_config(root: Path, cfg_path: Path) -> bool:
+    if cfg_path.exists() or cfg_path.is_symlink():
+        return False
+    try:
+        ensure_private_directory(cfg_path)
+    except BucketError as exc:
+        raise ConfigError(str(exc)) from exc
+    example_path = root / PROFILES_EXAMPLE_RELATIVE
+    template = (
+        json.loads(example_path.read_text(encoding="utf-8"))
+        if example_path.is_file() and not example_path.is_symlink()
+        else default_profiles_template()
+    )
+    write_private_bytes(cfg_path, canonical_json_bytes(template))
+    return True
+
+
+def _load_existing_instance_identity(inst_file: Path) -> tuple[str | None, str | None, str | None]:
+    if not inst_file.exists() and not inst_file.is_symlink():
+        return None, None, None
+    existing = read_private_json_file(inst_file, require_private_mode=True)
+    return (
+        str(existing.get("instance_id") or "") or None,
+        str(existing.get("created_at") or "") or None,
+        str(existing.get("instance_name") or "") or None,
+    )
+
+
 def init_instance(
     *,
     instance_root: Path | str | None = None,
@@ -969,20 +1011,7 @@ def init_instance(
 ) -> dict[str, Any]:
     root = resolve_instance_root(instance_root, environ)
     cfg_path = resolve_profiles_config_path(root, profiles_config, environ)
-
-    created_profiles_config = False
-    if not cfg_path.exists() and not cfg_path.is_symlink():
-        try:
-            ensure_private_directory(cfg_path)
-        except BucketError as exc:
-            raise ConfigError(str(exc)) from exc
-        example_path = root / PROFILES_EXAMPLE_RELATIVE
-        if example_path.is_file() and not example_path.is_symlink():
-            template = json.loads(example_path.read_text(encoding="utf-8"))
-        else:
-            template = default_profiles_template()
-        write_private_bytes(cfg_path, canonical_json_bytes(template))
-        created_profiles_config = True
+    created_profiles_config = _ensure_profiles_config(root, cfg_path)
 
     manifest = load_profiles_manifest(
         instance_root=root,
@@ -1016,21 +1045,12 @@ def init_instance(
 
     inst_file = local_dir / INSTANCE_MANIFEST
     now = utc_now_iso()
-    existing_id: str | None = None
-    existing_created: str | None = None
-    existing_name: str | None = None
-    if inst_file.exists() or inst_file.is_symlink():
-        existing = read_private_json_file(inst_file, require_private_mode=True)
-        existing_id = str(existing.get("instance_id") or "") or None
-        existing_created = str(existing.get("created_at") or "") or None
-        existing_name = str(existing.get("instance_name") or "") or None
+    existing_id, existing_created, existing_name = _load_existing_instance_identity(inst_file)
 
-    instance_id = existing_id or f"inst-{os.urandom(12).hex()}"
-    resolved_name = (instance_name or existing_name or root.name).strip()
     instance_doc = {
         "schema": INSTANCE_SCHEMA,
-        "instance_id": instance_id,
-        "instance_name": resolved_name,
+        "instance_id": existing_id or f"inst-{os.urandom(12).hex()}",
+        "instance_name": (instance_name or existing_name or root.name).strip(),
         "instance_root": str(root),
         "created_at": existing_created or now,
         "updated_at": now,
