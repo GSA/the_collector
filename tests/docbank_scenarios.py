@@ -6,6 +6,7 @@ daemon built from the pinned commit (tests/test_docbank_contract.py). Synthetic 
 
 from __future__ import annotations
 
+import hashlib
 import json
 import tempfile
 import unittest
@@ -44,9 +45,13 @@ class SpyClient(DocbankClient):
         super().__init__(*args, **kwargs)
         self.writes: list[tuple[str, str]] = []
         self.lose_response: list[tuple[str, str]] = []
+        self.before_write: Any = None  # callable run once before the next content replacement (a racing writer)
 
     def request(self, method: str, path: str, **kwargs: Any) -> Any:
         write = method in ("POST", "PUT", "PATCH") and path != "/path/mkdir"
+        if method == "PUT" and self.before_write is not None:
+            hook, self.before_write = self.before_write, None
+            hook()
         if write:
             self.writes.append((method, path))
         result = super().request(method, path, **kwargs)
@@ -398,6 +403,86 @@ class DocbankScenarios:
             {self.facts(r)[0]["node_id"] for r in (first, second, third)}, {self.facts(first)[0]["node_id"]}
         )
         self.assertEqual([self.facts(r)[0]["active"] for r in (first, second, third)], [False, False, True])
+
+    def test_replaying_an_older_unpublished_receipt_never_rolls_back_the_vault(self) -> None:
+        a = self.doc("SYN-1", "1", b"body A\n")
+        b = self.doc("SYN-1", "2", b"body B\n")
+        self.publish(from_seq=2, to_seq=2)  # only B is published; A (seq 1) never was
+        self.assertEqual(self.facts(a), [])
+        node_id = self.facts(b)[0]["node_id"]
+        for consumer in ("replayer-with-no-state", CONSUMER):
+            client = self.client()
+            if consumer == CONSUMER:  # lost local state is the same situation as a new consumer
+                (self.bucket.root / "state" / "docbank-publish" / f"{CONSUMER}.json").unlink()
+            replay = self.publish(client, consumer=consumer, from_seq=1, to_seq=1)
+            self.assertEqual((replay["skipped_older"], replay["revised"], replay["created"]), (1, 0, 0))
+            self.assertEqual(client.writes, [])
+            self.assertNotIn("acked_seq", replay)
+            node = self.client().get_node(node_id)
+            assert node is not None
+            self.assertEqual(node.blob_hash, b.receipt["artifact"]["sha256"])
+            self.assertEqual(self.facts(a), [])
+            self.assertTrue(self.facts(b)[0]["active"])
+
+    def test_reobserved_earlier_content_publishes_a_new_version_and_acknowledges_it(self) -> None:
+        a = self.doc("SYN-1", "1", b"body A\n")
+        self.publish()
+        b = self.doc("SYN-1", "2", b"body B\n")
+        self.publish()
+        node_id = self.facts(a)[0]["node_id"]
+        again = self.doc("SYN-1", "1", b"body A\n")  # upstream reverted: same receipt, a new change event
+        self.assertEqual(again.receipt["receipt_id"], a.receipt["receipt_id"])
+        self.assertFalse(again.created)
+        client = self.client()
+        result = self.publish(client)
+        self.assertEqual((result["revised"], result["skipped_older"], result["blocked"]), (1, 0, []))
+        self.assertEqual(result["acked_seq"], 3)
+        node = self.client().get_node(node_id)
+        assert node is not None
+        self.assertEqual(node.blob_hash, a.receipt["artifact"]["sha256"])
+        active = [v for v in self.facts(a) if v["active"]]
+        self.assertEqual([v["node_id"] for v in active], [node_id])
+        self.assertFalse(self.facts(b)[0]["active"])
+        self.assertEqual(len(self.facts(a)), 2)  # the first A fact stays as history, now inactive
+        state = load_publish_state(self.bucket, CONSUMER)
+        recorded = next(iter(state["items"].values()))["files"]["primary"]
+        self.assertEqual(recorded["fact_identity"], active[0]["provenance_identity"])
+        # Re-running and replaying either earlier window writes nothing and never rolls the vault back.
+        for window in ({}, {"from_seq": 1, "to_seq": 1}, {"from_seq": 2, "to_seq": 2}):
+            quiet = self.client()
+            self.publish(quiet, **window)
+            self.assertEqual(quiet.writes, [], window)
+        node = self.client().get_node(node_id)
+        assert node is not None
+        self.assertEqual(node.blob_hash, a.receipt["artifact"]["sha256"])
+
+    def test_reobserved_earlier_content_after_lost_state_still_supersedes_the_active_fact(self) -> None:
+        a = self.doc("SYN-1", "1", b"body A\n")
+        self.publish()
+        self.doc("SYN-1", "2", b"body B\n")
+        self.publish()
+        self.doc("SYN-1", "1", b"body A\n")
+        (self.bucket.root / "state" / "docbank-publish" / f"{CONSUMER}.json").unlink()
+        result = self.publish()
+        self.assertEqual((result["revised"], result["created"], result["skipped_older"]), (1, 0, 0))
+        node = self.client().get_node(self.facts(a)[0]["node_id"])
+        assert node is not None
+        self.assertEqual(node.blob_hash, a.receipt["artifact"]["sha256"])
+
+    def test_a_racing_writer_between_lookup_and_put_is_reconciled_not_blocked(self) -> None:
+        first = self.doc("SYN-1", "1", b"body one\n")
+        self.publish()
+        second = self.doc("SYN-1", "2", b"body two\n")
+        self.doc("SYN-1", "3", b"body three\n")
+        racer = self.client()
+        client = self.client()
+        client.before_write = lambda: self.publish(racer, consumer="racing-writer", from_seq=2, to_seq=2)
+        result = self.publish(client, from_seq=3, to_seq=3)
+        self.assertEqual((result["blocked"], result["revised"]), ([], 1))
+        node = self.client().get_node(self.facts(first)[0]["node_id"])
+        assert node is not None
+        self.assertEqual(node.blob_hash, hashlib.sha256(b"body three\n").hexdigest())
+        self.assertEqual([f["active"] for f in (self.facts(first)[0], self.facts(second)[0])], [False, False])
 
     def test_lost_response_on_create_reconciles_without_a_duplicate(self) -> None:
         stored = self.doc("SYN-1", "1", b"body\n")

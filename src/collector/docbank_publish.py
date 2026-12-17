@@ -58,6 +58,7 @@ class FileSpec:
     original_path: str
     item_dir: str
     path: str
+    seq: int = 0
 
     @property
     def description(self) -> str:
@@ -136,8 +137,8 @@ def normalize_parent_path(raw: str) -> str:
     return parent
 
 
-def plan_files(receipt: Mapping[str, Any], parent_path: str) -> list[FileSpec]:
-    """The files one receipt publishes: its prose primary plus every retained attachment (same rules as the drop)."""
+def plan_files(receipt: Mapping[str, Any], parent_path: str, seq: int = 0) -> list[FileSpec]:
+    """The files one receipt publishes at change-event `seq`: the prose primary plus retained attachments."""
     origin = receipt["origin"]
     key = receipt_upstream_key(receipt)
     leaf = f"{safe_segment(origin['upstream_id'])}--{key[:12]}"
@@ -154,6 +155,7 @@ def plan_files(receipt: Mapping[str, Any], parent_path: str) -> list[FileSpec]:
                 origin["locator"],
                 item_dir,
                 f"{item_dir}/{sanitize_filename(primary['filename'])}",
+                seq,
             )
         )
     for att in receipt["attachments"]:
@@ -171,6 +173,7 @@ def plan_files(receipt: Mapping[str, Any], parent_path: str) -> list[FileSpec]:
                 f"{origin['locator']}#att-{att_id}",
                 item_dir,
                 f"{item_dir}/attachments/{leaf}",
+                seq,
             )
         )
     return specs
@@ -209,7 +212,9 @@ class _Publisher:
         state: dict[str, Any],
         *,
         dry_run: bool,
+        last_seq: Mapping[str, int] | None = None,
     ) -> None:
+        self.last_seq = last_seq or {}
         self.bucket = bucket
         self.client = client
         self.consumer = consumer
@@ -267,20 +272,32 @@ class _Publisher:
                 return fact
         return None
 
+    def _order(self, spec: FileSpec, active: Mapping[str, Any]) -> str:
+        """How this change event relates to the vault's active fact for the file, by change-feed order.
+
+        `same`: the active fact is this receipt. `older`: the active fact's receipt was observed at a later event
+        than this one, so publishing would roll the vault back. `newer`: this event follows the active fact, which
+        includes a genuine reobservation of earlier content (the same receipt reused after a different one).
+        """
+        published = active["source_description"].split("#", 1)[0]
+        if published == spec.receipt_id:
+            return "same"
+        return "older" if self.last_seq.get(published, 0) > spec.seq else "newer"
+
     def _predecessor(self, spec: FileSpec) -> tuple[int, str] | str | None:
         """The (node_id, fact identity) this file's new revision supersedes.
 
-        Returns None for a new item, or "older_than_published" when the vault already holds a later receipt.
-        Local state and history lookups only locate the node; the identity to supersede is always read back from the
-        vault, because another writer (or an earlier run) may have revised the node since.
+        Returns None for a new item, or "older_than_published" when the vault already holds a later event.
+        Local state and receipt-history lookups only locate the node; the identity to supersede and the ordering are
+        always read back from the vault, because another writer (or an earlier run) may have revised the node since.
         """
-        history = _history_ids(self.bucket, spec.upstream_key)
-        position = history.index(spec.receipt_id) if spec.receipt_id in history else len(history)
         recorded = self._file_state(spec)
         node_ids: list[int] = [recorded["node_id"]] if recorded is not None else []
         if recorded is None:
-            for earlier in reversed(history[:position]):
-                hit = self.client.find_versions(DOCBANK_SOURCE_KIND, f"{earlier}#{spec.tag}")
+            for other in reversed(_history_ids(self.bucket, spec.upstream_key)):
+                if other == spec.receipt_id:
+                    continue
+                hit = self.client.find_versions(DOCBANK_SOURCE_KIND, f"{other}#{spec.tag}")
                 if hit:
                     node_ids.append(_pick(hit)["node_id"])
                     break
@@ -290,8 +307,7 @@ class _Publisher:
                 if recorded is not None:
                     return node_id, recorded["fact_identity"]
                 continue
-            published = active["source_description"].split("#", 1)[0]
-            if published in history and history.index(published) > position:
+            if self._order(spec, active) != "newer":
                 return "older_than_published"
             return node_id, active["identity"]
         return None
@@ -309,8 +325,11 @@ class _Publisher:
             self.report.unchanged += 1
             return
         existing = self._existing_fact(spec)
-        if existing is not None:
+        if existing is not None and existing["active"]:
             self._adopt(spec, existing)
+            return
+        if existing is not None:
+            self._reobserved(spec, existing)
             return
         predecessor = self._predecessor(spec)
         if predecessor == "older_than_published":
@@ -321,11 +340,20 @@ class _Publisher:
             return
         self._create(spec)
 
-    def _adopt(self, spec: FileSpec, fact: Mapping[str, Any]) -> None:
-        if not fact["active"]:
-            # A later fact already replaced this one (for example after local state was lost): never roll back.
+    def _reobserved(self, spec: FileSpec, old: Mapping[str, Any]) -> None:
+        """This receipt's fact exists but a later fact replaced it: replay of an older event, or a reversion.
+
+        Change-feed order decides. A replay (the active fact's receipt has a later event) writes nothing. A genuine
+        reobservation of this content (a later event than the active fact's) publishes it again as a new version that
+        supersedes the active fact, even though the receipt ID is reused.
+        """
+        active = self._active_fact(old["node_id"], spec.tag)
+        if active is None or self._order(spec, active) != "newer":
             self.report.skipped_older += 1
             return
+        self._revise(spec, old["node_id"], active["identity"])
+
+    def _adopt(self, spec: FileSpec, fact: Mapping[str, Any]) -> None:
         node = self.client.get_node(fact["node_id"])
         if node is None:
             self.report.skipped_trashed += 1
@@ -352,6 +380,9 @@ class _Publisher:
                 return
             latest = self._active_fact(occupant.id, spec.tag)
             if latest is not None:
+                if self._order(spec, latest) != "newer":
+                    self.report.skipped_older += 1
+                    return
                 self._revise(spec, occupant.id, latest["identity"])
                 return
             if occupant.blob_hash != spec.ref["sha256"]:
@@ -380,6 +411,11 @@ class _Publisher:
                     raise
         self._confirm(spec, node, created=True)
 
+    def _landed(self, spec: FileSpec, node_id: int) -> bool:
+        """True when the node's active fact is this receipt's: the write committed (also when the receipt is reused)."""
+        active = self._active_fact(node_id, spec.tag)
+        return active is not None and active["source_description"] == spec.description
+
     def _revise(self, spec: FileSpec, node_id: int, supersedes: str) -> None:
         node = self.client.get_node(node_id)
         if node is None:
@@ -404,26 +440,28 @@ class _Publisher:
                     _provenance(spec, supersedes),
                 )
                 break
-            except DocbankError as exc:
-                if exc.status != 412:
+            except (DocbankError, DocbankTransportError) as exc:
+                if isinstance(exc, DocbankError) and exc.status != 412:
                     raise
+                if isinstance(exc, DocbankTransportError):
+                    uncertain += 1
+                    if uncertain > 1 and not self._landed(spec, node_id):
+                        raise
+                # Stale revision or unknown outcome: reconcile with the vault before any retry.
                 fresh = self.client.get_node(node_id)
                 if fresh is None:
                     self.report.skipped_trashed += 1
                     return
-                node = fresh
-            except DocbankTransportError:
-                landed = self._existing_fact(spec)
-                if landed is not None:
-                    self._adopt(spec, landed)
+                active = self._active_fact(node_id, spec.tag)
+                if active is not None and active["source_description"] == spec.description:
+                    found = [v for v in self.client.find_versions(DOCBANK_SOURCE_KIND, spec.description)]
+                    self._adopt(spec, _pick([v for v in found if v["node_id"] == node_id]))
                     return
-                uncertain += 1
-                if uncertain > 1:
-                    raise
-                fresh = self.client.get_node(node_id)
-                if fresh is None:
-                    self.report.skipped_trashed += 1
-                    return
+                if active is not None:
+                    if self._order(spec, active) != "newer":
+                        self.report.skipped_older += 1
+                        return
+                    supersedes = active["identity"]
                 node = fresh
         else:
             raise PublishError(f"{spec.description}: node {node_id} kept changing; stopping")
@@ -515,7 +553,9 @@ def publish_to_docbank(
         return {**base, "published": False, "events": 0, "dry_run": dry_run, "blocked": []}
 
     latest: dict[str, dict[str, Any]] = {}
+    last_seq: dict[str, int] = {}  # receipt id -> its latest change event: the order every reconciliation uses
     for event in events:
+        last_seq[event["receipt_id"]] = event["seq"]
         if start <= event["seq"] <= end:
             latest[event["upstream_key"]] = event
     report = Report()
@@ -527,7 +567,7 @@ def publish_to_docbank(
             report.skipped_unresolved_references += 1
         elif receipt["scan_completeness"] != "complete":
             report.skipped_partial += 1
-        elif not (specs := plan_files(receipt, parent)):
+        elif not (specs := plan_files(receipt, parent, event["seq"])):
             report.skipped_no_files += 1
         else:
             for owner, floor in (("profile", profile.handling), ("target vault", target_floor)):
@@ -548,7 +588,7 @@ def publish_to_docbank(
                 "use a new --consumer for another vault"
             )
         state["vault_id"] = vault_id
-        publisher = _Publisher(bucket, client, consumer, state, dry_run=dry_run)
+        publisher = _Publisher(bucket, client, consumer, state, dry_run=dry_run, last_seq=last_seq)
         publisher.report = report
         try:
             for _receipt, specs in planned:

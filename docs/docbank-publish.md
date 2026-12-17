@@ -74,15 +74,14 @@ Before every write the publisher asks the vault what already exists, through
 `GET /api/v1/provenance/versions` for `collector.receipt/v1` + `<receipt_id>#<tag>`.
 Local state is a hint, not authority. For each file:
 
-1. **The fact already exists** (an earlier run, a lost state file, a crashed run, or
-   another writer): the publisher *adopts* it and records the node, version and fact
-   identity. No `POST` or `PUT` is sent. If a later fact has already replaced it
-   (`active: false`), nothing is rolled back.
+1. **The fact already exists and is active** (an earlier run, a lost state file, a crashed
+   run, or another writer): the publisher *adopts* it and records the node, version and
+   fact identity. No `POST` or `PUT` is sent.
 2. **No fact, but an earlier receipt of the same item was published:** the publisher walks
    the item's receipt history newest to oldest, looks up each `<receipt>#<tag>`, and sends
-   `PUT /api/v1/nodes/{id}/content` with `If-Match` and `supersedes` set to the **last
-   published** fact, not merely the previous feed receipt. `supersedes` only works on the
-   same node, so a revision is never a re-upload by name.
+   `PUT /api/v1/nodes/{id}/content` with `If-Match` and `supersedes` set to the vault's
+   **active** fact on that node (read back, never taken from cached state). `supersedes`
+   only works on the same node, so a revision is never a re-upload by name.
 3. **No collector fact anywhere, but a file sits at the target path:**
    - same bytes: the upload converges on that node and binds the collector fact (nothing
      is overwritten);
@@ -90,6 +89,17 @@ Local state is a hint, not authority. For each file:
    - other bytes with no collector provenance: the file is **blocked** and left alone.
 4. **Nothing exists:** `POST /api/v1/uploads` with `X-Docbank-Blob-Hash`,
    `X-Docbank-Blob-Size` and the provenance header.
+
+**Order decides, not receipt identity.** Every comparison uses the change feed's event
+order. A file whose receipt's latest event is *later* than the event being published is
+newer in the vault: replaying an older, never-published window (for example receipt A
+after B was published, with no local state) writes nothing, reports `skipped_older`, and
+never rolls the vault back. A receipt can legitimately come back: if upstream reverts to
+earlier content, the bucket reuses that receipt ID and appends a new change event. When
+that event is later than the one behind the vault's active fact, the publisher publishes
+it as a new version superseding the active fact (A, then B, then A leaves the vault at A
+with the first A fact kept as inactive history), and the window is acknowledged because
+the content was published. A replay with `--from-seq/--to-seq` never acknowledges.
 
 To avoid duplicate writes against a vault that may already hold collector provenance
 (for example one published by another collector instance, an earlier tool, or a restored
@@ -109,10 +119,12 @@ rename, not a second node), and only nodes the publisher placed are ever moved.
   other than deletion. Trash it in docbank if you decide it should go. Receipt lookup
   still returns versions on trashed nodes, so a trashed node is skipped
   (`skipped_trashed`) and never resurrected by a later revision.
-- **Uncertain write** (timeout, reset, crash): before any retry the publisher reads
-  `GET /provenance/versions` for the receipt. If the fact is there, the write committed
-  and the file is adopted. If not, it re-reads the node and sends the write again once.
-  A stale `If-Match` (`412`) re-reads the node's revision and retries.
+- **Uncertain write** (timeout, reset, crash): before any retry the publisher reads the
+  node's active fact. If it is this receipt's, the write committed and the file is adopted.
+  If not, it re-reads the node and sends the write again once. A stale `If-Match` (`412`)
+  reconciles the same way: it adopts a write that landed, skips when a later event landed,
+  and otherwise retries with the node's current revision and **current active fact**, so a
+  writer that revised the node in between never leaves the file blocked.
 - **Acknowledgement:** `collector changes ack` for the consumer happens only after every
   selected file is durable in the vault and in local state, and only for the default
   window. A blocked file, an error or a handling refusal leaves the cursor where it was,
@@ -142,6 +154,10 @@ publication path is `POST /api/v1/uploads` alone; `GET /api/v1/restrictions` con
 it), its own `HOME`, vault directory, loopback port and API key, and stops it afterwards.
 It never contacts a live instance and changes no timer or real cursor. Receipts are
 synthetic.
+
+`scripts/eval_docbank_ordering.py` prints the ordering outcomes (vault content, writes,
+acknowledgement) for a replay of an older receipt and a reversion, each in its own scratch
+daemon, with `COLLECTOR_DOCBANK_BIN` set the same way.
 
 The pin changes only through a deliberate commit: edit `tests/docbank_pin.json`, rebuild,
 and re-run the contract test. If docbank behavior seems to need a change, open a docbank
