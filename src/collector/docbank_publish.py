@@ -8,6 +8,7 @@ exists in the vault (from an earlier run, lost state, or another writer) is adop
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 from collections.abc import Iterator, Mapping
@@ -41,7 +42,6 @@ from collector.export import safe_segment, select_primary_file
 from collector.handling import sanitize_filename
 from collector.instance import HandlingFloor, ProfileConfig
 
-_MAX_HISTORY_LOOKUPS = 50
 _WRITE_RETRIES = 3
 
 
@@ -160,7 +160,8 @@ def plan_files(receipt: Mapping[str, Any], parent_path: str) -> list[FileSpec]:
         if not blob_is_retained(att):
             continue
         att_id = att["attachment_id"]
-        leaf = f"{safe_segment(att_id)}--{sanitize_filename(att['filename'])}"
+        att_tag = hashlib.sha256(att_id.encode("utf-8")).hexdigest()[:8]
+        leaf = f"{safe_segment(att_id)}-{att_tag}--{sanitize_filename(att['filename'])}"
         specs.append(
             FileSpec(
                 receipt["receipt_id"],
@@ -255,26 +256,44 @@ class _Publisher:
         found = self.client.find_versions(DOCBANK_SOURCE_KIND, spec.description)
         return _pick(found) if found else None
 
+    def _active_fact(self, node_id: int, tag: str) -> dict[str, Any] | None:
+        """The newest active collector fact for this file on the node: the one a revision must supersede."""
+        for fact in self.client.node_facts(node_id):
+            if (
+                fact["source_kind"] == DOCBANK_SOURCE_KIND
+                and fact["active"]
+                and fact["source_description"].endswith(f"#{tag}")
+            ):
+                return fact
+        return None
+
     def _predecessor(self, spec: FileSpec) -> tuple[int, str] | str | None:
         """The (node_id, fact identity) this file's new revision supersedes.
 
-        Returns None for a new item, or a reason string when the earlier publication must not be touched.
-        Order: durable state, then the vault's record of the item's earlier receipts, then the node already at
-        the item's path.
+        Returns None for a new item, or "older_than_published" when the vault already holds a later receipt.
+        Local state and history lookups only locate the node; the identity to supersede is always read back from the
+        vault, because another writer (or an earlier run) may have revised the node since.
         """
         history = _history_ids(self.bucket, spec.upstream_key)
         position = history.index(spec.receipt_id) if spec.receipt_id in history else len(history)
         recorded = self._file_state(spec)
-        if recorded is not None:
-            later = recorded["receipt_id"] in history and history.index(recorded["receipt_id"]) > position
-            if later:
+        node_ids: list[int] = [recorded["node_id"]] if recorded is not None else []
+        if recorded is None:
+            for earlier in reversed(history[:position]):
+                hit = self.client.find_versions(DOCBANK_SOURCE_KIND, f"{earlier}#{spec.tag}")
+                if hit:
+                    node_ids.append(_pick(hit)["node_id"])
+                    break
+        for node_id in node_ids:
+            active = self._active_fact(node_id, spec.tag)
+            if active is None:
+                if recorded is not None:
+                    return node_id, recorded["fact_identity"]
+                continue
+            published = active["source_description"].split("#", 1)[0]
+            if published in history and history.index(published) > position:
                 return "older_than_published"
-            return recorded["node_id"], recorded["fact_identity"]
-        for earlier in reversed(history[:position][-_MAX_HISTORY_LOOKUPS:]):
-            hit = self.client.find_versions(DOCBANK_SOURCE_KIND, f"{earlier}#{spec.tag}")
-            if hit:
-                best = _pick(hit)
-                return best["node_id"], best["provenance_identity"]
+            return node_id, active["identity"]
         return None
 
     # -- one file ----------------------------------------------------------------------------------------------
@@ -311,7 +330,8 @@ class _Publisher:
         if node is None:
             self.report.skipped_trashed += 1
             return
-        path = self._ensure_path(spec, node)
+        recorded = self._file_state(spec)
+        path = self._ensure_path(spec, node, owned_path=recorded["path"] if recorded else None)
         self._record(
             spec,
             node_id=node.id,
@@ -330,7 +350,7 @@ class _Publisher:
             if occupant.kind != "file":
                 self._block(spec, f"a directory occupies {spec.path}")
                 return
-            latest = self._latest_collector_fact(occupant.id, spec.tag)
+            latest = self._active_fact(occupant.id, spec.tag)
             if latest is not None:
                 self._revise(spec, occupant.id, latest["identity"])
                 return
@@ -360,16 +380,6 @@ class _Publisher:
                     raise
         self._confirm(spec, node, created=True)
 
-    def _latest_collector_fact(self, node_id: int, tag: str) -> dict[str, Any] | None:
-        for fact in self.client.node_facts(node_id):
-            if (
-                fact["source_kind"] == DOCBANK_SOURCE_KIND
-                and fact["active"]
-                and fact["source_description"].endswith(f"#{tag}")
-            ):
-                return fact
-        return None
-
     def _revise(self, spec: FileSpec, node_id: int, supersedes: str) -> None:
         node = self.client.get_node(node_id)
         if node is None:
@@ -379,6 +389,8 @@ class _Publisher:
         if self.dry_run:
             self.report.revised += 1
             return
+        recorded = self._file_state(spec)
+        owned = recorded["path"] if recorded is not None and recorded["node_id"] == node_id else None
         data = self.bucket.read_blob(dict(spec.ref))
         uncertain = 0
         for _ in range(_WRITE_RETRIES):
@@ -415,7 +427,7 @@ class _Publisher:
                 node = fresh
         else:
             raise PublishError(f"{spec.description}: node {node_id} kept changing; stopping")
-        node = self._moved(spec, node)
+        node = self._moved(spec, node, owned_path=owned)
         self._confirm(spec, node, created=False)
 
     def _confirm(self, spec: FileSpec, node: Node, *, created: bool) -> None:
@@ -439,10 +451,10 @@ class _Publisher:
         else:
             self.report.revised += 1
 
-    def _moved(self, spec: FileSpec, node: Node) -> Node:
+    def _moved(self, spec: FileSpec, node: Node, *, owned_path: str | None = None) -> Node:
         """`node` after `_ensure_path`. Write responses carry no path, so read the node back first."""
         current = self.client.get_node(node.id) or node
-        self._ensure_path(spec, current)
+        self._ensure_path(spec, current, owned_path=owned_path)
         return self.client.get_node(node.id) or current
 
     def _ensure_path(self, spec: FileSpec, node: Node, *, owned_path: str | None = None) -> str:

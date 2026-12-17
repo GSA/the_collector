@@ -333,6 +333,72 @@ class DocbankScenarios:
         self.publish(again, parent_path="/synthetic-moved", from_seq=1, to_seq=1)
         self.assertEqual(again.writes, [])
 
+    def test_new_receipt_with_a_changed_parent_path_moves_the_recorded_node(self) -> None:
+        first = self.doc("SYN-1", "1", b"body one\n")
+        self.publish()
+        node_id = self.facts(first)[0]["node_id"]
+        second = self.doc("SYN-1", "2", b"body two\n")
+        result = self.publish(parent_path="/synthetic-moved")
+        self.assertEqual((result["revised"], result["moved"], result["created"]), (1, 1, 0))
+        node = self.client().get_node(node_id)
+        assert node is not None
+        self.assertTrue(node.path.startswith("/synthetic-moved/jira/SYN-1--"))
+        self.assertEqual(self.facts(second)[0]["node_id"], node_id)
+        state = load_publish_state(self.bucket, CONSUMER)
+        self.assertEqual(next(iter(state["items"].values()))["files"]["primary"]["path"], node.path)
+
+    def test_an_operator_relocated_node_is_revised_in_place_not_moved_back(self) -> None:
+        first = self.doc("SYN-1", "1", b"body one\n")
+        self.publish()
+        node = self.client().get_node(self.facts(first)[0]["node_id"])
+        assert node is not None
+        self.client().ensure_dir("/operator-shelf")
+        self.client().move(node.id, node.revision, "/operator-shelf/kept.md")
+        self.doc("SYN-1", "2", b"body two\n")
+        client = self.client()
+        result = self.publish(client)
+        self.assertEqual((result["revised"], result["moved"]), (1, 0))
+        self.assertNotIn("PATCH", [w[0] for w in client.writes])
+        moved = self.client().get_node(node.id)
+        assert moved is not None
+        self.assertEqual(moved.path, "/operator-shelf/kept.md")
+
+    def test_attachment_ids_that_sanitize_alike_get_distinct_nodes(self) -> None:
+        stored = self.doc(
+            "SYN-1",
+            "1",
+            b"body\n",
+            attachments=(("a/b", "notes.txt", b"first attachment\n"), ("a?b", "notes.txt", b"second attachment\n")),
+        )
+        result = self.publish()
+        self.assertEqual((result["created"], result["blocked"]), (3, []))
+        one, two = self.facts(stored, "att-a/b")[0], self.facts(stored, "att-a?b")[0]
+        self.assertNotEqual(one["node_id"], two["node_id"])
+
+    def test_lost_state_finds_a_predecessor_older_than_fifty_receipts(self) -> None:
+        first = self.doc("SYN-1", "1", b"body one\n", filename="old-name.md")
+        self.publish()
+        for n in range(2, 53):
+            self.doc("SYN-1", str(n), f"body {n}\n".encode(), filename="old-name.md")
+        last = self.doc("SYN-1", "53", b"final body\n", filename="new-name.md")
+        (self.bucket.root / "state" / "docbank-publish" / f"{CONSUMER}.json").unlink()
+        result = self.publish()
+        self.assertEqual((result["revised"], result["created"]), (1, 0))
+        self.assertEqual(self.facts(last)[0]["node_id"], self.facts(first)[0]["node_id"])
+
+    def test_revision_after_another_writer_revised_the_node_supersedes_its_fact(self) -> None:
+        first = self.doc("SYN-1", "1", b"body one\n")
+        self.publish()
+        second = self.doc("SYN-1", "2", b"body two\n")
+        self.publish(consumer="another-writer")  # a second publisher revises the same node meanwhile
+        third = self.doc("SYN-1", "3", b"body three\n")
+        result = self.publish()
+        self.assertEqual((result["revised"], result["blocked"]), (1, []))
+        self.assertEqual(
+            {self.facts(r)[0]["node_id"] for r in (first, second, third)}, {self.facts(first)[0]["node_id"]}
+        )
+        self.assertEqual([self.facts(r)[0]["active"] for r in (first, second, third)], [False, False, True])
+
     def test_lost_response_on_create_reconciles_without_a_duplicate(self) -> None:
         stored = self.doc("SYN-1", "1", b"body\n")
         client = self.client()
