@@ -61,20 +61,28 @@ def upstream_effective_at(origin: Mapping[str, Any], upstream_version: str | Non
     return normalize_watermark_iso(candidate)
 
 
-def _assert_within_floor(floor: HandlingFloor, handling: Mapping[str, Any], *, receipt_id: str) -> None:
+def floor_violations(floor: HandlingFloor, handling: Mapping[str, Any], *, owner: str = "profile") -> list[str]:
+    """Return why `handling` is stronger than `floor` (empty when within it). `owner` names the floor in messages."""
+    problems: list[str] = []
     if SOURCE_SCOPE_RANK[handling["source_scope"]] > SOURCE_SCOPE_RANK[floor.source_scope]:
-        raise BatchError(
-            f"{receipt_id}: source_scope {handling['source_scope']!r} is stronger than the profile's "
-            f"declared {floor.source_scope!r}"
+        problems.append(
+            f"source_scope {handling['source_scope']!r} is stronger than the {owner}'s declared {floor.source_scope!r}"
         )
     if handling["cui"] and not floor.cui:
-        raise BatchError(f"{receipt_id}: CUI handling is stronger than the profile's non-CUI declaration")
+        problems.append(f"CUI handling is stronger than the {owner}'s non-CUI declaration")
     extra = sorted(set(handling["markings"]) - set(floor.markings))
     if extra:
-        raise BatchError(f"{receipt_id}: markings not covered by the profile floor: {', '.join(extra)}")
+        problems.append(f"markings not covered by the {owner} floor: {', '.join(extra)}")
+    return problems
 
 
-def _assert_bucket_matches_profile(bucket: CollectorBucket, profile: ProfileConfig) -> None:
+def _assert_within_floor(floor: HandlingFloor, handling: Mapping[str, Any], *, receipt_id: str) -> None:
+    problems = floor_violations(floor, handling)
+    if problems:
+        raise BatchError(f"{receipt_id}: {problems[0]}")
+
+
+def assert_bucket_matches_profile(bucket: CollectorBucket, profile: ProfileConfig) -> None:
     if bucket.root != profile.bucket_dir:
         raise BatchError(f"Bucket {bucket.root} does not belong to profile {profile.name!r} ({profile.bucket_dir})")
     published = bucket.published_manifest_path
@@ -133,7 +141,7 @@ def _receipt_files(receipt: Mapping[str, Any]) -> tuple[list[dict[str, Any]], li
     return entries, [ref for _, ref, _ in refs if blob_is_retained(ref)]
 
 
-def _resolve_window(
+def resolve_window(
     bucket: CollectorBucket,
     consumer: str,
     from_seq: int | None,
@@ -212,7 +220,7 @@ def _export_evidence_batch_locked(
     enforce_private: bool = True,
 ) -> dict[str, Any]:
     consumer = validate_consumer_name(consumer)
-    _assert_bucket_matches_profile(bucket, profile)
+    assert_bucket_matches_profile(bucket, profile)
     dest_path = assert_safe_storage_path(out_dir)
     if dest_path != profile.outbox_dir and profile.outbox_dir not in dest_path.parents:
         raise BatchError(f"Batch destination {dest_path} must reside inside profile outbox_dir ({profile.outbox_dir})")
@@ -221,7 +229,7 @@ def _export_evidence_batch_locked(
     # Snapshot the feed once so events arriving mid-run stay pending for the next batch.
     events = read_all_changes(bucket)
     max_seq = events[-1]["seq"] if events else 0
-    start, end = _resolve_window(bucket, consumer, from_seq, to_seq, max_seq)
+    start, end = resolve_window(bucket, consumer, from_seq, to_seq, max_seq)
     if start > end:
         return {
             "staged": False,

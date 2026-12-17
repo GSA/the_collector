@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -41,7 +42,7 @@ def _librarian_format_for(filename: str) -> str | None:
     return LIBRARIAN_EXTENSION_FORMATS.get(ext)
 
 
-def _safe_segment(raw: str) -> str:
+def safe_segment(raw: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw.strip()).strip("._-")
     return cleaned[:120] or "item"
 
@@ -71,8 +72,8 @@ def _is_structured_record_receipt(receipt: dict[str, Any]) -> bool:
     )
 
 
-def _select_primary_for_librarian(receipt: dict[str, Any]) -> dict[str, Any] | None:
-    """Pick the prose artifact for prose-only exports.
+def select_primary_file(receipt: dict[str, Any], accepts: Callable[[str], bool]) -> dict[str, Any] | None:
+    """Pick the prose artifact for prose-only exports, among files whose name `accepts` takes.
 
     Structured API JSON receipts stage their Markdown rendition when present. Receipts flagged by
     `_is_structured_record_receipt` never stage their JSON as prose; they stay in the bucket for
@@ -82,16 +83,21 @@ def _select_primary_for_librarian(receipt: dict[str, Any]) -> dict[str, Any] | N
     structured = _is_structured_record_receipt(receipt)
     if artifact["mime"] == "application/json":
         for rend in receipt["renditions"]:
-            if rend["role"] == "markdown" and _librarian_format_for(rend["filename"]):
+            if rend["role"] == "markdown" and accepts(rend["filename"]):
                 return rend
-    if not structured and _librarian_format_for(artifact["filename"]):
+    if not structured and accepts(artifact["filename"]):
         return artifact
     if structured:
         return None
     for rend in receipt["renditions"]:
-        if _librarian_format_for(rend["filename"]):
+        if accepts(rend["filename"]):
             return rend
     return None
+
+
+def _select_primary_for_librarian(receipt: dict[str, Any]) -> dict[str, Any] | None:
+    """Pick the prose artifact the Librarian can read (a filename with a supported format class)."""
+    return select_primary_file(receipt, lambda filename: _librarian_format_for(filename) is not None)
 
 
 def _build_librarian_descriptor(
@@ -162,7 +168,7 @@ def _unlink_stale_drop_files(dest: Path, staged_name: str | None) -> None:
             candidate.unlink(missing_ok=True)
 
 
-def _select_export_receipts(
+def select_export_receipts(
     bucket: CollectorBucket,
     *,
     connector: str | None,
@@ -220,7 +226,7 @@ def export_librarian_drop(
     updated = 0
     skipped = 0
     skipped_unchanged = 0
-    receipts, unresolved = _select_export_receipts(
+    receipts, unresolved = select_export_receipts(
         bucket,
         connector=connector,
         system=system,
@@ -395,7 +401,7 @@ def export_cohort_inbox(
     snapshot_events = read_all_changes(bucket) if consumer is not None else []
     snapshot_max_seq = snapshot_events[-1]["seq"] if snapshot_events else (state["acked_seq"] if state else 0)
 
-    receipts, unresolved = _select_export_receipts(
+    receipts, unresolved = select_export_receipts(
         bucket,
         connector=connector,
         system=system,
@@ -407,7 +413,7 @@ def export_cohort_inbox(
             # Preserve safe relative paths under system root for local-path dropboxes,
             # disambiguating with the upstream identity digest on file or directory collision.
             rel_parts = [p for p in Path(receipt["origin"]["upstream_id"]).parts if p not in ("", ".", "..")]
-            item_dir = dest / _safe_segment(receipt["origin"]["system"])
+            item_dir = dest / safe_segment(receipt["origin"]["system"])
             claimed_dirs.add(item_dir)
             for raw_dir in rel_parts[:-1]:
                 seg = _safe_local_component(raw_dir)
@@ -435,8 +441,8 @@ def export_cohort_inbox(
 
         item_dir = (
             dest
-            / _safe_segment(receipt["origin"]["system"])
-            / f"{_safe_segment(receipt['origin']['upstream_id'])}--{id_tag}"
+            / safe_segment(receipt["origin"]["system"])
+            / f"{safe_segment(receipt['origin']['upstream_id'])}--{id_tag}"
         )
         claimed_dirs.add(item_dir.parent)
         claimed_dirs.add(item_dir)
@@ -606,7 +612,7 @@ def export_jira_ticket(
         if prev_receipt_id == candidate["receipt_id"]:
             continue
         id_tag = ukey[:12]
-        item_dir = dest / f"{_safe_segment(candidate['origin']['upstream_id'])}--{id_tag}"
+        item_dir = dest / f"{safe_segment(candidate['origin']['upstream_id'])}--{id_tag}"
         bundle = _stage_single_ticket_bundle(
             bucket,
             candidate,

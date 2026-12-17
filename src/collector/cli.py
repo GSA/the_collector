@@ -22,6 +22,7 @@ from collector.changes import ack_consumer, list_changes
 from collector.config import (
     ConfigError,
     load_atlassian_config,
+    load_docbank_api_key,
     load_gdrive_config,
     load_mail_config,
     load_servicenow_config,
@@ -51,7 +52,10 @@ from collector.connectors.servicenow import ServiceNowClient, ServiceNowError, r
 from collector.constants import (
     APP_VERSION,
     DEFAULT_OVERLAP_SECONDS,
+    DOCBANK_DEFAULT_PARENT_PATH,
     ENV_DEFAULT_BUCKET,
+    ENV_DOCBANK_API_KEY_FILE,
+    ENV_DOCBANK_URL,
     ENV_PROFILE,
     GDRIVE_COLLECTIONS,
     GDRIVE_DEFAULT_COLLECT_LIMIT,
@@ -62,9 +66,12 @@ from collector.constants import (
     SERVICENOW_CHILD_TABLES,
     SERVICENOW_DEFAULT_PAGE_SIZE,
     SERVICENOW_TABLES,
+    SOURCE_SCOPE_RANK,
     SOURCE_SCOPES,
 )
 from collector.cursors import CursorStore
+from collector.docbank_client import DocbankClient, DocbankError, DocbankTransportError
+from collector.docbank_publish import PublishError, publish_to_docbank
 from collector.evidence_batch import export_evidence_batch
 from collector.export import export_cohort_inbox, export_jira_ticket, export_librarian_drop
 from collector.federation import (
@@ -77,6 +84,7 @@ from collector.federation import (
     sync_peers,
     validate_peers,
 )
+from collector.instance import HandlingFloor as DeclaredFloor
 from collector.instance import (
     ProfileConfig,
     init_instance,
@@ -1076,6 +1084,35 @@ def build_parser() -> argparse.ArgumentParser:
         )
         x_parser.add_argument("--consumer", help="Optional consumer cursor/state name")
 
+    x_docbank = x_sub.add_parser(
+        "docbank",
+        help="Publish retained items into a docbank vault over its public HTTP API (generic; not the Librarian drop)",
+    )
+    _add_bucket_arg(x_docbank)
+    _add_profile_args(x_docbank)
+    x_docbank.add_argument("--consumer", required=True, help="Publisher name; keeps the cursor and per-file state")
+    x_docbank.add_argument("--url", help=f"Vault API base URL (or {ENV_DOCBANK_URL[0]})")
+    x_docbank.add_argument(
+        "--api-key-file", help=f"0600 file holding the vault API key (or {ENV_DOCBANK_API_KEY_FILE[0]})"
+    )
+    x_docbank.add_argument("--parent-path", default=DOCBANK_DEFAULT_PARENT_PATH, help="Vault folder to publish under")
+    x_docbank.add_argument(
+        "--target-source-scope",
+        choices=sorted(SOURCE_SCOPES, key=SOURCE_SCOPE_RANK.__getitem__),
+        required=True,
+        help="Declared handling floor of the target vault: the strongest source_scope it may hold",
+    )
+    x_docbank.add_argument("--target-cui", action="store_true", help="The target vault may hold CUI")
+    x_docbank.add_argument(
+        "--target-marking",
+        action="append",
+        default=[],
+        help="Marking the target vault may hold (repeatable); receipts with other markings are refused",
+    )
+    x_docbank.add_argument("--from-seq", type=int, default=None, help="First change seq (replay; never acknowledges)")
+    x_docbank.add_argument("--to-seq", type=int, default=None, help="Last change seq (replay; never acknowledges)")
+    x_docbank.add_argument("--dry-run", action="store_true", help="Reconcile with the vault and report; write nothing")
+
     x_ticket = x_sub.add_parser("jira-ticket", help="Export normalized Jira ticket JSON + receipt for The Engineer")
     _add_bucket_arg(x_ticket)
     _add_profile_args(x_ticket)
@@ -1103,6 +1140,38 @@ def build_parser() -> argparse.ArgumentParser:
     x_batch.add_argument("--system", help="Optional system filter")
 
     return parser
+
+
+def _run_docbank_export(args: argparse.Namespace, profile: ProfileConfig | None) -> dict[str, Any]:
+    if profile is None:
+        raise ConfigError("export docbank requires --profile NAME (or COLLECTOR_PROFILE)")
+    url = (args.url or _first_env(ENV_DOCBANK_URL) or "").strip()
+    key_file = args.api_key_file or _first_env(ENV_DOCBANK_API_KEY_FILE)
+    if not url or not key_file:
+        raise ConfigError(
+            f"export docbank requires --url and --api-key-file (or {ENV_DOCBANK_URL[0]} and "
+            f"{ENV_DOCBANK_API_KEY_FILE[0]})"
+        )
+    target = DeclaredFloor(args.target_source_scope, bool(args.target_cui), tuple(sorted(set(args.target_marking))))
+    try:
+        client = DocbankClient(url, load_docbank_api_key(key_file))
+        return publish_to_docbank(
+            _resolve_bucket(args.bucket, profile=profile),
+            client,
+            profile=profile,
+            consumer=args.consumer,
+            target_floor=target,
+            parent_path=args.parent_path,
+            from_seq=args.from_seq,
+            to_seq=args.to_seq,
+            dry_run=args.dry_run,
+        )
+    except (DocbankError, DocbankTransportError) as exc:
+        raise PublishError(str(exc)) from exc
+
+
+def _first_env(names: tuple[str, ...]) -> str | None:
+    return next((v for n in names if (v := os.environ.get(n, "").strip())), None)
 
 
 def _sync_is_partial(summary: dict[str, Any]) -> bool:
@@ -1711,6 +1780,11 @@ def run(argv: list[str] | None = None) -> int:
             _run_inventory(args, active_profile)
             return 0
 
+        if args.domain == "export" and args.action == "docbank":
+            published = _run_docbank_export(args, active_profile)
+            _print_json(published)
+            return 1 if published["blocked"] else 0
+
         if args.domain == "export":
             bucket = _resolve_bucket(args.bucket, profile=active_profile)
             out_dir, default_actor, default_reason, consumer_include_att = _resolve_export_out(
@@ -1783,6 +1857,7 @@ def run(argv: list[str] | None = None) -> int:
         AtlassianError,
         DriveError,
         ServiceNowError,
+        PublishError,
     ) as exc:
         print(f"collector error: {exc}", file=sys.stderr)
         return 1
