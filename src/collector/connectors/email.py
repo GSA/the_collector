@@ -21,7 +21,15 @@ from collector.bucket import (
     read_regular_file_bytes,
 )
 from collector.config import primary_config_dir, write_private_env_file
-from collector.connectors import ConnectorError, HttpOpener, http_get_json, select_unretained
+from collector.connectors import (
+    ConnectorError,
+    HttpOpener,
+    dedupe_nonempty_ids,
+    finalize_scan_result,
+    http_get_json,
+    iter_local_source_files,
+    select_unretained,
+)
 from collector.constants import (
     DEFAULT_OVERLAP_SECONDS,
     EML_CONNECTOR,
@@ -224,6 +232,225 @@ class GmailWebAppClient:
         )
         return [str(item["id"]) for item in selected], preflight_hits
 
+    def _resolve_mailbox_instance(self, mailbox_instance: str | None, *, has_work: bool) -> str | None:
+        if mailbox_instance is not None or not has_work:
+            return mailbox_instance
+        try:
+            return str(self.whoami().get("emailAddress") or "") or None
+        except EmailConnectorError:
+            return None
+
+    def _discover_message_targets(
+        self,
+        bucket: CollectorBucket,
+        *,
+        base_ids: list[str],
+        query: str | None,
+        max_results: int,
+        search_page_size: int,
+        use_incremental: bool,
+        instance: str | None,
+        include_attachments: bool,
+        explicit_cui: bool,
+        markings_list: list[str],
+        source_scope: str,
+    ) -> tuple[list[str], set[str], dict[str, StoredReceipt]]:
+        target_ids = list(base_ids)
+        query_ids: set[str] = set()
+        preflight_hits: dict[str, StoredReceipt] = {}
+        if not query or max_results <= 0:
+            return target_ids, query_ids, preflight_hits
+        if use_incremental:
+            disc_ids, preflight_hits = self._search_messages_incremental(
+                bucket,
+                query,
+                max_results=max_results,
+                page_size=search_page_size,
+                instance=instance,
+                include_attachments=include_attachments,
+                explicit_cui=explicit_cui,
+                explicit_markings=markings_list,
+                source_scope=source_scope,
+                seen_ids=set(target_ids),
+            )
+            for mid in disc_ids:
+                query_ids.add(mid)
+                if mid not in target_ids:
+                    target_ids.append(mid)
+            return target_ids, query_ids, preflight_hits
+
+        for item in self.search_messages(
+            query,
+            max_results=max_results,
+            page_size=search_page_size,
+            exclude_ids=set(target_ids),
+        ):
+            mid = str(item["id"])
+            query_ids.add(mid)
+            target_ids.append(mid)
+        return target_ids, query_ids, preflight_hits
+
+    def _collect_gmail_attachments(
+        self,
+        bucket: CollectorBucket,
+        mid: str,
+        raw_attachments: Iterable[dict[str, Any]],
+        *,
+        prior_complete: StoredReceipt | None,
+    ) -> tuple[list[AttachmentInput], list[str]]:
+        retained_by_key = {
+            (str(ref["attachment_id"]), str(ref["filename"])): ref
+            for ref in ((prior_complete.receipt.get("attachments") or []) if prior_complete is not None else ())
+        }
+        attachments: list[AttachmentInput] = []
+        errors: list[str] = []
+        for idx, att in enumerate(raw_attachments, start=1):
+            att_id = str(att.get("att") or f"att-{idx}")
+            att_name = sanitize_filename(str(att.get("name") or f"attachment-{idx}.bin"))
+            cached_ref = retained_by_key.get((att_id, att_name))
+            if cached_ref is not None:
+                try:
+                    attachments.append(
+                        AttachmentInput(
+                            attachment_id=att_id,
+                            filename=att_name,
+                            data=bucket.read_blob(cached_ref),
+                            mime=str(att.get("mime") or cached_ref.get("mime") or guess_mime(att_name)),
+                        )
+                    )
+                    continue
+                except Exception:
+                    pass
+            try:
+                attachments.append(
+                    AttachmentInput(
+                        attachment_id=att_id,
+                        filename=att_name,
+                        data=self.get_attachment_bytes(mid, att_id),
+                        mime=str(att.get("mime") or guess_mime(att_name)),
+                    )
+                )
+            except EmailConnectorError as exc:
+                errors.append(f"attachment {att_id} ({att_name}): {exc}")
+        return attachments, errors
+
+    def _preflight_gmail_message(
+        self,
+        bucket: CollectorBucket,
+        *,
+        mid: str,
+        msg: dict[str, Any],
+        internal_date: str | None,
+        raw_sha256: str,
+        instance: str | None,
+        include_attachments: bool,
+        explicit_cui: bool,
+        markings_list: list[str],
+        source_scope: str,
+    ) -> tuple[StoredReceipt | None, StoredReceipt | None]:
+        exp_atts = (
+            [str(a.get("att") or f"att-{idx}") for idx, a in enumerate(msg.get("attachments") or [], start=1)]
+            if include_attachments
+            else []
+        )
+        exact_hit = preflight_upstream_version(
+            bucket,
+            connector=GMAIL_CONNECTOR,
+            system="gmail",
+            instance=instance,
+            upstream_id=mid,
+            upstream_version=internal_date,
+            allow_unversioned_immutable=True,
+            expected_artifact_sha256=raw_sha256,
+            expected_attachment_ids=exp_atts,
+            require_attachments_collected=include_attachments,
+            explicit_cui=explicit_cui,
+            explicit_markings=markings_list,
+            source_scope=source_scope,
+        )
+        if exact_hit is not None:
+            return exact_hit, None
+        prior_complete = preflight_upstream_version(
+            bucket,
+            connector=GMAIL_CONNECTOR,
+            system="gmail",
+            instance=instance,
+            upstream_id=mid,
+            upstream_version=internal_date,
+            allow_unversioned_immutable=True,
+            expected_attachment_ids=exp_atts,
+            require_attachments_collected=include_attachments,
+        )
+        return None, prior_complete
+
+    def _record_gmail_message(
+        self,
+        bucket: CollectorBucket,
+        *,
+        mid: str,
+        msg: dict[str, Any],
+        internal_date: str | None,
+        raw_json: bytes,
+        instance: str | None,
+        include_attachments: bool,
+        prior_complete: StoredReceipt | None,
+        explicit_cui: bool,
+        markings_list: list[str],
+        source_scope: str,
+    ) -> StoredReceipt:
+        md_bytes = message_to_markdown(msg).encode("utf-8")
+        attachments, errors = (
+            self._collect_gmail_attachments(
+                bucket,
+                mid,
+                msg.get("attachments") or [],
+                prior_complete=prior_complete,
+            )
+            if include_attachments
+            else ([], [])
+        )
+        handling = detect_handling(
+            md_bytes,
+            mime="text/markdown",
+            explicit_cui=explicit_cui,
+            explicit_markings=markings_list,
+            source_scope=source_scope,
+        )
+        completeness, metadata = finalize_scan_result(
+            {
+                "message_id": mid,
+                "thread_id": str(msg.get("thread") or ""),
+                "subject": str(msg.get("subject") or ""),
+            },
+            include_attachments=include_attachments,
+            errors=errors,
+        )
+        safe_mid = sanitize_filename(mid)
+        return bucket.record(
+            connector=GMAIL_CONNECTOR,
+            origin_kind="declared-remote",
+            system="gmail",
+            instance=instance,
+            upstream_id=mid,
+            upstream_version=internal_date,
+            locator=f"https://mail.google.com/mail/u/0/#inbox/{mid}",
+            artifact_bytes=raw_json,
+            artifact_filename=f"gmail-{safe_mid}.json",
+            artifact_mime="application/json",
+            renditions=[
+                RenditionInput(
+                    role="markdown",
+                    data=md_bytes,
+                    filename=f"gmail-{safe_mid}.md",
+                    mime="text/markdown",
+                )
+            ],
+            attachments=attachments,
+            handling=handling,
+            metadata=metadata,
+            scan_completeness=completeness,
+        )
+
     def collect_messages(
         self,
         bucket: CollectorBucket,
@@ -243,20 +470,13 @@ class GmailWebAppClient:
         profile: str = "default",
         cursor_store: CursorStore | None = None,
     ) -> list[StoredReceipt]:
-        mid_list = list(dict.fromkeys(str(mid).strip() for mid in message_ids if str(mid).strip()))
+        mid_list = dedupe_nonempty_ids(message_ids)
         markings_list = list(explicit_markings)
         use_incremental = bool(incremental and not full_rescan)
         use_preflight = not full_rescan
         store = cursor_store or CursorStore(bucket)
-
-        instance = mailbox_instance
-        if instance is None and (mid_list or (query and max_results > 0)):
-            try:
-                profile_info = self.whoami()
-                instance = str(profile_info.get("emailAddress") or "") or None
-            except EmailConnectorError:
-                instance = None
-
+        has_work = bool(mid_list or (query and max_results > 0))
+        instance = self._resolve_mailbox_instance(mailbox_instance, has_work=has_work)
         scope_key = build_scope_key(
             "gmail",
             instance=instance or self.webapp_url,
@@ -264,38 +484,19 @@ class GmailWebAppClient:
             message_ids=mid_list,
             include_attachments=include_attachments,
         )
-
-        target_ids = list(mid_list)
-        preflight_hits: dict[str, StoredReceipt] = {}
-        query_ids: set[str] = set()
-        if query and max_results > 0:
-            if use_incremental:
-                disc_ids, preflight_hits = self._search_messages_incremental(
-                    bucket,
-                    query,
-                    max_results=max_results,
-                    page_size=search_page_size,
-                    instance=instance,
-                    include_attachments=include_attachments,
-                    explicit_cui=explicit_cui,
-                    explicit_markings=markings_list,
-                    source_scope=source_scope,
-                    seen_ids=set(target_ids),
-                )
-                for mid in disc_ids:
-                    query_ids.add(mid)
-                    if mid not in target_ids:
-                        target_ids.append(mid)
-            else:
-                for item in self.search_messages(
-                    query,
-                    max_results=max_results,
-                    page_size=search_page_size,
-                    exclude_ids=set(target_ids),
-                ):
-                    mid = str(item["id"])
-                    query_ids.add(mid)
-                    target_ids.append(mid)
+        target_ids, query_ids, preflight_hits = self._discover_message_targets(
+            bucket,
+            base_ids=mid_list,
+            query=query,
+            max_results=max_results,
+            search_page_size=search_page_size,
+            use_incremental=use_incremental,
+            instance=instance,
+            include_attachments=include_attachments,
+            explicit_cui=explicit_cui,
+            markings_list=markings_list,
+            source_scope=source_scope,
+        )
 
         stored: list[StoredReceipt] = []
         observed_versions: list[str | None] = []
@@ -314,136 +515,46 @@ class GmailWebAppClient:
             internal_date = str(msg.get("internalDate") or "").strip() or None
             if mid in query_ids:
                 observed_versions.append(internal_date)
-            msg_history_id = str(msg.get("historyId") or "").strip() or None
-            if msg_history_id:
+            if msg_history_id := (str(msg.get("historyId") or "").strip() or None):
                 latest_history_id = msg_history_id
 
             raw_json = canonical_json_bytes(msg)
-            raw_sha256 = sha256_hex(raw_json)
             prior_complete: StoredReceipt | None = None
             if use_preflight:
-                exp_atts = (
-                    [str(a.get("att") or f"att-{idx}") for idx, a in enumerate(msg.get("attachments") or [], start=1)]
-                    if include_attachments
-                    else []
-                )
-                exact_hit = preflight_upstream_version(
+                exact_hit, prior_complete = self._preflight_gmail_message(
                     bucket,
-                    connector=GMAIL_CONNECTOR,
-                    system="gmail",
+                    mid=mid,
+                    msg=msg,
+                    internal_date=internal_date,
+                    raw_sha256=sha256_hex(raw_json),
                     instance=instance,
-                    upstream_id=mid,
-                    upstream_version=internal_date,
-                    allow_unversioned_immutable=True,
-                    expected_artifact_sha256=raw_sha256,
-                    expected_attachment_ids=exp_atts,
-                    require_attachments_collected=include_attachments,
+                    include_attachments=include_attachments,
                     explicit_cui=explicit_cui,
-                    explicit_markings=markings_list,
+                    markings_list=markings_list,
                     source_scope=source_scope,
                 )
                 if exact_hit is not None:
                     stored.append(exact_hit)
                     skipped_count += 1
                     continue
-                prior_complete = preflight_upstream_version(
-                    bucket,
-                    connector=GMAIL_CONNECTOR,
-                    system="gmail",
-                    instance=instance,
-                    upstream_id=mid,
-                    upstream_version=internal_date,
-                    allow_unversioned_immutable=True,
-                    expected_attachment_ids=exp_atts,
-                    require_attachments_collected=include_attachments,
-                )
-
-            md_bytes = message_to_markdown(msg).encode("utf-8")
-            retained_att_by_key: dict[tuple[str, str], dict[str, Any]] = {}
-            if prior_complete is not None:
-                for ref in prior_complete.receipt.get("attachments") or []:
-                    retained_att_by_key[(str(ref["attachment_id"]), str(ref["filename"]))] = ref
-
-            attachments: list[AttachmentInput] = []
-            errors: list[str] = []
-            if include_attachments:
-                for idx, att in enumerate(msg.get("attachments") or [], start=1):
-                    att_id = str(att.get("att") or f"att-{idx}")
-                    att_name = sanitize_filename(str(att.get("name") or f"attachment-{idx}.bin"))
-                    cached_ref = retained_att_by_key.get((att_id, att_name))
-                    if cached_ref is not None:
-                        try:
-                            att_bytes = bucket.read_blob(cached_ref)
-                            attachments.append(
-                                AttachmentInput(
-                                    attachment_id=att_id,
-                                    filename=att_name,
-                                    data=att_bytes,
-                                    mime=str(att.get("mime") or cached_ref.get("mime") or guess_mime(att_name)),
-                                )
-                            )
-                            continue
-                        except Exception:
-                            pass
-                    try:
-                        att_bytes = self.get_attachment_bytes(mid, att_id)
-                        attachments.append(
-                            AttachmentInput(
-                                attachment_id=att_id,
-                                filename=att_name,
-                                data=att_bytes,
-                                mime=str(att.get("mime") or guess_mime(att_name)),
-                            )
-                        )
-                    except EmailConnectorError as exc:
-                        errors.append(f"attachment {att_id} ({att_name}): {exc}")
-
-            handling = detect_handling(
-                md_bytes,
-                mime="text/markdown",
-                explicit_cui=explicit_cui,
-                explicit_markings=markings_list,
-                source_scope=source_scope,
-            )
-            completeness = "partial" if errors else "complete"
-            metadata: dict[str, Any] = {
-                "message_id": mid,
-                "thread_id": str(msg.get("thread") or ""),
-                "subject": str(msg.get("subject") or ""),
-            }
-            if not include_attachments:
-                metadata["attachments_skipped"] = True
-            if errors:
-                metadata["errors"] = errors
 
             stored.append(
-                bucket.record(
-                    connector=GMAIL_CONNECTOR,
-                    origin_kind="declared-remote",
-                    system="gmail",
+                self._record_gmail_message(
+                    bucket,
+                    mid=mid,
+                    msg=msg,
+                    internal_date=internal_date,
+                    raw_json=raw_json,
                     instance=instance,
-                    upstream_id=mid,
-                    upstream_version=internal_date,
-                    locator=f"https://mail.google.com/mail/u/0/#inbox/{mid}",
-                    artifact_bytes=raw_json,
-                    artifact_filename=f"gmail-{sanitize_filename(mid)}.json",
-                    artifact_mime="application/json",
-                    renditions=[
-                        RenditionInput(
-                            role="markdown",
-                            data=md_bytes,
-                            filename=f"gmail-{sanitize_filename(mid)}.md",
-                            mime="text/markdown",
-                        )
-                    ],
-                    attachments=attachments,
-                    handling=handling,
-                    metadata=metadata,
-                    scan_completeness=completeness,
+                    include_attachments=include_attachments,
+                    prior_complete=prior_complete,
+                    explicit_cui=explicit_cui,
+                    markings_list=markings_list,
+                    source_scope=source_scope,
                 )
             )
 
-        if use_incremental and (mid_list or (query and max_results > 0)):
+        if use_incremental and has_work:
             store.commit_batch(
                 "gmail",
                 scope_key,
@@ -530,15 +641,12 @@ def collect_local_eml(
     source_scope: str = "restricted",
 ) -> list[StoredReceipt]:
     """Ingest a single .eml file or directory of .eml files with extracted attachments."""
-    target = assert_safe_storage_path(source_path, error_cls=EmailConnectorError)
-
-    if target.is_dir():
-        root_dir = target
-        eml_files = sorted(p for p in target.rglob("*.eml") if p.is_file() and not p.is_symlink())
-    else:
-        root_dir = target.parent
-        eml_files = [target]
-
+    root_dir, eml_files = iter_local_source_files(
+        source_path,
+        glob_pattern="*.eml",
+        recursive=True,
+        error_cls=EmailConnectorError,
+    )
     stored: list[StoredReceipt] = []
     for eml_file in eml_files:
         rel_posix = eml_file.relative_to(root_dir).as_posix()
