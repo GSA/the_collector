@@ -27,6 +27,7 @@ from collector.bucket import (
     assert_safe_storage_path,
     canonical_json_bytes,
     ensure_private_directory,
+    paths_overlap,
     read_regular_file_bytes,
     utc_now_iso,
     validate_receipt,
@@ -243,10 +244,6 @@ def parse_remote(spec: str, *, kms_key_id: str | None = None) -> BackupRemote:
 # --- snapshot ---------------------------------------------------------------
 
 
-def _within(a: Path, b: Path) -> bool:
-    return a == b or a in b.parents or b in a.parents
-
-
 def _blob_key(digest: str) -> str:
     return f"blobs/sha256/{digest[:2]}/{digest}"
 
@@ -375,7 +372,7 @@ def backup_bucket(
     """Copy immutable objects to ``remote`` (put-if-absent) and publish a hashed snapshot manifest."""
     if not bucket.manifest_path.is_file():
         raise BackupError(f"Not an initialized bucket: {bucket.root}")
-    if isinstance(remote, LocalRemote) and _within(bucket.root, remote.root):
+    if isinstance(remote, LocalRemote) and paths_overlap(bucket.root, remote.root):
         raise BackupError("Backup remote must not overlap the source bucket")
     files, receipts, blobs = _read_bucket_objects(bucket)
     _ensure_marker(remote, profile)
@@ -564,9 +561,9 @@ def restore_verify(
 ) -> dict[str, Any]:
     """Restore a snapshot into an isolated empty private directory and verify every byte."""
     dest_path = assert_safe_storage_path(dest)
-    if live_bucket_root is not None and _within(dest_path, assert_safe_storage_path(live_bucket_root)):
+    if live_bucket_root is not None and paths_overlap(dest_path, assert_safe_storage_path(live_bucket_root)):
         raise BackupError("Restore destination must be isolated from the live bucket")
-    if isinstance(remote, LocalRemote) and _within(dest_path, remote.root):
+    if isinstance(remote, LocalRemote) and paths_overlap(dest_path, remote.root):
         raise BackupError("Restore destination must not overlap the backup remote")
     if dest_path.exists() and (not dest_path.is_dir() or any(dest_path.iterdir())):
         raise BackupError(f"Restore destination must not exist or must be an empty directory: {dest_path}")

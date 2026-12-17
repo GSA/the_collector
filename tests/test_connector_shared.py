@@ -4,13 +4,24 @@ from __future__ import annotations
 
 import io
 import subprocess
+import tempfile
 import unittest
 import urllib.error
 import urllib.request
 from email.message import Message
+from pathlib import Path
 
+from collector.bucket import paths_overlap
 from collector.config import ConfigError, token_provider
-from collector.connectors import ConnectorError, default_http_response_opener, http_get_bytes, select_unretained
+from collector.connectors import (
+    ConnectorError,
+    dedupe_nonempty_ids,
+    default_http_response_opener,
+    finalize_scan_result,
+    http_get_bytes,
+    iter_local_source_files,
+    select_unretained,
+)
 from collector.connectors.atlassian import AtlassianError
 from collector.connectors.email import EmailConnectorError
 from collector.connectors.gdrive import DriveError
@@ -141,6 +152,59 @@ class SelectUnretainedTests(unittest.TestCase):
             verify=verified.append,
         )
         self.assertEqual(verified, ["a", "b"])
+
+
+class SharedIntakeHelpersTests(unittest.TestCase):
+    def test_dedupe_nonempty_ids_preserves_order_and_drops_blanks(self) -> None:
+        self.assertEqual(dedupe_nonempty_ids([" a ", "", "b", "a", "  ", "c"]), ["a", "b", "c"])
+        self.assertEqual(dedupe_nonempty_ids([]), [])
+
+    def test_paths_overlap_is_symmetric_and_rejects_siblings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            child = root / "nested" / "bucket"
+            sibling = root / "sibling"
+            self.assertTrue(paths_overlap(root, root))
+            self.assertTrue(paths_overlap(root, child))
+            self.assertTrue(paths_overlap(child, root))
+            self.assertFalse(paths_overlap(child, sibling))
+
+    def test_iter_local_source_files_filters_glob_and_refuses_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            keep_a = base / "a.eml"
+            keep_b = base / "sub" / "b.eml"
+            skip = base / "ignore.txt"
+            keep_b.parent.mkdir()
+            keep_a.write_bytes(b"a")
+            keep_b.write_bytes(b"b")
+            skip.write_bytes(b"x")
+            self.assertEqual(
+                iter_local_source_files(base, glob_pattern="*.eml", recursive=True, error_cls=EmailConnectorError),
+                (base.resolve(), [keep_a.resolve(), keep_b.resolve()]),
+            )
+            self.assertEqual(
+                iter_local_source_files(base, glob_pattern="*.eml", recursive=False, error_cls=EmailConnectorError),
+                (base.resolve(), [keep_a.resolve()]),
+            )
+            self.assertEqual(
+                iter_local_source_files(keep_a, glob_pattern="*.eml", recursive=True, error_cls=EmailConnectorError),
+                (base.resolve(), [keep_a.resolve()]),
+            )
+            link = base / "escape.eml"
+            link.symlink_to(keep_a)
+            with self.assertRaisesRegex(EmailConnectorError, "Refusing symlink"):
+                iter_local_source_files(link, glob_pattern="*.eml", recursive=True, error_cls=EmailConnectorError)
+
+    def test_finalize_scan_result_sets_completeness_attachments_and_errors(self) -> None:
+        self.assertEqual(
+            finalize_scan_result({"source": "jira"}),
+            ("complete", {"source": "jira"}),
+        )
+        self.assertEqual(
+            finalize_scan_result({"source": "jira"}, include_attachments=False, errors=["att-1 failed"]),
+            ("partial", {"source": "jira", "attachments_skipped": True, "errors": ["att-1 failed"]}),
+        )
 
 
 if __name__ == "__main__":

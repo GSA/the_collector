@@ -249,6 +249,11 @@ def _add_bucket_arg(parser: argparse.ArgumentParser, *, required: bool = False) 
     parser.add_argument("--bucket", required=required, help="Bucket root directory")
 
 
+def _add_bucket_profile_args(parser: argparse.ArgumentParser) -> None:
+    _add_bucket_arg(parser)
+    _add_profile_args(parser)
+
+
 def _add_handling_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--cui", action="store_true", help="Mark collected items as CUI")
     parser.add_argument(
@@ -713,8 +718,7 @@ def build_parser() -> argparse.ArgumentParser:
     inv_sub = p_inv.add_subparsers(dest="action", required=True)
 
     inv_scan = inv_sub.add_parser("scan", help="Scan upstream platforms into index/inventory.sqlite")
-    _add_bucket_arg(inv_scan)
-    _add_profile_args(inv_scan)
+    _add_bucket_profile_args(inv_scan)
     inv_scan.add_argument(
         "--platform", action="append", choices=("gdrive",), dest="platforms", help="Platform to scan (repeatable)"
     )
@@ -734,21 +738,18 @@ def build_parser() -> argparse.ArgumentParser:
     _add_handling_args(inv_scan)
 
     inv_list = inv_sub.add_parser("list", help="List inventory items")
-    _add_bucket_arg(inv_list)
-    _add_profile_args(inv_list)
+    _add_bucket_profile_args(inv_list)
     _add_inventory_filters(inv_list)
 
     inv_search = inv_sub.add_parser("search", help="Search inventory items by name, path, ID, container, or owner")
     inv_search.add_argument("query", help="Case-insensitive text fragment")
-    _add_bucket_arg(inv_search)
-    _add_profile_args(inv_search)
+    _add_bucket_profile_args(inv_search)
     _add_inventory_filters(inv_search)
 
     inv_get = inv_sub.add_parser("get", help="Show one inventory item by platform and durable ID")
     inv_get.add_argument("platform", choices=sorted(INVENTORY_PLATFORMS))
     inv_get.add_argument("item_id", help="Durable upstream ID")
-    _add_bucket_arg(inv_get)
-    _add_profile_args(inv_get)
+    _add_bucket_profile_args(inv_get)
     inv_get.add_argument("--include-cui", action="store_true", help="Include CUI items (authorized audience only)")
     inv_get.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON (default)")
 
@@ -758,34 +759,28 @@ def build_parser() -> argparse.ArgumentParser:
     b_sub = p_bucket.add_subparsers(dest="action", required=True)
 
     b_init = b_sub.add_parser("init", help="Initialize a private content-addressed bucket")
-    _add_bucket_arg(b_init)
-    _add_profile_args(b_init)
+    _add_bucket_profile_args(b_init)
 
     b_list = b_sub.add_parser("list", help="List receipts in a bucket")
-    _add_bucket_arg(b_list)
-    _add_profile_args(b_list)
+    _add_bucket_profile_args(b_list)
     b_list.add_argument("--connector", help="Filter by connector name")
     b_list.add_argument("--system", help="Filter by origin.system")
     b_list.add_argument("--latest-only", action="store_true", help="Return only the latest receipt per upstream item")
 
     b_show = b_sub.add_parser("show", help="Show one collector.receipt/v1 JSON record")
     b_show.add_argument("receipt_id", help="Receipt ID (rcpt-...)")
-    _add_bucket_arg(b_show)
-    _add_profile_args(b_show)
+    _add_bucket_profile_args(b_show)
 
     b_verify = b_sub.add_parser("verify", help="Verify all receipts and SHA-256 blobs in a bucket")
-    _add_bucket_arg(b_verify)
-    _add_profile_args(b_verify)
+    _add_bucket_profile_args(b_verify)
 
     b_reindex = b_sub.add_parser(
         "reindex", help="Rebuild the disposable SQLite lookup catalog (index/catalog.sqlite) from receipts"
     )
-    _add_bucket_arg(b_reindex)
-    _add_profile_args(b_reindex)
+    _add_bucket_profile_args(b_reindex)
 
     b_query = b_sub.add_parser("query", help="Query receipts through the SQLite lookup catalog")
-    _add_bucket_arg(b_query)
-    _add_profile_args(b_query)
+    _add_bucket_profile_args(b_query)
     b_query.add_argument("--connector", help="Filter by connector name")
     b_query.add_argument("--system", help="Filter by origin.system")
     b_query.add_argument("--upstream-key", help="Filter by 24-hex upstream key")
@@ -804,14 +799,12 @@ def build_parser() -> argparse.ArgumentParser:
     b_check = b_sub.add_parser(
         "check-index", help="Assert parity between receipts/ and the SQLite catalog (exit 1 on mismatch)"
     )
-    _add_bucket_arg(b_check)
-    _add_profile_args(b_check)
+    _add_bucket_profile_args(b_check)
     b_backup = b_sub.add_parser(
         "backup",
         help="Non-destructively copy blobs, receipts, and a hashed snapshot manifest to an off-host remote",
     )
-    _add_bucket_arg(b_backup)
-    _add_profile_args(b_backup)
+    _add_bucket_profile_args(b_backup)
     b_backup.add_argument(
         "--remote", required=True, help="Local directory or s3://bucket/prefix (one prefix per profile)"
     )
@@ -821,8 +814,7 @@ def build_parser() -> argparse.ArgumentParser:
         "restore-verify",
         help="Restore a snapshot into an isolated private directory and verify every byte",
     )
-    _add_bucket_arg(b_restore)
-    _add_profile_args(b_restore)
+    _add_bucket_profile_args(b_restore)
     b_restore.add_argument("--remote", required=True, help="Local directory or s3://bucket/prefix")
     b_restore.add_argument("--dest", required=True, help="New or empty directory to restore into (kept for inspection)")
     b_restore.add_argument("--snapshot", help="Snapshot id (default: latest complete snapshot)")
@@ -1191,53 +1183,36 @@ def _sync_is_partial(summary: dict[str, Any]) -> bool:
     )
 
 
-def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
-    profile = _resolve_active_profile(args, required=True)
-    assert profile is not None
-    ctx = _collect_context(args, profile)
-    bucket, floor = ctx.bucket, ctx.floor
-    bucket.initialize()
-
-    requested = set(args.connectors or SYNC_DOMAINS)
-    include_attachments = not args.no_attachments
-
-    summary: dict[str, Any] = {
-        "profile": profile.name,
-        "audience": profile.audience,
-        "bucket": str(profile.bucket_dir),
-        **{domain: [] for domain in SYNC_DOMAINS},
-        "servicenow_unobserved": [],
-        "exports": [],
-    }
-
-    if "dropbox" in requested:
-        for drop_path in profile.dropbox_paths:
-            summary["dropbox"].append(
-                scan_dropbox(
-                    bucket,
-                    drop_path,
-                    system=profile.dropbox_system,
-                    **floor.kwargs,
-                )
+def _sync_email_domain(
+    args: argparse.Namespace,
+    ctx: CollectContext,
+    profile: ProfileConfig,
+    summary: dict[str, Any],
+) -> None:
+    for eml_path in profile.email_eml_paths:
+        stored_eml = collect_local_eml(
+            ctx.bucket,
+            eml_path,
+            include_attachments=not args.no_attachments,
+            **ctx.floor.kwargs,
+        )
+        summary["email"].extend(_stored_receipt_rows(stored_eml, **_EML_ROWS))
+    if profile.email_queries:
+        gmail_client = _build_gmail_client(args.mail_config, args.rclone_remote)
+        for query in profile.email_queries:
+            stored_gmail = _collect_gmail(
+                gmail_client, ctx, args, profile.name, incremental=True, query=query, max_results=args.limit
             )
+            summary["email"].extend(_stored_receipt_rows(stored_gmail, **_GMAIL_ROWS))
 
-    if "email" in requested:
-        for eml_path in profile.email_eml_paths:
-            stored_eml = collect_local_eml(
-                bucket,
-                eml_path,
-                include_attachments=include_attachments,
-                **floor.kwargs,
-            )
-            summary["email"].extend(_stored_receipt_rows(stored_eml, **_EML_ROWS))
-        if profile.email_queries:
-            gmail_client = _build_gmail_client(args.mail_config, args.rclone_remote)
-            for query in profile.email_queries:
-                stored_gmail = _collect_gmail(
-                    gmail_client, ctx, args, profile.name, incremental=True, query=query, max_results=args.limit
-                )
-                summary["email"].extend(_stored_receipt_rows(stored_gmail, **_GMAIL_ROWS))
 
+def _sync_atlassian_domains(
+    args: argparse.Namespace,
+    ctx: CollectContext,
+    profile: ProfileConfig,
+    requested: set[str],
+    summary: dict[str, Any],
+) -> None:
     atl_client: AtlassianClient | None = None
     if "jira" in requested and profile.jira_jql_scopes:
         atl_client = _build_atlassian_client(args.config)
@@ -1252,6 +1227,84 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
             stored_conf = _collect_confluence(atl_client, ctx, args, profile, profile.name, incremental=True, cql=cql)
             summary["confluence"].extend(_stored_receipt_rows(stored_conf, **_CONFLUENCE_ROWS))
 
+
+def _sync_servicenow_domain(
+    args: argparse.Namespace,
+    ctx: CollectContext,
+    profile: ProfileConfig,
+    summary: dict[str, Any],
+) -> None:
+    snow_client = _build_servicenow_client(args.servicenow_config)
+    for table in profile.servicenow_collect_tables:
+        snow_report = snow_client.collect_table_report(
+            ctx.bucket,
+            table,
+            query=profile.servicenow_query(table),
+            limit=args.limit,
+            allow_tables=profile.servicenow_allow_tables,
+            include_drafts=profile.servicenow_include_drafts,
+            child_tables=profile.servicenow_child_tables,
+            cmdb_classes=profile.servicenow_cmdb_classes,
+            **_scan_kwargs(args, ctx, profile.name, incremental=True),
+        )
+        summary["servicenow"].extend(_stored_receipt_rows(snow_report.stored, **_SERVICENOW_ROWS))
+        summary["servicenow_unobserved"].extend(snow_report.unobserved)
+
+
+def _export_profile_consumers(
+    args: argparse.Namespace,
+    bucket: CollectorBucket,
+    profile: ProfileConfig,
+    summary: dict[str, Any],
+) -> None:
+    include_attachments = not args.no_attachments
+    for consumer in profile.consumers:
+        if consumer.kind == "librarian-drop":
+            exp_res = export_librarian_drop(
+                bucket,
+                consumer.out_dir,
+                actor=consumer.actor,
+                reason=consumer.reason,
+                include_attachments=consumer.include_attachments and include_attachments,
+                material_only=args.material_only,
+                receipt_identity=consumer.receipt_identity,
+            )
+        else:
+            exp_res = export_cohort_inbox(
+                bucket,
+                consumer.out_dir,
+                include_attachments=consumer.include_attachments and include_attachments,
+                material_only=args.material_only,
+            )
+        summary["exports"].append({"consumer": consumer.name, "kind": consumer.kind, **exp_res})
+
+
+def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
+    profile = _resolve_active_profile(args, required=True)
+    assert profile is not None
+    ctx = _collect_context(args, profile)
+    bucket, floor = ctx.bucket, ctx.floor
+    bucket.initialize()
+
+    requested = set(args.connectors or SYNC_DOMAINS)
+    summary: dict[str, Any] = {
+        "profile": profile.name,
+        "audience": profile.audience,
+        "bucket": str(profile.bucket_dir),
+        **{domain: [] for domain in SYNC_DOMAINS},
+        "servicenow_unobserved": [],
+        "exports": [],
+    }
+
+    if "dropbox" in requested:
+        for drop_path in profile.dropbox_paths:
+            summary["dropbox"].append(
+                scan_dropbox(bucket, drop_path, system=profile.dropbox_system, **floor.kwargs)
+            )
+    if "email" in requested:
+        _sync_email_domain(args, ctx, profile, summary)
+    _sync_atlassian_domains(args, ctx, profile, requested, summary)
+
     if "gdrive" in requested and profile.gdrive_collect_roots:
         drive_client = _build_gdrive_client(args.gdrive_config, args.rclone_remote)
         summary["gdrive"].append(
@@ -1264,53 +1317,17 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
                 limit=args.limit,
             )
         )
-
     if "servicenow" in requested and profile.servicenow_allow_tables:
-        snow_client = _build_servicenow_client(args.servicenow_config)
-        for table in profile.servicenow_collect_tables:
-            snow_report = snow_client.collect_table_report(
-                bucket,
-                table,
-                query=profile.servicenow_query(table),
-                limit=args.limit,
-                allow_tables=profile.servicenow_allow_tables,
-                include_drafts=profile.servicenow_include_drafts,
-                child_tables=profile.servicenow_child_tables,
-                cmdb_classes=profile.servicenow_cmdb_classes,
-                **_scan_kwargs(args, ctx, profile.name, incremental=True),
-            )
-            summary["servicenow"].extend(_stored_receipt_rows(snow_report.stored, **_SERVICENOW_ROWS))
-            # Not deletions: the records left the collected scope (see `servicenow collect`).
-            summary["servicenow_unobserved"].extend(snow_report.unobserved)
+        _sync_servicenow_domain(args, ctx, profile, summary)
 
     registry = load_peer_registry(profile)
     if "collector" in requested and registry.peers:
         summary["collector"] = sync_peers(bucket, profile, registry=registry)["peers"]
     else:
-        # Keep the published self-description current so parents can read it (also validates peers).
         publish_manifest(bucket, profile, registry)
 
     if args.export:
-        for consumer in profile.consumers:
-            if consumer.kind == "librarian-drop":
-                exp_res = export_librarian_drop(
-                    bucket,
-                    consumer.out_dir,
-                    actor=consumer.actor,
-                    reason=consumer.reason,
-                    include_attachments=consumer.include_attachments and include_attachments,
-                    material_only=args.material_only,
-                    receipt_identity=consumer.receipt_identity,
-                )
-            else:
-                exp_res = export_cohort_inbox(
-                    bucket,
-                    consumer.out_dir,
-                    include_attachments=consumer.include_attachments and include_attachments,
-                    material_only=args.material_only,
-                )
-            summary["exports"].append({"consumer": consumer.name, "kind": consumer.kind, **exp_res})
-
+        _export_profile_consumers(args, bucket, profile, summary)
     return summary
 
 
@@ -1368,6 +1385,42 @@ def _run_servicenow(args: argparse.Namespace, profile: ProfileConfig | None, cur
         print(f"unobserved in scope (not deleted): {json.dumps(report.unobserved)}", file=sys.stderr)
 
 
+def _run_peers_action(args: argparse.Namespace, bucket: CollectorBucket, profile: ProfileConfig, registry: Any) -> None:
+    if args.action == "list":
+        _print_json(
+            [
+                {"name": p.name, "collector_id": p.collector_id, "mode": p.mode, "locator": str(p.locator)}
+                for p in registry.peers
+            ]
+        )
+    elif args.action == "show":
+        states = {s.peer.name: s for s in validate_peers(profile, registry, bucket.collector_id())}
+        if args.peer_name not in states:
+            raise FederationError(f"Unknown peer: {args.peer_name!r}")
+        st = states[args.peer_name]
+        _print_json(
+            {
+                "name": st.peer.name,
+                "collector_id": st.peer.collector_id,
+                "mode": st.peer.mode,
+                "locator": str(st.peer.locator),
+                "manifest": st.manifest,
+            }
+        )
+    elif args.action == "validate":
+        states_list = validate_peers(profile, registry, bucket.collector_id())
+        _print_json(
+            {
+                "status": "valid",
+                "collector_id": bucket.collector_id(),
+                "max_depth": registry.max_depth,
+                "peers": [s.peer.name for s in states_list],
+            }
+        )
+    elif args.action == "probe":
+        _print_json(probe_peers(bucket, profile, registry))
+
+
 def _run_federation_command(args: argparse.Namespace) -> None:
     profile = _resolve_active_profile(args, required=True)
     assert profile is not None
@@ -1386,43 +1439,386 @@ def _run_federation_command(args: argparse.Namespace) -> None:
                 f"peers={len(doc['peers'])}"
             )
     elif args.domain == "peers":
-        if args.action == "list":
-            _print_json(
-                [
-                    {"name": p.name, "collector_id": p.collector_id, "mode": p.mode, "locator": str(p.locator)}
-                    for p in registry.peers
-                ]
-            )
-        elif args.action == "show":
-            states = {s.peer.name: s for s in validate_peers(profile, registry, bucket.collector_id())}
-            if args.peer_name not in states:
-                raise FederationError(f"Unknown peer: {args.peer_name!r}")
-            st = states[args.peer_name]
-            _print_json(
-                {
-                    "name": st.peer.name,
-                    "collector_id": st.peer.collector_id,
-                    "mode": st.peer.mode,
-                    "locator": str(st.peer.locator),
-                    "manifest": st.manifest,
-                }
-            )
-        elif args.action == "validate":
-            states_list = validate_peers(profile, registry, bucket.collector_id())
-            _print_json(
-                {
-                    "status": "valid",
-                    "collector_id": bucket.collector_id(),
-                    "max_depth": registry.max_depth,
-                    "peers": [s.peer.name for s in states_list],
-                }
-            )
-        elif args.action == "probe":
-            _print_json(probe_peers(bucket, profile, registry))
+        _run_peers_action(args, bucket, profile, registry)
     elif args.domain == "locate":
         _print_json(locate(bucket, profile, args.query, registry=registry, max_depth=args.max_depth))
     elif args.domain == "resolve":
         _print_json(resolve(bucket, profile, args.receipt_id, registry=registry, max_depth=args.max_depth))
+
+
+def _run_init_instance_domain(args: argparse.Namespace) -> int:
+    _print_json(
+        init_instance(
+            instance_root=_effective_root(args),
+            profiles_config=_effective_profiles_config(args),
+            instance_name=args.instance_name,
+        )
+    )
+    return 0
+
+
+def _run_profile_domain(args: argparse.Namespace) -> int:
+    manifest = load_profiles_manifest(
+        instance_root=_effective_root(args),
+        profiles_config=_effective_profiles_config(args),
+    )
+    if args.action == "list":
+        _print_json(
+            [
+                {
+                    "name": p.name,
+                    "default": p.name == manifest.default_profile,
+                    "audience": p.audience,
+                    "bucket": str(p.bucket_dir),
+                    "outbox_dir": str(p.outbox_dir),
+                    "source_scope": p.handling.source_scope,
+                    "cui": p.handling.cui,
+                    "jira_allow_projects": list(p.jira_allow_projects),
+                    "confluence_allow_spaces": list(p.confluence_allow_spaces),
+                }
+                for p in sorted(manifest.profiles.values(), key=lambda item: item.name)
+            ]
+        )
+    elif args.action == "show":
+        prof = resolve_profile(
+            args.profile_name,
+            instance_root=_effective_root(args),
+            profiles_config=_effective_profiles_config(args),
+        )
+        _print_json(prof.to_dict())
+    elif args.action == "validate":
+        _print_json(
+            {
+                "status": "valid",
+                "schema": manifest.schema,
+                "config_path": str(manifest.config_path) if manifest.config_path else None,
+                "default_profile": manifest.default_profile,
+                "profiles": sorted(manifest.profiles),
+            }
+        )
+    return 0
+
+
+def _run_sync_domain(args: argparse.Namespace) -> int:
+    sync_summary = _run_profile_sync(args)
+    _print_json(sync_summary)
+    return 1 if _sync_is_partial(sync_summary) else 0
+
+
+def _run_federation_domain(args: argparse.Namespace) -> int:
+    _run_federation_command(args)
+    return 0
+
+
+def _run_status_domain(args: argparse.Namespace, explicit_profile_name: str | None) -> int:
+    active_profile: ProfileConfig | None = None
+    if explicit_profile_name and not args.bucket and not args.cursor_state:
+        try:
+            active_profile = _resolve_active_profile(args)
+        except ConfigError:
+            active_profile = None
+    raw_bucket = (args.bucket or os.environ.get(ENV_DEFAULT_BUCKET, "")).strip()
+    bucket = (
+        CollectorBucket(Path(raw_bucket))
+        if raw_bucket
+        else (CollectorBucket(active_profile.bucket_dir) if active_profile else None)
+    )
+    store = _resolve_cursor_store(bucket, args.cursor_state, profile=active_profile)
+    _print_json(store.status_report(profile=explicit_profile_name, connector=args.connector))
+    return 0
+
+
+def _run_bucket_domain(args: argparse.Namespace, active_profile: ProfileConfig | None, _cursor_profile: str) -> int:
+    if args.action == "restore-verify":
+        raw_live = (args.bucket or os.environ.get(ENV_DEFAULT_BUCKET, "")).strip()
+        live_root = active_profile.bucket_dir if active_profile else (Path(raw_live) if raw_live else None)
+        _print_json(
+            restore_verify(
+                parse_remote(args.remote),
+                args.dest,
+                snapshot_id=args.snapshot,
+                expected_manifest_sha256=args.expect_manifest_sha256,
+                profile=active_profile.name if active_profile else None,
+                live_bucket_root=live_root,
+            )
+        )
+        return 0
+
+    bucket = _resolve_bucket(args.bucket, profile=active_profile)
+    if args.action == "init":
+        _print_json({"bucket": str(bucket.initialize()), "status": "initialized"})
+    elif args.action == "list":
+        receipts = bucket.iter_receipts(
+            connector=args.connector,
+            system=args.system,
+            latest_only=args.latest_only,
+        )
+        _print_json(
+            [
+                {
+                    "receipt_id": r["receipt_id"],
+                    "observed_at": r["observed_at"],
+                    "connector": r["origin"]["connector"],
+                    "system": r["origin"]["system"],
+                    "upstream_id": r["origin"]["upstream_id"],
+                    "upstream_version": r["origin"]["upstream_version"],
+                    "sha256": r["artifact"]["sha256"],
+                    "scan_completeness": r["scan_completeness"],
+                    "cui": r["handling"]["cui"],
+                }
+                for r in receipts
+            ]
+        )
+    elif args.action == "show":
+        _print_json(bucket.get_receipt(args.receipt_id))
+    elif args.action == "verify":
+        _print_json(bucket.verify())
+    elif args.action == "reindex":
+        _print_json(Catalog(bucket).reindex())
+    elif args.action == "query":
+        _print_json(
+            Catalog(bucket).query(
+                connector=args.connector,
+                system=args.system,
+                upstream_key=args.upstream_key,
+                upstream_id=args.upstream_id,
+                cui=args.cui,
+                marking=args.marking,
+                source_scope=args.source_scope,
+                scan_completeness=args.scan_completeness,
+                since=args.since,
+                until=args.until,
+                latest_only=args.latest_only,
+                rebuild=not args.no_rebuild,
+            )
+        )
+    elif args.action == "check-index":
+        report = Catalog(bucket).check()
+        _print_json(report)
+        return 0 if report["status"] == "ok" else 1
+    elif args.action == "backup":
+        _print_json(
+            backup_bucket(
+                bucket,
+                parse_remote(args.remote, kms_key_id=args.kms_key_id),
+                profile=active_profile.name if active_profile else None,
+            )
+        )
+    return 0
+
+
+def _run_dropbox_domain(args: argparse.Namespace, active_profile: ProfileConfig | None, _cursor_profile: str) -> int:
+    ctx = _collect_context(args, active_profile, cursors=False)
+    _print_json(scan_dropbox(ctx.bucket, args.dropbox_dir, system=args.system, **ctx.floor.kwargs))
+    return 0
+
+
+def _run_gdrive_domain(args: argparse.Namespace, active_profile: ProfileConfig | None, _cursor_profile: str) -> int:
+    ctx = _collect_context(args, active_profile, cursors=False)
+    report = collect_gdrive(
+        ctx.bucket,
+        _build_gdrive_client(args.gdrive_config, args.rclone_remote),
+        roots=args.roots,
+        allowed_roots=_gdrive_allowed_roots(active_profile),
+        handling=ctx.floor.handling,
+        limit=args.limit,
+    )
+    _print_json(report)
+    return 0 if report["scan_completeness"] == "complete" else 1
+
+
+def _run_email_domain(args: argparse.Namespace, active_profile: ProfileConfig | None, cursor_profile_name: str) -> int:
+    rclone_remote = getattr(args, "sub_rclone_remote", None) or args.rclone_remote
+    if args.action == "setup":
+        cfg_path = save_mail_setup(args.webapp_url, rclone_remote=rclone_remote, config_file=args.config)
+        _print_json({"config_path": str(cfg_path), "status": "saved"})
+        return 0
+    if args.action == "eml-list":
+        for msg in list_local_eml(args.inbox_dir, limit=args.max_results):
+            print(f"{msg['id']}\t{msg['date'][:31]}\t{msg['from'][:40]}\t{msg['subject']}")
+        return 0
+    if args.action == "eml-get":
+        eml_path = Path(args.eml_path)
+        raw_eml = read_regular_file_bytes(eml_path, error_cls=EmailConnectorError)
+        parsed, _ = parse_eml_bytes(raw_eml, default_id=eml_path.stem)
+        print(message_to_markdown(parsed), end="")
+        return 0
+    if args.action == "eml-collect":
+        ctx = _collect_context(args, active_profile, cursors=False)
+        stored = collect_local_eml(
+            ctx.bucket,
+            args.source_path,
+            system=args.system,
+            include_attachments=not args.no_attachments,
+            **ctx.floor.kwargs,
+        )
+        _print_stored_receipts(stored, **_EML_ROWS)
+        return 0
+
+    client = _build_gmail_client(args.config, rclone_remote)
+    if args.action == "whoami":
+        _print_json(client.whoami())
+    elif args.action == "search":
+        for m in client.search_messages(args.query, max_results=args.max_results):
+            print(
+                f"{m['id']}\t{m.get('thread', '')}\t{str(m.get('date') or '')[:31]}\t"
+                f"{str(m.get('from') or '')[:40]}\t{m.get('subject', '')}"
+            )
+    elif args.action == "get":
+        print(message_to_markdown(client.get_message(args.message_id)), end="")
+    elif args.action == "thread":
+        rendered = [message_to_markdown(m).rstrip() for m in client.get_thread(args.thread_id)]
+        print("\n\n---\n\n".join(rendered))
+    elif args.action == "collect":
+        if not args.message_ids and not args.query:
+            raise EmailConnectorError("Specify --id <ID> or --query <QUERY> for email collect")
+        ctx = _collect_context(args, active_profile)
+        stored = _collect_gmail(
+            client,
+            ctx,
+            args,
+            cursor_profile_name,
+            incremental=args.incremental,
+            message_ids=args.message_ids,
+            query=args.query,
+            max_results=args.max_results,
+        )
+        _print_stored_receipts(stored, **_GMAIL_ROWS)
+    return 0
+
+
+def _run_jira_domain(args: argparse.Namespace, active_profile: ProfileConfig | None, cursor_profile_name: str) -> int:
+    allow_projects = active_profile.jira_allow_projects if active_profile is not None else None
+    if args.action == "collect-xml":
+        ctx = _collect_context(args, active_profile, cursors=False)
+        stored = collect_jira_xml(ctx.bucket, args.source_path, allow_projects=allow_projects, **ctx.floor.kwargs)
+        _print_stored_receipts(stored, id_field="key", include_completeness=False)
+        return 0
+
+    client = _build_atlassian_client(args.config)
+    if args.action == "whoami":
+        me = client.jira_whoami()
+        print(f"{me.get('displayName', '-')} <{me.get('emailAddress', '?')}> accountId={me.get('accountId', '-')}")
+    elif args.action == "mine":
+        for issue in client.search_jira(
+            "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC",
+            allow_projects=allow_projects,
+        ):
+            print(format_jira_row(issue))
+    elif args.action == "search":
+        for issue in client.search_jira(args.jql, limit=args.limit, allow_projects=allow_projects):
+            print(format_jira_row(issue))
+    elif args.action == "get":
+        issue = client.get_jira_issue(args.key, allow_projects=allow_projects)
+        print(jira_issue_to_markdown(issue, client.base_url), end="")
+    elif args.action == "collect":
+        if not args.keys and not args.jql:
+            raise AtlassianError("Specify --key <KEY> or --jql <JQL> for jira collect")
+        ctx = _collect_context(args, active_profile)
+        stored = _collect_jira(
+            client,
+            ctx,
+            args,
+            active_profile,
+            cursor_profile_name,
+            incremental=args.incremental,
+            keys=args.keys,
+            jql=args.jql,
+        )
+        _print_stored_receipts(stored, **_JIRA_ROWS)
+    return 0
+
+
+def _run_confluence_domain(
+    args: argparse.Namespace, active_profile: ProfileConfig | None, cursor_profile_name: str
+) -> int:
+    allow_spaces = active_profile.confluence_allow_spaces if active_profile is not None else None
+    client = _build_atlassian_client(args.config)
+    if args.action == "spaces":
+        for sp in client.list_confluence_spaces(limit=args.limit, allow_spaces=allow_spaces):
+            print(f"{sp.get('key', '-')}\t{sp.get('type', '-')}\t{sp.get('name', '')}")
+    elif args.action == "search":
+        for page in client.search_confluence_pages(args.cql, limit=args.limit, allow_spaces=allow_spaces):
+            ver = (page.get("version") or {}).get("number", "-")
+            sp = (page.get("space") or {}).get("key", "-")
+            print(f"{page.get('id')}\t{sp}\tv{ver}\t{page.get('title', '')}")
+    elif args.action == "get":
+        page = client.get_confluence_page(args.page_id, allow_spaces=allow_spaces)
+        print(confluence_page_to_markdown(page, client.confluence_base), end="")
+    elif args.action == "collect":
+        if not args.page_ids and not args.space_key and not args.cql:
+            raise AtlassianError("Specify --page-id, --space, or --cql for confluence collect")
+        ctx = _collect_context(args, active_profile)
+        stored = _collect_confluence(
+            client,
+            ctx,
+            args,
+            active_profile,
+            cursor_profile_name,
+            incremental=args.incremental,
+            page_ids=args.page_ids,
+            space_key=args.space_key,
+            cql=args.cql,
+        )
+        _print_stored_receipts(stored, **_CONFLUENCE_ROWS)
+    return 0
+
+
+def _run_servicenow_domain(
+    args: argparse.Namespace, active_profile: ProfileConfig | None, cursor_profile_name: str
+) -> int:
+    _run_servicenow(args, active_profile, cursor_profile_name)
+    return 0
+
+
+def _run_changes_domain(args: argparse.Namespace, active_profile: ProfileConfig | None, _cursor_profile: str) -> int:
+    bucket = _resolve_bucket(args.bucket, profile=active_profile)
+    if args.action == "list":
+        events = list_changes(
+            bucket,
+            since_seq=args.since_seq,
+            consumer=args.consumer,
+            material_only=args.material_only,
+            connector=args.connector,
+            system=args.system,
+        )
+        if args.as_json:
+            _print_json(events)
+        else:
+            for ev in events:
+                origin = ev["origin"]
+                prev = ev["previous_receipt_id"] or "-"
+                ver = ev["upstream_version"] or "-"
+                print(
+                    f"seq={ev['seq']}\t{ev['observed_at']}\t{ev['classification']}\t"
+                    f"{origin['system']}:{origin['upstream_id']}\tv={ver}\t"
+                    f"{prev}->{ev['receipt_id']}"
+                )
+    elif args.action == "ack":
+        _print_json(ack_consumer(bucket, args.consumer, args.seq))
+    return 0
+
+
+_PRE_PROFILE_HANDLERS = {
+    "init-instance": _run_init_instance_domain,
+    "profile": _run_profile_domain,
+    "sync": _run_sync_domain,
+    "manifest": _run_federation_domain,
+    "peers": _run_federation_domain,
+    "locate": _run_federation_domain,
+    "resolve": _run_federation_domain,
+}
+
+_DOMAIN_HANDLERS = {
+    "bucket": _run_bucket_domain,
+    "dropbox": _run_dropbox_domain,
+    "gdrive": _run_gdrive_domain,
+    "email": _run_email_domain,
+    "jira": _run_jira_domain,
+    "confluence": _run_confluence_domain,
+    "servicenow": _run_servicenow_domain,
+    "changes": _run_changes_domain,
+}
 
 
 def run(argv: list[str] | None = None) -> int:
@@ -1430,85 +1826,15 @@ def run(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        if args.domain == "init-instance":
-            _print_json(
-                init_instance(
-                    instance_root=_effective_root(args),
-                    profiles_config=_effective_profiles_config(args),
-                    instance_name=args.instance_name,
-                )
-            )
-            return 0
-
-        if args.domain == "profile":
-            manifest = load_profiles_manifest(
-                instance_root=_effective_root(args),
-                profiles_config=_effective_profiles_config(args),
-            )
-            if args.action == "list":
-                _print_json(
-                    [
-                        {
-                            "name": p.name,
-                            "default": p.name == manifest.default_profile,
-                            "audience": p.audience,
-                            "bucket": str(p.bucket_dir),
-                            "outbox_dir": str(p.outbox_dir),
-                            "source_scope": p.handling.source_scope,
-                            "cui": p.handling.cui,
-                            "jira_allow_projects": list(p.jira_allow_projects),
-                            "confluence_allow_spaces": list(p.confluence_allow_spaces),
-                        }
-                        for p in sorted(manifest.profiles.values(), key=lambda item: item.name)
-                    ]
-                )
-            elif args.action == "show":
-                prof = resolve_profile(
-                    args.profile_name,
-                    instance_root=_effective_root(args),
-                    profiles_config=_effective_profiles_config(args),
-                )
-                _print_json(prof.to_dict())
-            elif args.action == "validate":
-                _print_json(
-                    {
-                        "status": "valid",
-                        "schema": manifest.schema,
-                        "config_path": str(manifest.config_path) if manifest.config_path else None,
-                        "default_profile": manifest.default_profile,
-                        "profiles": sorted(manifest.profiles),
-                    }
-                )
-            return 0
-
-        if args.domain == "sync":
-            sync_summary = _run_profile_sync(args)
-            _print_json(sync_summary)
-            return 1 if _sync_is_partial(sync_summary) else 0
-
-        if args.domain in {"manifest", "peers", "locate", "resolve"}:
-            _run_federation_command(args)
-            return 0
+        pre_handler = _PRE_PROFILE_HANDLERS.get(args.domain)
+        if pre_handler is not None:
+            return pre_handler(args)
 
         explicit_profile_name = (_effective_profile_name(args) or os.environ.get(ENV_PROFILE, "")).strip() or None
         if args.domain == "status" or (args.domain == "bucket" and args.action == "status"):
-            active_profile: ProfileConfig | None = None
-            if explicit_profile_name and not args.bucket and not args.cursor_state:
-                try:
-                    active_profile = _resolve_active_profile(args)
-                except ConfigError:
-                    active_profile = None
-            raw_bucket = (args.bucket or os.environ.get(ENV_DEFAULT_BUCKET, "")).strip()
-            bucket = (
-                CollectorBucket(Path(raw_bucket))
-                if raw_bucket
-                else (CollectorBucket(active_profile.bucket_dir) if active_profile else None)
-            )
-            store = _resolve_cursor_store(bucket, args.cursor_state, profile=active_profile)
-            _print_json(store.status_report(profile=explicit_profile_name, connector=args.connector))
-            return 0
+            return _run_status_domain(args, explicit_profile_name)
 
-        active_profile = None
+        active_profile: ProfileConfig | None = None
         if explicit_profile_name is not None:
             try:
                 active_profile = _resolve_active_profile(args)
@@ -1518,273 +1844,10 @@ def run(argv: list[str] | None = None) -> int:
         cursor_profile_name = (
             active_profile.name if active_profile is not None else (explicit_profile_name or "default")
         )
-        if args.domain == "bucket" and args.action == "restore-verify":
-            raw_live = (args.bucket or os.environ.get(ENV_DEFAULT_BUCKET, "")).strip()
-            live_root = active_profile.bucket_dir if active_profile else (Path(raw_live) if raw_live else None)
-            _print_json(
-                restore_verify(
-                    parse_remote(args.remote),
-                    args.dest,
-                    snapshot_id=args.snapshot,
-                    expected_manifest_sha256=args.expect_manifest_sha256,
-                    profile=active_profile.name if active_profile else None,
-                    live_bucket_root=live_root,
-                )
-            )
-            return 0
-        if args.domain == "bucket":
-            bucket = _resolve_bucket(args.bucket, profile=active_profile)
-            if args.action == "init":
-                root = bucket.initialize()
-                _print_json({"bucket": str(root), "status": "initialized"})
-            elif args.action == "list":
-                receipts = bucket.iter_receipts(
-                    connector=args.connector,
-                    system=args.system,
-                    latest_only=args.latest_only,
-                )
-                _print_json(
-                    [
-                        {
-                            "receipt_id": r["receipt_id"],
-                            "observed_at": r["observed_at"],
-                            "connector": r["origin"]["connector"],
-                            "system": r["origin"]["system"],
-                            "upstream_id": r["origin"]["upstream_id"],
-                            "upstream_version": r["origin"]["upstream_version"],
-                            "sha256": r["artifact"]["sha256"],
-                            "scan_completeness": r["scan_completeness"],
-                            "cui": r["handling"]["cui"],
-                        }
-                        for r in receipts
-                    ]
-                )
-            elif args.action == "show":
-                _print_json(bucket.get_receipt(args.receipt_id))
-            elif args.action == "verify":
-                _print_json(bucket.verify())
-            elif args.action == "reindex":
-                _print_json(Catalog(bucket).reindex())
-            elif args.action == "query":
-                _print_json(
-                    Catalog(bucket).query(
-                        connector=args.connector,
-                        system=args.system,
-                        upstream_key=args.upstream_key,
-                        upstream_id=args.upstream_id,
-                        cui=args.cui,
-                        marking=args.marking,
-                        source_scope=args.source_scope,
-                        scan_completeness=args.scan_completeness,
-                        since=args.since,
-                        until=args.until,
-                        latest_only=args.latest_only,
-                        rebuild=not args.no_rebuild,
-                    )
-                )
-            elif args.action == "check-index":
-                report = Catalog(bucket).check()
-                _print_json(report)
-                return 0 if report["status"] == "ok" else 1
-            elif args.action == "backup":
-                _print_json(
-                    backup_bucket(
-                        bucket,
-                        parse_remote(args.remote, kms_key_id=args.kms_key_id),
-                        profile=active_profile.name if active_profile else None,
-                    )
-                )
-            return 0
 
-        if args.domain == "dropbox":
-            ctx = _collect_context(args, active_profile, cursors=False)
-            summary = scan_dropbox(ctx.bucket, args.dropbox_dir, system=args.system, **ctx.floor.kwargs)
-            _print_json(summary)
-            return 0
-
-        if args.domain == "gdrive":
-            ctx = _collect_context(args, active_profile, cursors=False)
-            report = collect_gdrive(
-                ctx.bucket,
-                _build_gdrive_client(args.gdrive_config, args.rclone_remote),
-                roots=args.roots,
-                allowed_roots=_gdrive_allowed_roots(active_profile),
-                handling=ctx.floor.handling,
-                limit=args.limit,
-            )
-            _print_json(report)
-            return 0 if report["scan_completeness"] == "complete" else 1
-
-        if args.domain == "email":
-            rclone_remote = getattr(args, "sub_rclone_remote", None) or args.rclone_remote
-            if args.action == "setup":
-                cfg_path = save_mail_setup(
-                    args.webapp_url,
-                    rclone_remote=rclone_remote,
-                    config_file=args.config,
-                )
-                _print_json({"config_path": str(cfg_path), "status": "saved"})
-                return 0
-            if args.action == "eml-list":
-                for msg in list_local_eml(args.inbox_dir, limit=args.max_results):
-                    print(f"{msg['id']}\t{msg['date'][:31]}\t{msg['from'][:40]}\t{msg['subject']}")
-                return 0
-            if args.action == "eml-get":
-                eml_path = Path(args.eml_path)
-                raw_eml = read_regular_file_bytes(eml_path, error_cls=EmailConnectorError)
-                parsed, _ = parse_eml_bytes(raw_eml, default_id=eml_path.stem)
-                print(message_to_markdown(parsed), end="")
-                return 0
-            if args.action == "eml-collect":
-                ctx = _collect_context(args, active_profile, cursors=False)
-                stored = collect_local_eml(
-                    ctx.bucket,
-                    args.source_path,
-                    system=args.system,
-                    include_attachments=not args.no_attachments,
-                    **ctx.floor.kwargs,
-                )
-                _print_stored_receipts(stored, **_EML_ROWS)
-                return 0
-
-            client = _build_gmail_client(args.config, rclone_remote)
-            if args.action == "whoami":
-                _print_json(client.whoami())
-            elif args.action == "search":
-                for m in client.search_messages(args.query, max_results=args.max_results):
-                    print(
-                        f"{m['id']}\t{m.get('thread', '')}\t{str(m.get('date') or '')[:31]}\t"
-                        f"{str(m.get('from') or '')[:40]}\t{m.get('subject', '')}"
-                    )
-            elif args.action == "get":
-                print(message_to_markdown(client.get_message(args.message_id)), end="")
-            elif args.action == "thread":
-                rendered = [message_to_markdown(m).rstrip() for m in client.get_thread(args.thread_id)]
-                print("\n\n---\n\n".join(rendered))
-            elif args.action == "collect":
-                if not args.message_ids and not args.query:
-                    raise EmailConnectorError("Specify --id <ID> or --query <QUERY> for email collect")
-                ctx = _collect_context(args, active_profile)
-                stored = _collect_gmail(
-                    client,
-                    ctx,
-                    args,
-                    cursor_profile_name,
-                    incremental=args.incremental,
-                    message_ids=args.message_ids,
-                    query=args.query,
-                    max_results=args.max_results,
-                )
-                _print_stored_receipts(stored, **_GMAIL_ROWS)
-            return 0
-
-        if args.domain == "jira":
-            allow_projects = active_profile.jira_allow_projects if active_profile is not None else None
-            if args.action == "collect-xml":
-                ctx = _collect_context(args, active_profile, cursors=False)
-                stored = collect_jira_xml(
-                    ctx.bucket, args.source_path, allow_projects=allow_projects, **ctx.floor.kwargs
-                )
-                _print_stored_receipts(stored, id_field="key", include_completeness=False)
-                return 0
-
-            client = _build_atlassian_client(args.config)
-            if args.action == "whoami":
-                me = client.jira_whoami()
-                print(
-                    f"{me.get('displayName', '-')} <{me.get('emailAddress', '?')}> accountId={me.get('accountId', '-')}"
-                )
-            elif args.action == "mine":
-                for issue in client.search_jira(
-                    "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC",
-                    allow_projects=allow_projects,
-                ):
-                    print(format_jira_row(issue))
-            elif args.action == "search":
-                for issue in client.search_jira(args.jql, limit=args.limit, allow_projects=allow_projects):
-                    print(format_jira_row(issue))
-            elif args.action == "get":
-                issue = client.get_jira_issue(args.key, allow_projects=allow_projects)
-                print(jira_issue_to_markdown(issue, client.base_url), end="")
-            elif args.action == "collect":
-                if not args.keys and not args.jql:
-                    raise AtlassianError("Specify --key <KEY> or --jql <JQL> for jira collect")
-                ctx = _collect_context(args, active_profile)
-                stored = _collect_jira(
-                    client,
-                    ctx,
-                    args,
-                    active_profile,
-                    cursor_profile_name,
-                    incremental=args.incremental,
-                    keys=args.keys,
-                    jql=args.jql,
-                )
-                _print_stored_receipts(stored, **_JIRA_ROWS)
-            return 0
-
-        if args.domain == "confluence":
-            allow_spaces = active_profile.confluence_allow_spaces if active_profile is not None else None
-            client = _build_atlassian_client(args.config)
-            if args.action == "spaces":
-                for sp in client.list_confluence_spaces(limit=args.limit, allow_spaces=allow_spaces):
-                    print(f"{sp.get('key', '-')}\t{sp.get('type', '-')}\t{sp.get('name', '')}")
-            elif args.action == "search":
-                for page in client.search_confluence_pages(args.cql, limit=args.limit, allow_spaces=allow_spaces):
-                    ver = (page.get("version") or {}).get("number", "-")
-                    sp = (page.get("space") or {}).get("key", "-")
-                    print(f"{page.get('id')}\t{sp}\tv{ver}\t{page.get('title', '')}")
-            elif args.action == "get":
-                page = client.get_confluence_page(args.page_id, allow_spaces=allow_spaces)
-                print(confluence_page_to_markdown(page, client.confluence_base), end="")
-            elif args.action == "collect":
-                if not args.page_ids and not args.space_key and not args.cql:
-                    raise AtlassianError("Specify --page-id, --space, or --cql for confluence collect")
-                ctx = _collect_context(args, active_profile)
-                stored = _collect_confluence(
-                    client,
-                    ctx,
-                    args,
-                    active_profile,
-                    cursor_profile_name,
-                    incremental=args.incremental,
-                    page_ids=args.page_ids,
-                    space_key=args.space_key,
-                    cql=args.cql,
-                )
-                _print_stored_receipts(stored, **_CONFLUENCE_ROWS)
-            return 0
-
-        if args.domain == "servicenow":
-            _run_servicenow(args, active_profile, cursor_profile_name)
-            return 0
-
-        if args.domain == "changes":
-            bucket = _resolve_bucket(args.bucket, profile=active_profile)
-            if args.action == "list":
-                events = list_changes(
-                    bucket,
-                    since_seq=args.since_seq,
-                    consumer=args.consumer,
-                    material_only=args.material_only,
-                    connector=args.connector,
-                    system=args.system,
-                )
-                if args.as_json:
-                    _print_json(events)
-                else:
-                    for ev in events:
-                        origin = ev["origin"]
-                        prev = ev["previous_receipt_id"] or "-"
-                        ver = ev["upstream_version"] or "-"
-                        print(
-                            f"seq={ev['seq']}\t{ev['observed_at']}\t{ev['classification']}\t"
-                            f"{origin['system']}:{origin['upstream_id']}\tv={ver}\t"
-                            f"{prev}->{ev['receipt_id']}"
-                        )
-            elif args.action == "ack":
-                _print_json(ack_consumer(bucket, args.consumer, args.seq))
-            return 0
+        domain_handler = _DOMAIN_HANDLERS.get(args.domain)
+        if domain_handler is not None:
+            return domain_handler(args, active_profile, cursor_profile_name)
 
         if args.domain == "inventory":
             _run_inventory(args, active_profile)
