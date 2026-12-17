@@ -1112,7 +1112,10 @@ class ServiceNowClient:
             metadata["sys_class_name"] = _scalar(row.get("sys_class_name"))
         if child_tables:
             metadata["child_status"] = {k: v["status"] for k, v in normalized["children"]["status"].items()}
-        errors = [*child_errors, *([str(envelope.get("reason") or "incomplete visibility")] if not envelope["complete"] else [])]
+        errors = [
+            *child_errors,
+            *([str(envelope.get("reason") or "incomplete visibility")] if not envelope["complete"] else []),
+        ]
         if errors:
             metadata["errors"] = errors
         return bucket.record(
