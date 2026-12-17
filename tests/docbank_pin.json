@@ -1,5 +1,5 @@
 {
-    "comment": "The docbank build the contract test (tests/test_docbank_contract.py) runs against. Change the commit only as a deliberate, reviewed update: rebuild with scripts/build_scratch_docbank.py and re-run the contract test.",
-    "repo": "https://github.com/biggestbinary/docbank.git",
-    "commit": "827cb938dee8776cbfcf49799d9e14bb0c339fef",
+  "comment": "The docbank build the contract test (tests/test_docbank_contract.py) runs against. Change the commit only as a deliberate, reviewed update: rebuild with scripts/build_scratch_docbank.py and re-run the contract test.",
+  "repo": "https://github.com/biggestbinary/docbank.git",
+  "commit": "827cb938dee8776cbfcf49799d9e14bb0c339fef"
 }
