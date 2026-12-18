@@ -146,7 +146,7 @@ class ServiceNowCollectTests(unittest.TestCase):
 
     def test_incident_receipt_provenance_and_renditions(self) -> None:
         fake = FakeServiceNow({"incident": [make_incident(1, "2026-03-01 10:00:00", mod=4)]})
-        stored = _client(fake).collect_table(self.bucket, "incident", allow_tables=["incident"])
+        stored = _client(fake).collect_table_report(self.bucket, "incident", allow_tables=["incident"]).stored
         self.assertEqual(len(stored), 1)
         receipt = validate_receipt(stored[0].receipt)
         origin = receipt["origin"]
@@ -166,14 +166,14 @@ class ServiceNowCollectTests(unittest.TestCase):
         rows = [make_incident(1, "2026-03-01 10:00:00"), make_incident(2, "2026-03-01 10:00:01")]
         fake = FakeServiceNow({"incident": rows})
         client = _client(fake)
-        first = client.collect_table(self.bucket, "incident", allow_tables=["incident"])
+        first = client.collect_table_report(self.bucket, "incident", allow_tables=["incident"]).stored
         self.assertEqual([s.created for s in first], [True, True])
-        again = client.collect_table(self.bucket, "incident", allow_tables=["incident"])
+        again = client.collect_table_report(self.bucket, "incident", allow_tables=["incident"]).stored
         self.assertEqual([s.created for s in again], [False, False])
         self.assertEqual([s.receipt["receipt_id"] for s in again], [s.receipt["receipt_id"] for s in first])
 
         fake.tables["incident"][0] = make_incident(1, "2026-03-02 09:00:00", mod=2, state="6")
-        third = client.collect_table(self.bucket, "incident", allow_tables=["incident"])
+        third = client.collect_table_report(self.bucket, "incident", allow_tables=["incident"]).stored
         created = {s.receipt["origin"]["upstream_id"]: s.created for s in third}
         self.assertEqual(created, {f"incident/{sid(1)}": True, f"incident/{sid(2)}": False})
 
@@ -181,16 +181,16 @@ class ServiceNowCollectTests(unittest.TestCase):
         fake = FakeServiceNow({"incident": [make_incident(1, "2026-03-01 10:00:00")]})
         fake.total_override = 2
         store = CursorStore(self.bucket)
-        stored = _client(fake).collect_table(
+        stored = _client(fake).collect_table_report(
             self.bucket, "incident", allow_tables=["incident"], incremental=True, cursor_store=store, profile="p"
-        )
+        ).stored
         self.assertEqual(stored[0].receipt["scan_completeness"], "partial")
         self.assertIn("acl_row_drop_suspected", stored[0].receipt["metadata"]["errors"][0])
         cursor = next(iter(store.load().values()))
         self.assertEqual((cursor.status, cursor.watermark_updated_at), ("partial", None))
 
         fake.total_override = None
-        healed = _client(fake).collect_table(self.bucket, "incident", allow_tables=["incident"])
+        healed = _client(fake).collect_table_report(self.bucket, "incident", allow_tables=["incident"]).stored
         self.assertEqual(healed[0].receipt["scan_completeness"], "complete")
         self.assertTrue(healed[0].created)
 
@@ -200,13 +200,13 @@ class ServiceNowCollectTests(unittest.TestCase):
         client = _client(fake)
         store = CursorStore(self.bucket)
         kwargs = {"allow_tables": ["incident"], "incremental": True, "cursor_store": store, "profile": "p"}
-        client.collect_table(self.bucket, "incident", **kwargs)
+        client.collect_table_report(self.bucket, "incident", **kwargs)
         cursor = next(iter(store.load().values()))
         self.assertEqual(cursor.watermark_updated_at, "2026-03-01T10:00:03Z")
 
         fake.tables["incident"].append(make_incident(9, "2026-03-01 11:00:00"))
         fake.queries.clear()
-        stored = client.collect_table(self.bucket, "incident", **kwargs)
+        stored = client.collect_table_report(self.bucket, "incident", **kwargs).stored
         self.assertIn("sys_updated_on>=2026-03-01 09:55:03", fake.queries[0], "watermark minus the 300 s overlap")
         self.assertEqual(sorted(s.created for s in stored), [False, False, False, True][-len(stored) :])
         self.assertEqual(sum(1 for s in stored if s.created), 1)
@@ -218,7 +218,7 @@ class ServiceNowCollectTests(unittest.TestCase):
         store = CursorStore(self.bucket)
         seen: set[str] = set()
         for _ in range(10):
-            stored = client.collect_table(
+            stored = client.collect_table_report(
                 self.bucket,
                 "incident",
                 allow_tables=["incident"],
@@ -227,7 +227,7 @@ class ServiceNowCollectTests(unittest.TestCase):
                 profile="p",
                 limit=3,
                 page_size=10,
-            )
+            ).stored
             seen.update(s.receipt["origin"]["upstream_id"] for s in stored)
             if len(seen) == 7:
                 break
@@ -238,7 +238,7 @@ class ServiceNowCollectTests(unittest.TestCase):
         fake = FakeServiceNow({"incident": rows})
         fake.omit_total = True
         store = CursorStore(self.bucket)
-        stored = _client(fake).collect_table(
+        stored = _client(fake).collect_table_report(
             self.bucket,
             "incident",
             allow_tables=["incident"],
@@ -246,7 +246,7 @@ class ServiceNowCollectTests(unittest.TestCase):
             cursor_store=store,
             profile="p",
             limit=2,
-        )
+        ).stored
         self.assertEqual(len(stored), 2)
         self.assertEqual({s.receipt["scan_completeness"] for s in stored}, {"partial"})
         self.assertIsNone(next(iter(store.load().values())).watermark_updated_at)
@@ -260,14 +260,14 @@ class ServiceNowCollectTests(unittest.TestCase):
         with self.assertRaisesRegex(ServiceNowError, "not visible within the configured incident scope"):
             client.get_record("incident", sid(2), query="priority<=2")
         with self.assertRaisesRegex(ServiceNowError, "not visible"):
-            client.collect_table(
+            client.collect_table_report(
                 self.bucket, "incident", sys_ids=[sid(2)], query="priority<=2", allow_tables=["incident"]
             )
         self.assertEqual(client.get_record("incident", sid(2))["sys_id"], sid(2))
 
     def test_kb_article_records_version_and_clean_markdown(self) -> None:
         fake = FakeServiceNow({"kb_knowledge": [make_kb(1, "2026-03-01 10:00:00", version="2.1")]})
-        stored = _client(fake).collect_table(self.bucket, "kb_knowledge", allow_tables=["kb_knowledge"])
+        stored = _client(fake).collect_table_report(self.bucket, "kb_knowledge", allow_tables=["kb_knowledge"]).stored
         receipt = stored[0].receipt
         self.assertEqual(receipt["metadata"]["kb_version"], "2.1")
         self.assertEqual(receipt["metadata"]["workflow_state"], "published")
@@ -288,8 +288,8 @@ class ServiceNowCollectTests(unittest.TestCase):
             }
         )
         client = _client(fake)
-        client.collect_table(self.bucket, "kb_knowledge", allow_tables=["kb_knowledge", "incident"])
-        client.collect_table(self.bucket, "incident", allow_tables=["kb_knowledge", "incident"])
+        client.collect_table_report(self.bucket, "kb_knowledge", allow_tables=["kb_knowledge", "incident"])
+        client.collect_table_report(self.bucket, "incident", allow_tables=["kb_knowledge", "incident"])
         drop = self.root / "drop"
         result = export_librarian_drop(self.bucket, drop)
         self.assertEqual(result["exported_submissions"], 1)
@@ -304,10 +304,11 @@ class ServiceNowCollectTests(unittest.TestCase):
     def test_collect_by_sys_id_uses_direct_get_and_honors_the_allowlist(self) -> None:
         fake = FakeServiceNow({"incident": [make_incident(1, "2026-03-01 10:00:00")]})
         client = _client(fake)
-        stored = client.collect_table(self.bucket, "incident", sys_ids=[sid(1)], allow_tables=["incident"])
+        report = client.collect_table_report(self.bucket, "incident", sys_ids=[sid(1)], allow_tables=["incident"])
+        stored = report.stored
         self.assertEqual(len(stored), 1)
         with self.assertRaisesRegex(ServiceNowError, "not in allowed"):
-            client.collect_table(self.bucket, "incident", sys_ids=[sid(1)], allow_tables=["kb_knowledge"])
+            client.collect_table_report(self.bucket, "incident", sys_ids=[sid(1)], allow_tables=["kb_knowledge"])
 
     def test_client_has_no_write_methods_and_requires_credentials(self) -> None:
         with self.assertRaisesRegex(ServiceNowError, "credentials"):
