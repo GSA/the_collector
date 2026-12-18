@@ -127,6 +127,12 @@ DOCBANK_DEFAULT_POLICY_MODE = "refuse"
 DOCBANK_HOLD_REASONS = frozenset(
     f"{owner}-{field}" for owner in ("profile", "target") for field in ("source-scope", "cui", "markings")
 )
+# Adoption of a legacy publisher's checkpoint (docs/docbank-legacy-adoption.md). The legacy checkpoint is a read-only
+# SQLite file with one `published` row per file the old publisher placed in the vault.
+DOCBANK_LEGACY_TABLE = "published"
+DOCBANK_LEGACY_COLUMNS = ("target_uid", "receipt_id", "origin", "sha256", "node_id", "version_id", "fact_id")
+DOCBANK_LEGACY_ADOPTION_SCHEMA = "collector.docbank-legacy-adoption/v1"
+DOCBANK_LEGACY_ADOPTION_DIRNAME = "docbank-legacy"
 DOCBANK_API_PREFIX = "/api/v1"
 DOCBANK_PROVENANCE_HEADER = "X-Docbank-Provenance"
 DOCBANK_BLOB_HASH_HEADER = "X-Docbank-Blob-Hash"

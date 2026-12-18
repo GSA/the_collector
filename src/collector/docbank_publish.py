@@ -373,6 +373,23 @@ def fact_parts(description: str) -> tuple[str, str]:
     return receipt_id, tag
 
 
+def linear_chain(mine: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+    """Order facts oldest first by their `supersedes` links; None unless they form exactly one linear chain."""
+    by_identity = {f["identity"]: f for f in mine}
+    roots = [f for f in mine if f.get("supersedes") not in by_identity]
+    successors: dict[str, list[dict[str, Any]]] = {}
+    for fact in mine:
+        successors.setdefault(fact.get("supersedes") or "", []).append(fact)
+    if not mine:
+        return []
+    if len(roots) != 1 or any(len(v) > 1 for v in successors.values()):
+        return None
+    chain = [roots[0]]
+    while (following := successors.get(chain[-1]["identity"])) is not None:
+        chain.append(following[0])
+    return chain if len(chain) == len(mine) else None
+
+
 def _pick(versions: list[dict[str, Any]]) -> dict[str, Any]:
     return sorted(versions, key=lambda v: (v["active"], v["observed_at"]))[-1]
 
@@ -604,19 +621,7 @@ class _Publisher:
             for f in facts
             if f["source_kind"] == DOCBANK_SOURCE_KIND and fact_parts(f["source_description"])[1] == tag
         ]
-        by_identity = {f["identity"]: f for f in mine}
-        roots = [f for f in mine if f.get("supersedes") not in by_identity]
-        successors: dict[str, list[dict[str, Any]]] = {}
-        for fact in mine:
-            successors.setdefault(fact.get("supersedes") or "", []).append(fact)
-        if not mine:
-            return []
-        if len(roots) != 1 or any(len(v) > 1 for v in successors.values()):
-            return None
-        chain = [roots[0]]
-        while (following := successors.get(chain[-1]["identity"])) is not None:
-            chain.append(following[0])
-        return chain if len(chain) == len(mine) else None
+        return linear_chain(mine)
 
     def _lineage_node(self, spec: FileSpec, lineage: list[tuple[int, str]]) -> int | None | str:
         """The node holding this file's versions: recorded, found by any of its receipts' facts, or None if absent."""
