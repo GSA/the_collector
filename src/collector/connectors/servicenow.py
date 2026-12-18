@@ -63,7 +63,14 @@ from collector.cursors import (
     normalize_watermark_iso,
     preflight_upstream_version,
 )
-from collector.handling import detect_handling, guess_mime, html_to_text, sanitize_filename
+from collector.handling import (
+    DEFAULT_FLOOR,
+    HandlingFloor,
+    detect_handling,
+    guess_mime,
+    html_to_text,
+    sanitize_filename,
+)
 from collector.instance import assert_servicenow_table_allowed
 from collector.versions import VersionError, servicenow_upstream_version
 
@@ -868,9 +875,7 @@ class ServiceNowClient:
         sys_ids: Iterable[str] = (),
         limit: int | None = None,
         page_size: int = SERVICENOW_DEFAULT_PAGE_SIZE,
-        explicit_cui: bool = False,
-        explicit_markings: Iterable[str] = (),
-        source_scope: str = "restricted",
+        floor: HandlingFloor = DEFAULT_FLOOR,
         allow_tables: Sequence[str] | None = None,
         include_drafts: bool = False,
         incremental: bool = False,
@@ -886,7 +891,6 @@ class ServiceNowClient:
         children = requested_children if table in SERVICENOW_TICKET_TABLES else ()
         classes = validate_cmdb_classes(cmdb_classes) if table in SERVICENOW_CMDB_TABLES else ()
         wanted = dedupe_nonempty_ids(sys_ids)
-        markings = list(explicit_markings)
         use_incremental = bool(incremental and not full_rescan and not wanted)
         store = cursor_store or CursorStore(bucket)
         scope_query = self._scope(table, query, include_drafts, classes)
@@ -903,9 +907,7 @@ class ServiceNowClient:
                 instance=self.base_url,
                 upstream_id=f"{table}/{_scalar(row['sys_id'])}",
                 upstream_version=servicenow_upstream_version_for(row),
-                explicit_cui=explicit_cui,
-                explicit_markings=markings,
-                source_scope=source_scope,
+                floor=floor,
             )
 
         prior = store.get_cursor(SERVICENOW_CONNECTOR, scope_key, profile=profile) if use_incremental else None
@@ -942,9 +944,7 @@ class ServiceNowClient:
                     row,
                     envelope=envelope,
                     completeness=completeness,
-                    explicit_cui=explicit_cui,
-                    explicit_markings=markings,
-                    source_scope=source_scope,
+                    floor=floor,
                     child_tables=children,
                     page_size=page_size,
                 )
@@ -1023,9 +1023,7 @@ class ServiceNowClient:
         *,
         stem: str,
         journal_text: str,
-        explicit_cui: bool,
-        explicit_markings: list[str],
-        source_scope: str,
+        floor: HandlingFloor,
     ) -> tuple[list[RenditionInput], dict[str, Any]]:
         renditions = [
             RenditionInput(
@@ -1043,9 +1041,7 @@ class ServiceNowClient:
             handling = detect_handling(
                 markdown,
                 mime="text/markdown",
-                explicit_cui=explicit_cui,
-                explicit_markings=explicit_markings,
-                source_scope=source_scope,
+                floor=floor,
             )
             return renditions, handling
 
@@ -1055,9 +1051,7 @@ class ServiceNowClient:
         handling = detect_handling(
             prose.encode("utf-8"),
             mime="text/plain",
-            explicit_cui=explicit_cui,
-            explicit_markings=explicit_markings,
-            source_scope=source_scope,
+            floor=floor,
         )
         return renditions, handling
 
@@ -1069,9 +1063,7 @@ class ServiceNowClient:
         *,
         envelope: Mapping[str, Any],
         completeness: str,
-        explicit_cui: bool,
-        explicit_markings: list[str],
-        source_scope: str,
+        floor: HandlingFloor,
         child_tables: Sequence[str] = (),
         page_size: int = SERVICENOW_DEFAULT_PAGE_SIZE,
     ) -> StoredReceipt:
@@ -1095,9 +1087,7 @@ class ServiceNowClient:
             normalized,
             stem=stem,
             journal_text=journal_text,
-            explicit_cui=explicit_cui,
-            explicit_markings=explicit_markings,
-            source_scope=source_scope,
+            floor=floor,
         )
         metadata: dict[str, Any] = {
             "table": table,

@@ -27,7 +27,7 @@ from collector.diff import (
     normalize_storage_xhtml,
     validate_diff,
 )
-from collector.handling import detect_handling
+from collector.handling import HandlingFloor, detect_handling
 
 DIFF_SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schemas" / "collector-diff-v1.schema.json"
 
@@ -213,8 +213,7 @@ class SourceAwareDiffClassificationTests(unittest.TestCase):
         handling = detect_handling(
             md_bytes,
             mime="text/markdown",
-            explicit_cui=explicit_cui,
-            explicit_markings=explicit_markings or (),
+            floor=HandlingFloor("restricted", explicit_cui, tuple(explicit_markings or ())),
         )
         updated = str(fields.get("updated") or "").strip() or None
         return self.bucket.record(
@@ -261,7 +260,7 @@ class SourceAwareDiffClassificationTests(unittest.TestCase):
                 mime="application/xhtml+xml",
             ),
         ]
-        handling = detect_handling(md_bytes, mime="text/markdown", explicit_cui=explicit_cui)
+        handling = detect_handling(md_bytes, mime="text/markdown", floor=HandlingFloor("restricted", explicit_cui))
         return self.bucket.record(
             connector="confluence",
             origin_kind="declared-remote",
@@ -640,8 +639,7 @@ class SourceAwareDiffClassificationTests(unittest.TestCase):
             handling=detect_handling(
                 b"%PDF-1.4 binary payload v3 modified",
                 mime="application/pdf",
-                explicit_cui=True,
-                explicit_markings=["CUI//SP-PRVCY"],
+                floor=HandlingFloor("restricted", True, ("CUI//SP-PRVCY",)),
             ),
         ).receipt
         d_cui = classify_receipt_diff(pdf_v3_new_bytes, pdf_v4_cui, bucket=self.bucket)

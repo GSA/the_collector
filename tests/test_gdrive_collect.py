@@ -20,8 +20,9 @@ from collector.cli import run
 from collector.connectors.gdrive import DriveClient
 from collector.connectors.gdrive_collect import DriveCollectError, collect_gdrive, validate_collect_roots
 from collector.export import export_cohort_inbox, export_librarian_drop
+from collector.handling import HandlingFloor
 
-HANDLING = {"cui": False, "markings": [], "source_scope": "internal"}
+HANDLING = HandlingFloor("internal", False, ())
 PDF = b"%PDF-1.4 synthetic plan"
 MD5 = hashlib.md5(PDF, usedforsecurity=False).hexdigest()
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -63,7 +64,7 @@ class CollectBase(unittest.TestCase):
         self.api.files["rootid"] = meta("rootid", "My Drive", mimeType=FOLDER)
 
     def collect(self, **kw: Any) -> dict[str, Any]:
-        params: dict[str, Any] = {"roots": ["proj-f"], "handling": HANDLING}
+        params: dict[str, Any] = {"roots": ["proj-f"], "floor": HANDLING}
         params.update(kw)
         return collect_gdrive(self.bucket, self.client, **params)
 
@@ -231,7 +232,7 @@ class CollectTests(CollectBase):
         self.assertEqual(reasons["form-1"], "unsupported-native-type")
 
     def test_explicit_handling_floor_is_recorded(self) -> None:
-        self.collect(handling={"cui": True, "markings": ["CUI//SP-PRVCY"], "source_scope": "restricted"})
+        self.collect(floor=HandlingFloor("restricted", True, ("CUI//SP-PRVCY",)))
         got = self.receipt("file-1")["handling"]
         self.assertTrue(got["cui"])
         self.assertIn("CUI//SP-PRVCY", got["markings"])
@@ -274,7 +275,7 @@ class TokenFailureTests(CollectBase):
             client.get_file("any-id")
         with self.assertRaises(DriveError):
             client.download("any-id")
-        report = collect_gdrive(self.bucket, client, roots=["rootid"], allowed_roots=None, handling=HANDLING)
+        report = collect_gdrive(self.bucket, client, roots=["rootid"], allowed_roots=None, floor=HANDLING)
         self.assertNotEqual(report["scan_completeness"], "complete")
         self.assertTrue(any("token refresh failed" in e for e in report["errors"]), report["errors"])
         self.assertEqual(list(self.bucket.iter_receipts(connector="gdrive", latest_only=True)), [])

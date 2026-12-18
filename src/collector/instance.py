@@ -45,6 +45,7 @@ from collector.constants import (
     SOURCE_SCOPE_RANK,
     SOURCE_SCOPES,
 )
+from collector.handling import HandlingFloor
 from collector.orderby import mask_quoted_literals, split_order_by
 
 _ORDER_BY_SPLIT_RE = re.compile(r"\bORDER\s+BY\b", re.IGNORECASE)
@@ -67,20 +68,6 @@ _CONF_EQ_SPACE_RE = re.compile(
     re.IGNORECASE,
 )
 _CONF_IN_SPACE_RE = re.compile(r"\bspace\s+(?:not\s+)?in\s*\(([^)]+)\)", re.IGNORECASE)
-
-
-@dataclass(frozen=True)
-class HandlingFloor:
-    source_scope: str
-    cui: bool
-    markings: tuple[str, ...]
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "source_scope": self.source_scope,
-            "cui": self.cui,
-            "markings": list(self.markings),
-        }
 
 
 @dataclass(frozen=True)
@@ -521,12 +508,13 @@ def merge_handling_floor(
     explicit_cui: bool = False,
     explicit_markings: Iterable[str] = (),
     source_scope: str | None = None,
-) -> tuple[bool, list[str], str]:
+) -> HandlingFloor:
+    """Profile floor merged with explicit flags, only ever toward stricter handling (restricted without a profile)."""
     if source_scope is not None and source_scope not in SOURCE_SCOPES:
         raise ConfigError(f"Unsupported source_scope: {source_scope!r}")
     if profile is None:
         deduped = list(dict.fromkeys(m.strip() for m in explicit_markings if m.strip()))
-        return bool(explicit_cui), deduped, (source_scope or "restricted")
+        return HandlingFloor(source_scope or "restricted", bool(explicit_cui), tuple(deduped))
 
     floor = profile.handling
     cui = bool(floor.cui or explicit_cui)
@@ -543,7 +531,7 @@ def merge_handling_floor(
             if SOURCE_SCOPE_RANK[floor.source_scope] >= SOURCE_SCOPE_RANK[source_scope]
             else source_scope
         )
-    return cui, merged_markings, effective_scope
+    return HandlingFloor(effective_scope, cui, tuple(merged_markings))
 
 
 def _optional_section(spec: Mapping[str, Any], key: str, profile_name: str) -> dict[str, Any]:

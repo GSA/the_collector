@@ -33,7 +33,7 @@ from collector.constants import (
     GDRIVE_TEXT_EXPORTS,
 )
 from collector.cursors import preflight_upstream_version
-from collector.handling import detect_handling, guess_mime, sanitize_filename
+from collector.handling import HandlingFloor, detect_handling, guess_mime, sanitize_filename
 from collector.versions import VersionError, gdrive_binary_upstream_version, gdrive_native_upstream_version
 
 _LOST_STATUSES = {403, 404}
@@ -112,14 +112,12 @@ class _Collector:
         bucket: CollectorBucket,
         client: DriveClient,
         *,
-        handling: Mapping[str, Any],
+        floor: HandlingFloor,
         limit: int,
     ) -> None:
         self.bucket = bucket
         self.client = client
-        self.cui = bool(handling["cui"])
-        self.markings = list(handling["markings"])
-        self.source_scope = str(handling["source_scope"])
+        self.floor = floor
         self.limit = limit
         self.created: list[str] = []
         self.unchanged: list[str] = []
@@ -188,9 +186,7 @@ class _Collector:
             instance=GDRIVE_INSTANCE,
             upstream_id=str(meta["id"]),
             upstream_version=upstream_version,
-            explicit_cui=self.cui,
-            explicit_markings=self.markings,
-            source_scope=self.source_scope,
+            floor=self.floor,
         )
 
     def _record(
@@ -210,9 +206,7 @@ class _Collector:
         handling = detect_handling(
             handling_bytes,
             mime=handling_mime,
-            explicit_cui=self.cui,
-            explicit_markings=self.markings,
-            source_scope=self.source_scope,
+            floor=self.floor,
         )
         if errors:
             metadata["errors"] = errors
@@ -333,13 +327,13 @@ def collect_gdrive(
     *,
     roots: Iterable[str],
     allowed_roots: Sequence[str] | None = None,
-    handling: Mapping[str, Any],
+    floor: HandlingFloor,
     limit: int = GDRIVE_DEFAULT_COLLECT_LIMIT,
 ) -> dict[str, Any]:
     """Collect every non-trashed file under each root folder or shared drive into the bucket."""
     root_ids = validate_collect_roots(roots, allowed=allowed_roots)
     bucket.initialize()
-    state = _Collector(bucket, client, handling=handling, limit=limit)
+    state = _Collector(bucket, client, floor=floor, limit=limit)
     reports: list[dict[str, Any]] = []
     for root in root_ids:
         try:

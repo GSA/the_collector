@@ -29,10 +29,11 @@ from collector.bucket import (
     write_private_bytes,
 )
 from collector.changes import load_consumer_state, read_all_changes, validate_consumer_name
-from collector.constants import APP_SLUG, BATCH_MANIFEST_FILENAME, BATCH_SCHEMA, SOURCE_SCOPE_RANK
+from collector.constants import APP_SLUG, BATCH_MANIFEST_FILENAME, BATCH_SCHEMA
 from collector.cursors import normalize_watermark_iso
 from collector.export import _prepare_export_dir
-from collector.instance import HandlingFloor, ProfileConfig
+from collector.handling import HandlingFloor
+from collector.instance import ProfileConfig
 
 BATCH_BLOBS_DIRNAME = "blobs"
 _ISO_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
@@ -63,23 +64,13 @@ def upstream_effective_at(origin: Mapping[str, Any], upstream_version: str | Non
 
 def floor_violations(floor: HandlingFloor, handling: Mapping[str, Any], *, owner: str = "profile") -> list[str]:
     """Return why `handling` is stronger than `floor` (empty when within it). `owner` names the floor in messages."""
-    problems: list[str] = []
-    if SOURCE_SCOPE_RANK[handling["source_scope"]] > SOURCE_SCOPE_RANK[floor.source_scope]:
-        problems.append(
-            f"source_scope {handling['source_scope']!r} is stronger than the {owner}'s declared {floor.source_scope!r}"
-        )
-    if handling["cui"] and not floor.cui:
-        problems.append(f"CUI handling is stronger than the {owner}'s non-CUI declaration")
-    extra = sorted(set(handling["markings"]) - set(floor.markings))
-    if extra:
-        problems.append(f"markings not covered by the {owner} floor: {', '.join(extra)}")
-    return problems
-
-
-def _assert_within_floor(floor: HandlingFloor, handling: Mapping[str, Any], *, receipt_id: str) -> None:
-    problems = floor_violations(floor, handling)
-    if problems:
-        raise BatchError(f"{receipt_id}: {problems[0]}")
+    declared = f"the {owner}'s declared {floor.source_scope!r}"
+    messages = {
+        "source_scope": lambda v: f"source_scope {v.detail!r} is stronger than {declared}",
+        "cui": lambda v: f"CUI handling is stronger than the {owner}'s non-CUI declaration",
+        "markings": lambda v: f"markings not covered by the {owner} floor: {', '.join(v.detail)}",
+    }
+    return [messages[v.kind](v) for v in floor.violations(handling)]
 
 
 def assert_bucket_matches_profile(bucket: CollectorBucket, profile: ProfileConfig) -> None:
@@ -252,7 +243,8 @@ def _export_evidence_batch_locked(
             continue
         receipt = bucket.get_receipt(ev["receipt_id"])
         _assert_event_matches_receipt(ev, receipt)
-        _assert_within_floor(profile.handling, receipt["handling"], receipt_id=receipt["receipt_id"])
+        if problems := floor_violations(profile.handling, receipt["handling"]):
+            raise BatchError(f"{receipt['receipt_id']}: {problems[0]}")
         files, refs = _receipt_files(receipt)
         for ref in refs:
             refs_to_verify[(ref["sha256"], ref["byte_length"])] = ref
