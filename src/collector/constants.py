@@ -141,7 +141,9 @@ ENV_DOCBANK_URL = ("COLLECTOR_DOCBANK_URL",)
 ENV_DOCBANK_API_KEY_FILE = ("COLLECTOR_DOCBANK_API_KEY_FILE",)
 
 PROFILES_LOCAL_RELATIVE = "config/profiles.local.json"
+# Optional per-instance override; the packaged template below is the fallback shipped in the wheel.
 PROFILES_EXAMPLE_RELATIVE = "config/profiles.example.json"
+PROFILES_TEMPLATE_RESOURCE = "data/profiles.example.json"
 # Gitignored by the existing `config/*.local.json` rule; one registry per profile.
 # Published self-description inside the bucket (read by parents; never carries credentials or bytes).
 PUBLISHED_MANIFEST_RELATIVE = "index/manifest.json"

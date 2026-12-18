@@ -24,10 +24,11 @@ from collector.config import primary_config_dir, write_private_env_file
 from collector.connectors import (
     ConnectorError,
     HttpOpener,
+    IncrementalRun,
     dedupe_nonempty_ids,
-    finalize_scan_result,
     http_get_json,
     iter_local_source_files,
+    record_remote_receipt,
     select_unretained,
 )
 from collector.constants import (
@@ -39,7 +40,15 @@ from collector.constants import (
     MAIL_ENV_FILENAMES,
 )
 from collector.cursors import CursorStore, build_scope_key, preflight_upstream_version
-from collector.handling import detect_handling, guess_mime, html_to_text, sanitize_filename, sha256_hex
+from collector.handling import (
+    DEFAULT_FLOOR,
+    HandlingFloor,
+    detect_handling,
+    guess_mime,
+    html_to_text,
+    sanitize_filename,
+    sha256_hex,
+)
 
 WEBAPP_URL_RE = re.compile(r"^https://script\.google\.com/.+/exec$")
 
@@ -187,9 +196,7 @@ class GmailWebAppClient:
         page_size: int,
         instance: str | None,
         include_attachments: bool,
-        explicit_cui: bool,
-        explicit_markings: list[str],
-        source_scope: str,
+        floor: HandlingFloor,
         seen_ids: set[str],
     ) -> tuple[list[str], dict[str, StoredReceipt]]:
         """Paginate Gmail search until `max_results` unretained messages are found or pages end."""
@@ -208,9 +215,7 @@ class GmailWebAppClient:
                 upstream_id=str(item["id"]),
                 allow_unversioned_immutable=True,
                 require_attachments_collected=include_attachments,
-                explicit_cui=explicit_cui,
-                explicit_markings=explicit_markings,
-                source_scope=source_scope,
+                floor=floor,
             )
             if hit is None:
                 return None
@@ -251,9 +256,7 @@ class GmailWebAppClient:
         use_incremental: bool,
         instance: str | None,
         include_attachments: bool,
-        explicit_cui: bool,
-        markings_list: list[str],
-        source_scope: str,
+        floor: HandlingFloor,
     ) -> tuple[list[str], set[str], dict[str, StoredReceipt]]:
         target_ids = list(base_ids)
         query_ids: set[str] = set()
@@ -268,9 +271,7 @@ class GmailWebAppClient:
                 page_size=search_page_size,
                 instance=instance,
                 include_attachments=include_attachments,
-                explicit_cui=explicit_cui,
-                explicit_markings=markings_list,
-                source_scope=source_scope,
+                floor=floor,
                 seen_ids=set(target_ids),
             )
             for mid in disc_ids:
@@ -344,9 +345,7 @@ class GmailWebAppClient:
         raw_sha256: str,
         instance: str | None,
         include_attachments: bool,
-        explicit_cui: bool,
-        markings_list: list[str],
-        source_scope: str,
+        floor: HandlingFloor,
     ) -> tuple[StoredReceipt | None, StoredReceipt | None]:
         exp_atts = (
             [str(a.get("att") or f"att-{idx}") for idx, a in enumerate(msg.get("attachments") or [], start=1)]
@@ -364,9 +363,7 @@ class GmailWebAppClient:
             expected_artifact_sha256=raw_sha256,
             expected_attachment_ids=exp_atts,
             require_attachments_collected=include_attachments,
-            explicit_cui=explicit_cui,
-            explicit_markings=markings_list,
-            source_scope=source_scope,
+            floor=floor,
         )
         if exact_hit is not None:
             return exact_hit, None
@@ -394,9 +391,7 @@ class GmailWebAppClient:
         instance: str | None,
         include_attachments: bool,
         prior_complete: StoredReceipt | None,
-        explicit_cui: bool,
-        markings_list: list[str],
-        source_scope: str,
+        floor: HandlingFloor,
     ) -> StoredReceipt:
         md_bytes = message_to_markdown(msg).encode("utf-8")
         attachments, errors = (
@@ -409,26 +404,10 @@ class GmailWebAppClient:
             if include_attachments
             else ([], [])
         )
-        handling = detect_handling(
-            md_bytes,
-            mime="text/markdown",
-            explicit_cui=explicit_cui,
-            explicit_markings=markings_list,
-            source_scope=source_scope,
-        )
-        completeness, metadata = finalize_scan_result(
-            {
-                "message_id": mid,
-                "thread_id": str(msg.get("thread") or ""),
-                "subject": str(msg.get("subject") or ""),
-            },
-            include_attachments=include_attachments,
-            errors=errors,
-        )
         safe_mid = sanitize_filename(mid)
-        return bucket.record(
+        return record_remote_receipt(
+            bucket,
             connector=GMAIL_CONNECTOR,
-            origin_kind="declared-remote",
             system="gmail",
             instance=instance,
             upstream_id=mid,
@@ -436,7 +415,13 @@ class GmailWebAppClient:
             locator=f"https://mail.google.com/mail/u/0/#inbox/{mid}",
             artifact_bytes=raw_json,
             artifact_filename=f"gmail-{safe_mid}.json",
-            artifact_mime="application/json",
+            markdown_bytes=md_bytes,
+            floor=floor,
+            base_metadata={
+                "message_id": mid,
+                "thread_id": str(msg.get("thread") or ""),
+                "subject": str(msg.get("subject") or ""),
+            },
             renditions=[
                 RenditionInput(
                     role="markdown",
@@ -446,9 +431,8 @@ class GmailWebAppClient:
                 )
             ],
             attachments=attachments,
-            handling=handling,
-            metadata=metadata,
-            scan_completeness=completeness,
+            include_attachments=include_attachments,
+            errors=errors,
         )
 
     def collect_messages(
@@ -461,9 +445,7 @@ class GmailWebAppClient:
         search_page_size: int = 100,
         mailbox_instance: str | None = None,
         include_attachments: bool = True,
-        explicit_cui: bool = False,
-        explicit_markings: Iterable[str] = (),
-        source_scope: str = "restricted",
+        floor: HandlingFloor = DEFAULT_FLOOR,
         incremental: bool = False,
         full_rescan: bool = False,
         overlap_seconds: int = DEFAULT_OVERLAP_SECONDS,
@@ -471,18 +453,23 @@ class GmailWebAppClient:
         cursor_store: CursorStore | None = None,
     ) -> list[StoredReceipt]:
         mid_list = dedupe_nonempty_ids(message_ids)
-        markings_list = list(explicit_markings)
-        use_incremental = bool(incremental and not full_rescan)
-        use_preflight = not full_rescan
-        store = cursor_store or CursorStore(bucket)
         has_work = bool(mid_list or (query and max_results > 0))
         instance = self._resolve_mailbox_instance(mailbox_instance, has_work=has_work)
-        scope_key = build_scope_key(
-            "gmail",
-            instance=instance or self.webapp_url,
-            query=query,
-            message_ids=mid_list,
-            include_attachments=include_attachments,
+        run = IncrementalRun.start(
+            bucket,
+            GMAIL_CONNECTOR,
+            build_scope_key(
+                "gmail",
+                instance=instance or self.webapp_url,
+                query=query,
+                message_ids=mid_list,
+                include_attachments=include_attachments,
+            ),
+            incremental=incremental,
+            full_rescan=full_rescan,
+            profile=profile,
+            overlap_seconds=overlap_seconds,
+            cursor_store=cursor_store,
         )
         target_ids, query_ids, preflight_hits = self._discover_message_targets(
             bucket,
@@ -490,37 +477,31 @@ class GmailWebAppClient:
             query=query,
             max_results=max_results,
             search_page_size=search_page_size,
-            use_incremental=use_incremental,
+            use_incremental=run.incremental,
             instance=instance,
             include_attachments=include_attachments,
-            explicit_cui=explicit_cui,
-            markings_list=markings_list,
-            source_scope=source_scope,
+            floor=floor,
         )
 
-        stored: list[StoredReceipt] = []
-        observed_versions: list[str | None] = []
-        skipped_count = 0
         latest_history_id: str | None = None
         for mid in target_ids:
-            if use_incremental and mid in preflight_hits:
+            if run.incremental and mid in preflight_hits:
                 hit = preflight_hits[mid]
-                stored.append(hit)
+                run.reuse(hit)
                 if mid in query_ids:
-                    observed_versions.append(hit.receipt["origin"].get("upstream_version"))
-                skipped_count += 1
+                    run.observe(hit.receipt["origin"].get("upstream_version"))
                 continue
 
             msg = self.get_message(mid)
             internal_date = str(msg.get("internalDate") or "").strip() or None
             if mid in query_ids:
-                observed_versions.append(internal_date)
+                run.observe(internal_date)
             if msg_history_id := (str(msg.get("historyId") or "").strip() or None):
                 latest_history_id = msg_history_id
 
             raw_json = canonical_json_bytes(msg)
             prior_complete: StoredReceipt | None = None
-            if use_preflight:
+            if run.preflight:
                 exact_hit, prior_complete = self._preflight_gmail_message(
                     bucket,
                     mid=mid,
@@ -529,16 +510,13 @@ class GmailWebAppClient:
                     raw_sha256=sha256_hex(raw_json),
                     instance=instance,
                     include_attachments=include_attachments,
-                    explicit_cui=explicit_cui,
-                    markings_list=markings_list,
-                    source_scope=source_scope,
+                    floor=floor,
                 )
                 if exact_hit is not None:
-                    stored.append(exact_hit)
-                    skipped_count += 1
+                    run.reuse(exact_hit)
                     continue
 
-            stored.append(
+            run.record(
                 self._record_gmail_message(
                     bucket,
                     mid=mid,
@@ -548,26 +526,16 @@ class GmailWebAppClient:
                     instance=instance,
                     include_attachments=include_attachments,
                     prior_complete=prior_complete,
-                    explicit_cui=explicit_cui,
-                    markings_list=markings_list,
-                    source_scope=source_scope,
+                    floor=floor,
                 )
             )
 
-        if use_incremental and has_work:
-            store.commit_batch(
-                "gmail",
-                scope_key,
-                profile=profile,
-                observed_versions=observed_versions,
-                stored_receipts=stored,
-                skipped_count=skipped_count,
-                overlap_seconds=overlap_seconds,
-                history_id=latest_history_id,
-                seen_ids=target_ids,
-                metadata={"instance": instance} if instance else None,
-            )
-        return stored
+        return run.commit(
+            has_work=has_work,
+            history_id=latest_history_id,
+            seen_ids=target_ids,
+            metadata={"instance": instance} if instance else None,
+        )
 
 
 def parse_eml_bytes(raw_bytes: bytes, *, default_id: str = "message") -> tuple[dict[str, Any], list[AttachmentInput]]:
@@ -636,9 +604,7 @@ def collect_local_eml(
     *,
     system: str = "email-inbox",
     include_attachments: bool = True,
-    explicit_cui: bool = False,
-    explicit_markings: Iterable[str] = (),
-    source_scope: str = "restricted",
+    floor: HandlingFloor = DEFAULT_FLOOR,
 ) -> list[StoredReceipt]:
     """Ingest a single .eml file or directory of .eml files with extracted attachments."""
     root_dir, eml_files = iter_local_source_files(
@@ -656,9 +622,7 @@ def collect_local_eml(
         handling = detect_handling(
             md_bytes,
             mime="text/markdown",
-            explicit_cui=explicit_cui,
-            explicit_markings=explicit_markings,
-            source_scope=source_scope,
+            floor=floor,
         )
         safe_stem = sanitize_filename(eml_file.stem, fallback="message")
         stored.append(

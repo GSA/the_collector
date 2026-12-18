@@ -19,6 +19,7 @@ from collector.bucket import CollectorBucket
 from collector.cli import run
 from collector.config import ConfigError
 from collector.connectors.atlassian import AtlassianClient, AtlassianError, collect_jira_xml
+from collector.handling import HandlingFloor
 from collector.instance import (
     assert_confluence_space_allowed,
     assert_jira_key_allowed,
@@ -47,7 +48,7 @@ class InstanceAndProfilesTests(unittest.TestCase):
         shutil.copy2(REPO_ROOT / ".gitignore", clone / ".gitignore")
         (clone / "config").mkdir()
         shutil.copy2(
-            REPO_ROOT / "config" / "profiles.example.json",
+            REPO_ROOT / "src" / "collector" / "data" / "profiles.example.json",
             clone / "config" / "profiles.example.json",
         )
         subprocess.run(["git", "-C", str(clone), "add", ".gitignore", "config/profiles.example.json"], check=True)
@@ -107,6 +108,39 @@ class InstanceAndProfilesTests(unittest.TestCase):
             check=True,
         )
         self.assertEqual(status_proc.stdout.strip(), "")
+
+    def test_init_instance_falls_back_to_the_packaged_template_without_a_repo_example(self) -> None:
+        clone = self.root / "bare-instance"
+        clone.mkdir()
+        res = init_instance(instance_root=clone)
+        self.assertEqual(set(res["profiles"]), {"alpha-program", "service-desk"})
+        packaged = (REPO_ROOT / "src" / "collector" / "data" / "profiles.example.json").read_bytes()
+        self.assertEqual(json.loads((clone / "config" / "profiles.local.json").read_bytes()), json.loads(packaged))
+
+    def test_gdrive_profile_errors_keep_their_messages_and_precedence(self) -> None:
+        def parse(gdrive: dict) -> object:
+            handling = {"source_scope": "internal", "cui": False, "markings": []}
+            payload = {
+                "schema": "collector.profiles/v1",
+                "profiles": {"p": {"audience": "a", "handling": handling, "gdrive": gdrive}},
+            }
+            return validate_profiles_payload(payload, instance_root=self.root, enforce_private=False).profiles["p"]
+
+        cases = [
+            ({"collections": ["everything"]}, r"Profile 'p' gdrive.collections must be a list of \['my-drive'"),
+            ({"collections": "my-drive"}, "gdrive.collections must be a list of"),
+            ({"allow_drives": ["bad id!"]}, "Profile 'p' gdrive.allow_drives must be a list of shared-drive IDs"),
+            ({"allow_drives": "x"}, "gdrive.allow_drives must be a list of shared-drive IDs"),
+            ({"collect_roots": [3]}, "Profile 'p' gdrive.collect_roots must be a list of Drive folder or shared-drive"),
+            ({"collections": ["shared-drive"]}, "lists shared-drive but allow_drives is empty"),
+            ({"collections": ["shared-drive"], "collect_roots": ["bad id!"]}, "gdrive.collect_roots must be a list"),
+        ]
+        for gdrive, pattern in cases:
+            with self.subTest(gdrive=gdrive), self.assertRaisesRegex(ConfigError, pattern):
+                parse(gdrive)
+        prof = parse({"collections": ["my-drive", "my-drive"], "allow_drives": [" drive-aaaa1 ", "drive-aaaa1"]})
+        self.assertEqual(prof.gdrive_collections, ("my-drive", "shared-drive"))
+        self.assertEqual(prof.gdrive_allow_drives, ("drive-aaaa1",))
 
     def test_profiles_validation_fails_closed_on_missing_audience_handling_or_overlapping_paths(self) -> None:
         clone = self._init_git_instance_clone()
@@ -215,20 +249,15 @@ class InstanceAndProfilesTests(unittest.TestCase):
         # Handling floor inherits profile's source_scope ("internal") when no CLI override is supplied,
         # and upgrades to stricter scope when an explicit CLI source_scope override is passed.
         sd = resolve_profile("service-desk", instance_root=clone)
-        sd_cui, sd_markings, sd_scope = merge_handling_floor(sd)
-        self.assertFalse(sd_cui)
-        self.assertEqual(sd_markings, [])
-        self.assertEqual(sd_scope, "internal")
+        self.assertEqual(merge_handling_floor(sd), HandlingFloor("internal", False, ()))
 
-        cui, markings, scope = merge_handling_floor(
+        merged = merge_handling_floor(
             alpha,
             explicit_cui=False,
             explicit_markings=["CUI//SP-PRVCY"],
             source_scope="public",
         )
-        self.assertTrue(cui)
-        self.assertEqual(markings, ["CUI//SP-CTI", "CUI//SP-PRVCY"])
-        self.assertEqual(scope, "restricted")
+        self.assertEqual(merged, HandlingFloor("restricted", True, ("CUI//SP-CTI", "CUI//SP-PRVCY")))
 
     def test_atlassian_connectors_enforce_allowlists_and_handling_floor(self) -> None:
         bucket = CollectorBucket(self.root / "bucket")
@@ -295,9 +324,7 @@ class InstanceAndProfilesTests(unittest.TestCase):
             bucket,
             keys=["ALPHA-1"],
             allow_projects=["ALPHA"],
-            explicit_cui=True,
-            explicit_markings=["CUI//SP-CTI"],
-            source_scope="restricted",
+            floor=HandlingFloor("restricted", True, ("CUI//SP-CTI",)),
         )
         self.assertEqual(len(stored_jira), 1)
         self.assertTrue(stored_jira[0].receipt["handling"]["cui"])
@@ -312,8 +339,7 @@ class InstanceAndProfilesTests(unittest.TestCase):
             bucket,
             page_ids=["100"],
             allow_spaces=["ALPHA"],
-            explicit_cui=False,
-            source_scope="internal",
+            floor=HandlingFloor("internal", False, ()),
         )
         self.assertEqual(len(stored_conf), 1)
         self.assertEqual(stored_conf[0].receipt["handling"]["source_scope"], "internal")

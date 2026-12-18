@@ -12,11 +12,12 @@ from collector.constants import (
     GDRIVE_COLLECTION_DRIVE,
     GDRIVE_COLLECTION_USER,
     GDRIVE_COLLECTIONS,
-    GDRIVE_ID_RE,
     GDRIVE_INSTANCE,
     INVENTORY_CURSOR_PREFIX,
 )
 from collector.cursors import CursorStore, ScopeCursor, build_scope_key
+from collector.drive_scope import validate_drive_scope
+from collector.handling import HandlingFloor
 from collector.inventory import InventoryError, InventoryStore, ScanSession, make_item
 
 MAX_PATH_DEPTH = 64
@@ -94,7 +95,7 @@ def _drive_item(
     *,
     collection: str,
     resolver: PathResolver,
-    handling: Mapping[str, Any],
+    floor: HandlingFloor,
     profile: str | None,
     drive_name: str | None,
 ) -> dict[str, Any]:
@@ -124,9 +125,9 @@ def _drive_item(
         trashed=bool(meta.get("trashed")),
         shortcut_target=str(shortcut["targetId"]) if is_shortcut(meta) and shortcut.get("targetId") else None,
         profile=profile,
-        cui=bool(handling["cui"]),
-        markings=handling["markings"],
-        source_scope=handling["source_scope"],
+        cui=floor.cui,
+        markings=floor.markings,
+        source_scope=floor.source_scope,
         join_system="gdrive",
         join_id=str(meta["id"]),
     )
@@ -145,24 +146,17 @@ def validate_gdrive_request(
     collections: Iterable[str], drive_ids: Iterable[str], *, allow_drives: Sequence[str] | None
 ) -> tuple[list[str], list[str]]:
     """Check requested collections and shared-drive IDs; a profile allowlist is enforced fail-closed."""
-    cols = list(dict.fromkeys(collections))
-    for col in cols:
-        if col not in GDRIVE_COLLECTIONS:
-            raise InventoryError(f"Unsupported Drive collection {col!r}; choose from {list(GDRIVE_COLLECTIONS)}")
-    drives = list(dict.fromkeys(d.strip() for d in drive_ids))
-    for drive_id in drives:
-        if not GDRIVE_ID_RE.fullmatch(drive_id):
-            raise InventoryError(f"Invalid shared-drive ID: {drive_id!r}")
-    if allow_drives is not None:
-        if not drives:
-            drives = list(allow_drives)
-        blocked = sorted(set(drives) - set(allow_drives))
-        if blocked:
-            raise InventoryError(f"Shared drive(s) not allowed by this profile: {', '.join(blocked)}")
-    if "shared-drive" in cols and not drives:
-        raise InventoryError("Shared drives need explicit IDs (--drive-id) or a profile gdrive.allow_drives list")
-    if drives and "shared-drive" not in cols:
-        cols.append("shared-drive")
+
+    def error(kind: str, detail: Any) -> InventoryError:
+        if kind == "collection":
+            return InventoryError(f"Unsupported Drive collection {detail!r}; choose from {list(GDRIVE_COLLECTIONS)}")
+        if kind == "drive":
+            return InventoryError(f"Invalid shared-drive ID: {detail!r}")
+        if kind == "blocked":
+            return InventoryError(f"Shared drive(s) not allowed by this profile: {', '.join(detail)}")
+        return InventoryError("Shared drives need explicit IDs (--drive-id) or a profile gdrive.allow_drives list")
+
+    cols, drives = validate_drive_scope(collections, drive_ids, allow_drives=allow_drives, error=error)
     if not cols:
         raise InventoryError("No Drive collection requested; use --collection or a profile gdrive.collections list")
     return cols, drives
@@ -175,7 +169,7 @@ def scan_gdrive(
     collections: Iterable[str],
     drive_ids: Iterable[str] = (),
     allow_drives: Sequence[str] | None = None,
-    handling: Mapping[str, Any],
+    floor: HandlingFloor,
     profile: str | None = None,
     full_rescan: bool = False,
     overlap_seconds: int = DEFAULT_OVERLAP_SECONDS,
@@ -187,32 +181,17 @@ def scan_gdrive(
     cursors = cursor_store or CursorStore(bucket)
     results: list[dict[str, Any]] = []
     for col in cols:
-        if col == "shared-drive":
-            for drive_id in drives:
-                results.append(
-                    _scan_scope(
-                        store,
-                        cursors,
-                        client,
-                        kind=GDRIVE_COLLECTION_DRIVE,
-                        collection=col,
-                        drive_id=drive_id,
-                        handling=handling,
-                        profile=profile,
-                        full_rescan=full_rescan,
-                        overlap_seconds=overlap_seconds,
-                    )
-                )
-        else:
+        # A shared-drive collection scans once per drive; every other collection is one scope without a drive.
+        for drive_id in drives if col == "shared-drive" else (None,):
             results.append(
                 _scan_scope(
                     store,
                     cursors,
                     client,
-                    kind=col,
+                    kind=GDRIVE_COLLECTION_DRIVE if col == "shared-drive" else col,
                     collection=col,
-                    drive_id=None,
-                    handling=handling,
+                    drive_id=drive_id,
+                    floor=floor,
                     profile=profile,
                     full_rescan=full_rescan,
                     overlap_seconds=overlap_seconds,
@@ -233,7 +212,7 @@ def _scan_scope(
     kind: str,
     collection: str,
     drive_id: str | None,
-    handling: Mapping[str, Any],
+    floor: HandlingFloor,
     profile: str | None,
     full_rescan: bool,
     overlap_seconds: int,
@@ -272,7 +251,7 @@ def _scan_scope(
                 drive_id=drive_id,
                 scope=scope,
                 token=prior.page_token,
-                handling=handling,
+                floor=floor,
                 profile=profile,
             )
         except _NeedsFullScan:
@@ -290,7 +269,7 @@ def _scan_scope(
         collection=collection,
         drive_id=drive_id,
         scope=scope,
-        handling=handling,
+        floor=floor,
         profile=profile,
     )
     if summary["scan_completeness"] == "complete" and new_token:
@@ -320,7 +299,7 @@ def _full(
     collection: str,
     drive_id: str | None,
     scope: str,
-    handling: Mapping[str, Any],
+    floor: HandlingFloor,
     profile: str | None,
 ) -> tuple[dict[str, Any], str | None]:
     drive_name: str | None = None
@@ -358,7 +337,7 @@ def _full(
                         meta,
                         collection=collection,
                         resolver=resolver,
-                        handling=handling,
+                        floor=floor,
                         profile=profile,
                         drive_name=drive_name,
                     )
@@ -388,7 +367,7 @@ def _incremental(
     drive_id: str | None,
     scope: str,
     token: str,
-    handling: Mapping[str, Any],
+    floor: HandlingFloor,
     profile: str | None,
 ) -> tuple[dict[str, Any], str | None]:
     drive_name: str | None = None
@@ -425,7 +404,7 @@ def _incremental(
                         meta,
                         collection=collection,
                         resolver=resolver,
-                        handling=handling,
+                        floor=floor,
                         profile=profile,
                         drive_name=drive_name,
                     )

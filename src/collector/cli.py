@@ -90,7 +90,7 @@ from collector.federation import (
     sync_peers,
     validate_peers,
 )
-from collector.instance import HandlingFloor as DeclaredFloor
+from collector.handling import HandlingFloor
 from collector.instance import (
     ProfileConfig,
     init_instance,
@@ -150,26 +150,14 @@ def _print_stored_receipts(
     )
 
 
-def _effective_root(args: argparse.Namespace) -> str | None:
-    return getattr(args, "sub_root", None) or getattr(args, "root", None)
-
-
-def _effective_profiles_config(args: argparse.Namespace) -> str | None:
-    return getattr(args, "sub_profiles_config", None) or getattr(args, "profiles_config", None)
-
-
-def _effective_profile_name(args: argparse.Namespace) -> str | None:
-    return getattr(args, "sub_profile", None) or getattr(args, "profile", None)
-
-
 def _resolve_active_profile(args: argparse.Namespace, *, required: bool = False) -> ProfileConfig | None:
-    explicit = (_effective_profile_name(args) or os.environ.get(ENV_PROFILE, "")).strip()
+    explicit = (args.profile or os.environ.get(ENV_PROFILE, "")).strip()
     if not explicit and not required:
         return None
     return resolve_profile(
         explicit or None,
-        instance_root=_effective_root(args),
-        profiles_config=_effective_profiles_config(args),
+        instance_root=args.root,
+        profiles_config=args.profiles_config,
     )
 
 
@@ -227,94 +215,63 @@ def _profile_receipt_identity(profile: ProfileConfig | None) -> bool:
     return consumer is not None and consumer.receipt_identity
 
 
-def _add_profile_args(parser: argparse.ArgumentParser, *, root_only: bool = False) -> None:
-    parser.add_argument(
-        "--root",
-        dest="sub_root",
-        default=argparse.SUPPRESS,
-        help="Instance root directory",
-    )
-    parser.add_argument(
-        "--profiles-config",
-        dest="sub_profiles_config",
-        default=argparse.SUPPRESS,
-        help="Path to profiles.local.json (mode 0600)",
-    )
-    if not root_only:
-        parser.add_argument(
-            "--profile",
-            dest="sub_profile",
-            default=argparse.SUPPRESS,
-            help="Named collection profile",
-        )
+def _parent(*flags: tuple[str, dict[str, Any]]) -> argparse.ArgumentParser:
+    """Build an `add_help=False` parser that sub-parsers inherit through `parents=[...]`."""
+    parent = argparse.ArgumentParser(add_help=False)
+    for flag, kwargs in flags:
+        parent.add_argument(flag, **kwargs)
+    return parent
 
 
-def _add_bucket_arg(parser: argparse.ArgumentParser, *, required: bool = False) -> None:
-    parser.add_argument("--bucket", required=required, help="Bucket root directory")
-
-
-def _add_bucket_profile_args(parser: argparse.ArgumentParser) -> None:
-    _add_bucket_arg(parser)
-    _add_profile_args(parser)
-
-
-def _add_handling_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--cui", action="store_true", help="Mark collected items as CUI")
-    parser.add_argument(
+# Instance flags default to SUPPRESS so a value parsed before the subcommand survives the sub-parser.
+_ROOT_FLAGS = (
+    ("--root", {"default": argparse.SUPPRESS, "help": "Instance root directory"}),
+    ("--profiles-config", {"default": argparse.SUPPRESS, "help": "Path to profiles.local.json (mode 0600)"}),
+)
+_PROFILE_FLAG = ("--profile", {"default": argparse.SUPPRESS, "help": "Named collection profile"})
+_CURSOR_STATE_FLAG = (
+    "--cursor-state",
+    {"help": "Optional path to cursors.json (defaults to <bucket>/state/cursors.json)"},
+)
+_P_ROOT = _parent(*_ROOT_FLAGS)
+_P_PROFILE = _parent(*_ROOT_FLAGS, _PROFILE_FLAG)
+_P_BUCKET = _parent(("--bucket", {"help": "Bucket root directory"}))
+_P_RCLONE = _parent(("--rclone-remote", {"default": argparse.SUPPRESS, "help": "Override rclone OAuth remote name"}))
+_P_NO_ATTACH = _parent(("--no-attachments", {"action": "store_true", "help": "Skip attachment downloads"}))
+_P_HANDLING = _parent(
+    ("--cui", {"action": "store_true", "help": "Mark collected items as CUI"}),
+    (
         "--marking",
-        action="append",
-        default=[],
-        help="Explicit handling marking (repeatable, e.g. CUI//SP-PRVCY)",
-    )
-
-
+        {"action": "append", "default": [], "help": "Explicit handling marking (repeatable, e.g. CUI//SP-PRVCY)"},
+    ),
+)
+_P_INCREMENTAL = _parent(
+    (
+        "--incremental",
+        {
+            "action": "store_true",
+            "help": "Use persisted per-scope cursor watermark and lightweight upstream version preflight",
+        },
+    ),
+    (
+        "--full-rescan",
+        {
+            "action": "store_true",
+            "help": "Ignore persisted watermarks and version preflight to force a full rescan",
+        },
+    ),
+    (
+        "--overlap-seconds",
+        {
+            "type": int,
+            "default": DEFAULT_OVERLAP_SECONDS,
+            "help": f"Clock-skew safety overlap window in seconds (default: {DEFAULT_OVERLAP_SECONDS})",
+        },
+    ),
+    _CURSOR_STATE_FLAG,
+)
+_P_STATUS = _parent(("--connector", {"help": "Filter by connector name"}), _CURSOR_STATE_FLAG)
 _CMDB_CLASS_HELP = "Allowlisted CMDB class (repeatable; required for cmdb_ci and cmdb_rel_ci)"
-
-
-def _add_collection_args(
-    parser: argparse.ArgumentParser,
-    *,
-    with_no_attachments: bool = True,
-    with_incremental: bool = False,
-) -> None:
-    _add_bucket_arg(parser)
-    _add_profile_args(parser)
-    if with_no_attachments:
-        parser.add_argument("--no-attachments", action="store_true", help="Skip attachment downloads")
-    _add_handling_args(parser)
-    if with_incremental:
-        parser.add_argument(
-            "--incremental",
-            action="store_true",
-            help="Use persisted per-scope cursor watermark and lightweight upstream version preflight",
-        )
-        parser.add_argument(
-            "--full-rescan",
-            action="store_true",
-            help="Ignore persisted watermarks and version preflight to force a full rescan",
-        )
-        parser.add_argument(
-            "--overlap-seconds",
-            type=int,
-            default=DEFAULT_OVERLAP_SECONDS,
-            help=f"Clock-skew safety overlap window in seconds (default: {DEFAULT_OVERLAP_SECONDS})",
-        )
-        parser.add_argument(
-            "--cursor-state",
-            dest="cursor_state",
-            help="Optional path to cursors.json (defaults to <bucket>/state/cursors.json)",
-        )
-
-
-def _add_status_args(parser: argparse.ArgumentParser) -> None:
-    _add_bucket_arg(parser)
-    _add_profile_args(parser)
-    parser.add_argument("--connector", help="Filter by connector name")
-    parser.add_argument(
-        "--cursor-state",
-        dest="cursor_state",
-        help="Optional path to cursors.json (defaults to <bucket>/state/cursors.json)",
-    )
 
 
 def _resolve_cursor_store(
@@ -345,23 +302,6 @@ _CONFLUENCE_ROWS: dict[str, Any] = {"id_field": "page_id", "include_version": Tr
 _SERVICENOW_ROWS: dict[str, Any] = {"id_field": "record", "include_version": True}
 
 
-class HandlingFloor(NamedTuple):
-    """Effective handling after merging the profile floor with explicit CLI flags."""
-
-    cui: bool
-    markings: list[str]
-    source_scope: str
-
-    @property
-    def kwargs(self) -> dict[str, Any]:
-        """Keyword arguments the connector `collect_*` entry points take."""
-        return {"explicit_cui": self.cui, "explicit_markings": self.markings, "source_scope": self.source_scope}
-
-    @property
-    def handling(self) -> dict[str, Any]:
-        return {"cui": self.cui, "markings": self.markings, "source_scope": self.source_scope}
-
-
 class CollectContext(NamedTuple):
     """`(bucket, cursor_store, floor)`, built once per CLI invocation for `sync` and leaf `collect`."""
 
@@ -379,13 +319,11 @@ def _collect_context(
     """
     bucket = _resolve_bucket(getattr(args, "bucket", None), profile=profile)
     store = _resolve_cursor_store(bucket, getattr(args, "cursor_state", None), profile=profile) if cursors else None
-    floor = HandlingFloor(
-        *merge_handling_floor(
-            profile,
-            explicit_cui=getattr(args, "cui", False),
-            explicit_markings=getattr(args, "marking", ()),
-            source_scope=getattr(args, "source_scope", None),
-        )
+    floor = merge_handling_floor(
+        profile,
+        explicit_cui=getattr(args, "cui", False),
+        explicit_markings=getattr(args, "marking", ()),
+        source_scope=getattr(args, "source_scope", None),
     )
     return CollectContext(bucket, store, floor)
 
@@ -395,7 +333,7 @@ def _scan_kwargs(
 ) -> dict[str, Any]:
     """Handling floor and cursor settings common to the cursor-aware connector collectors."""
     return {
-        **ctx.floor.kwargs,
+        "floor": ctx.floor,
         "incremental": incremental,
         "full_rescan": args.full_rescan,
         "overlap_seconds": args.overlap_seconds,
@@ -561,10 +499,7 @@ def _run_inventory(args: argparse.Namespace, profile: ProfileConfig | None) -> N
     if args.action == "scan":
         bucket.initialize()
         platforms = args.platforms or ["gdrive"]
-        cui, markings, source_scope = merge_handling_floor(
-            profile, explicit_cui=args.cui, explicit_markings=args.marking
-        )
-        handling = {"cui": cui, "markings": markings, "source_scope": source_scope}
+        floor = merge_handling_floor(profile, explicit_cui=args.cui, explicit_markings=args.marking)
         report: list[dict[str, Any]] = []
         errors: list[str] = []
         if "gdrive" in platforms:
@@ -578,7 +513,7 @@ def _run_inventory(args: argparse.Namespace, profile: ProfileConfig | None) -> N
                         collections=collections,
                         drive_ids=args.drive_id,
                         allow_drives=list(profile.gdrive_allow_drives) if profile else None,
-                        handling=handling,
+                        floor=floor,
                         profile=profile.name if profile else None,
                         full_rescan=args.full_rescan,
                         overlap_seconds=args.overlap_seconds,
@@ -626,28 +561,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_init_inst = sub.add_parser(
         "init-instance",
         help="Initialize private .local/ instance layout and config/profiles.local.json",
+        parents=[_P_ROOT],
     )
-    _add_profile_args(p_init_inst, root_only=True)
     p_init_inst.add_argument("--instance-name", help="Logical instance name recorded in .local/instance.json")
 
     # --- profile ---
-    p_prof = sub.add_parser("profile", help="List, inspect, and validate multi-project profiles")
-    _add_profile_args(p_prof, root_only=True)
+    p_prof = sub.add_parser("profile", help="List, inspect, and validate multi-project profiles", parents=[_P_ROOT])
     prof_sub = p_prof.add_subparsers(dest="action", required=True)
 
-    prof_list = prof_sub.add_parser("list", help="List configured profiles")
-    _add_profile_args(prof_list, root_only=True)
+    prof_sub.add_parser("list", help="List configured profiles", parents=[_P_ROOT])
 
-    prof_show = prof_sub.add_parser("show", help="Show one profile configuration")
+    prof_show = prof_sub.add_parser("show", help="Show one profile configuration", parents=[_P_ROOT])
     prof_show.add_argument("profile_name", nargs="?", help="Profile name (defaults to default_profile)")
-    _add_profile_args(prof_show, root_only=True)
 
-    prof_val = prof_sub.add_parser("validate", help="Validate config/profiles.local.json")
-    _add_profile_args(prof_val, root_only=True)
+    prof_sub.add_parser("validate", help="Validate config/profiles.local.json", parents=[_P_ROOT])
 
     # --- sync ---
-    p_sync = sub.add_parser("sync", help="Run allowlisted collection and outbox exports for a profile")
-    _add_profile_args(p_sync)
+    p_sync = sub.add_parser(
+        "sync", help="Run allowlisted collection and outbox exports for a profile", parents=[_P_PROFILE]
+    )
     p_sync.add_argument(
         "--connector",
         action="append",
@@ -685,12 +617,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_manifest = sub.add_parser(
         "manifest",
         help="Publish and print this collector's collector.manifest/v1 self-description",
+        parents=[_P_PROFILE],
     )
-    _add_profile_args(p_manifest)
     p_manifest.add_argument("--json", action="store_true", dest="as_json", help="Emit the full manifest JSON")
 
-    p_peers = sub.add_parser("peers", help="Inspect and validate federated peer collectors (read-only)")
-    _add_profile_args(p_peers)
+    p_peers = sub.add_parser(
+        "peers",
+        help="Inspect and validate federated peer collectors (read-only)",
+        parents=[_P_PROFILE],
+    )
     pe_sub = p_peers.add_subparsers(dest="action", required=True)
     for name, text in (
         ("list", "List declared peers"),
@@ -698,31 +633,40 @@ def build_parser() -> argparse.ArgumentParser:
         ("validate", "Check locators, identity, handling floor, cycles, and depth"),
         ("probe", "Report each peer's feed position and pending events"),
     ):
-        pe_parser = pe_sub.add_parser(name, help=text)
-        _add_profile_args(pe_parser)
+        pe_parser = pe_sub.add_parser(name, help=text, parents=[_P_PROFILE])
         if name == "show":
             pe_parser.add_argument("peer_name", help="Peer name from the peers registry")
 
-    p_locate = sub.add_parser("locate", help="Find references to items across this collector and its peers")
-    _add_profile_args(p_locate)
+    p_locate = sub.add_parser(
+        "locate",
+        help="Find references to items across this collector and its peers",
+        parents=[_P_PROFILE],
+    )
     p_locate.add_argument("query", help="Upstream item key, receipt id, SHA-256, or text fragment")
     p_locate.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON (default)")
     p_locate.add_argument("--max-depth", type=int, default=None, help="Limit peer traversal depth")
 
-    p_resolve = sub.add_parser("resolve", help="Walk a receipt's via chain to the collector that retains the bytes")
-    _add_profile_args(p_resolve)
+    p_resolve = sub.add_parser(
+        "resolve",
+        help="Walk a receipt's via chain to the collector that retains the bytes",
+        parents=[_P_PROFILE],
+    )
     p_resolve.add_argument("receipt_id", help="Receipt ID (rcpt-...) in this collector")
     p_resolve.add_argument("--max-depth", type=int, default=None, help="Limit via-chain depth")
 
     # --- inventory ---
     p_inv = sub.add_parser(
-        "inventory", help="Read-only inventory of upstream files and their locations (metadata only)"
+        "inventory",
+        help="Read-only inventory of upstream files and their locations (metadata only)",
+        parents=[_P_PROFILE],
     )
-    _add_profile_args(p_inv)
     inv_sub = p_inv.add_subparsers(dest="action", required=True)
 
-    inv_scan = inv_sub.add_parser("scan", help="Scan upstream platforms into index/inventory.sqlite")
-    _add_bucket_profile_args(inv_scan)
+    inv_scan = inv_sub.add_parser(
+        "scan",
+        help="Scan upstream platforms into index/inventory.sqlite",
+        parents=[_P_BUCKET, _P_PROFILE, _P_HANDLING],
+    )
     inv_scan.add_argument(
         "--platform", action="append", choices=("gdrive",), dest="platforms", help="Platform to scan (repeatable)"
     )
@@ -739,52 +683,59 @@ def build_parser() -> argparse.ArgumentParser:
     inv_scan.add_argument(
         "--overlap-seconds", type=int, default=DEFAULT_OVERLAP_SECONDS, help="Clock-skew overlap recorded in cursors"
     )
-    _add_handling_args(inv_scan)
 
-    inv_list = inv_sub.add_parser("list", help="List inventory items")
-    _add_bucket_profile_args(inv_list)
+    inv_list = inv_sub.add_parser("list", help="List inventory items", parents=[_P_BUCKET, _P_PROFILE])
     _add_inventory_filters(inv_list)
 
-    inv_search = inv_sub.add_parser("search", help="Search inventory items by name, path, ID, container, or owner")
+    inv_search = inv_sub.add_parser(
+        "search",
+        help="Search inventory items by name, path, ID, container, or owner",
+        parents=[_P_BUCKET, _P_PROFILE],
+    )
     inv_search.add_argument("query", help="Case-insensitive text fragment")
-    _add_bucket_profile_args(inv_search)
     _add_inventory_filters(inv_search)
 
-    inv_get = inv_sub.add_parser("get", help="Show one inventory item by platform and durable ID")
+    inv_get = inv_sub.add_parser(
+        "get",
+        help="Show one inventory item by platform and durable ID",
+        parents=[_P_BUCKET, _P_PROFILE],
+    )
     inv_get.add_argument("platform", choices=sorted(INVENTORY_PLATFORMS))
     inv_get.add_argument("item_id", help="Durable upstream ID")
-    _add_bucket_profile_args(inv_get)
     inv_get.add_argument("--include-cui", action="store_true", help="Include CUI items (authorized audience only)")
     inv_get.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON (default)")
 
     # --- bucket ---
-    p_bucket = sub.add_parser("bucket", help="Initialize, inspect, and verify a collector bucket")
-    _add_profile_args(p_bucket)
+    p_bucket = sub.add_parser("bucket", help="Initialize, inspect, and verify a collector bucket", parents=[_P_PROFILE])
     b_sub = p_bucket.add_subparsers(dest="action", required=True)
 
-    b_init = b_sub.add_parser("init", help="Initialize a private content-addressed bucket")
-    _add_bucket_profile_args(b_init)
+    b_sub.add_parser("init", help="Initialize a private content-addressed bucket", parents=[_P_BUCKET, _P_PROFILE])
 
-    b_list = b_sub.add_parser("list", help="List receipts in a bucket")
-    _add_bucket_profile_args(b_list)
+    b_list = b_sub.add_parser("list", help="List receipts in a bucket", parents=[_P_BUCKET, _P_PROFILE])
     b_list.add_argument("--connector", help="Filter by connector name")
     b_list.add_argument("--system", help="Filter by origin.system")
     b_list.add_argument("--latest-only", action="store_true", help="Return only the latest receipt per upstream item")
 
-    b_show = b_sub.add_parser("show", help="Show one collector.receipt/v1 JSON record")
+    b_show = b_sub.add_parser("show", help="Show one collector.receipt/v1 JSON record", parents=[_P_BUCKET, _P_PROFILE])
     b_show.add_argument("receipt_id", help="Receipt ID (rcpt-...)")
-    _add_bucket_profile_args(b_show)
 
-    b_verify = b_sub.add_parser("verify", help="Verify all receipts and SHA-256 blobs in a bucket")
-    _add_bucket_profile_args(b_verify)
-
-    b_reindex = b_sub.add_parser(
-        "reindex", help="Rebuild the disposable SQLite lookup catalog (index/catalog.sqlite) from receipts"
+    b_sub.add_parser(
+        "verify",
+        help="Verify all receipts and SHA-256 blobs in a bucket",
+        parents=[_P_BUCKET, _P_PROFILE],
     )
-    _add_bucket_profile_args(b_reindex)
 
-    b_query = b_sub.add_parser("query", help="Query receipts through the SQLite lookup catalog")
-    _add_bucket_profile_args(b_query)
+    b_sub.add_parser(
+        "reindex",
+        help="Rebuild the disposable SQLite lookup catalog (index/catalog.sqlite) from receipts",
+        parents=[_P_BUCKET, _P_PROFILE],
+    )
+
+    b_query = b_sub.add_parser(
+        "query",
+        help="Query receipts through the SQLite lookup catalog",
+        parents=[_P_BUCKET, _P_PROFILE],
+    )
     b_query.add_argument("--connector", help="Filter by connector name")
     b_query.add_argument("--system", help="Filter by origin.system")
     b_query.add_argument("--upstream-key", help="Filter by 24-hex upstream key")
@@ -800,15 +751,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-rebuild", action="store_true", help="Fail instead of rebuilding a missing or stale catalog"
     )
 
-    b_check = b_sub.add_parser(
-        "check-index", help="Assert parity between receipts/ and the SQLite catalog (exit 1 on mismatch)"
+    b_sub.add_parser(
+        "check-index",
+        help="Assert parity between receipts/ and the SQLite catalog (exit 1 on mismatch)",
+        parents=[_P_BUCKET, _P_PROFILE],
     )
-    _add_bucket_profile_args(b_check)
     b_backup = b_sub.add_parser(
         "backup",
         help="Non-destructively copy blobs, receipts, and a hashed snapshot manifest to an off-host remote",
+        parents=[_P_BUCKET, _P_PROFILE],
     )
-    _add_bucket_profile_args(b_backup)
     b_backup.add_argument(
         "--remote", required=True, help="Local directory or s3://bucket/prefix (one prefix per profile)"
     )
@@ -817,26 +769,30 @@ def build_parser() -> argparse.ArgumentParser:
     b_restore = b_sub.add_parser(
         "restore-verify",
         help="Restore a snapshot into an isolated private directory and verify every byte",
+        parents=[_P_BUCKET, _P_PROFILE],
     )
-    _add_bucket_profile_args(b_restore)
     b_restore.add_argument("--remote", required=True, help="Local directory or s3://bucket/prefix")
     b_restore.add_argument("--dest", required=True, help="New or empty directory to restore into (kept for inspection)")
     b_restore.add_argument("--snapshot", help="Snapshot id (default: latest complete snapshot)")
     b_restore.add_argument("--expect-manifest-sha256", help="Pinned manifest SHA-256 printed by 'bucket backup'")
 
-    b_status = b_sub.add_parser("status", help="Report per-scope watch watermarks and sync lag")
-    _add_status_args(b_status)
-
-    # --- status ---
-    p_status = sub.add_parser("status", help="Report per-scope watch watermarks and sync lag")
-    _add_status_args(p_status)
+    # --- status (top-level and `bucket status` share one parser shape and `_run_status_domain`) ---
+    for status_host in (b_sub, sub):
+        status_host.add_parser(
+            "status",
+            help="Report per-scope watch watermarks and sync lag",
+            parents=[_P_BUCKET, _P_PROFILE, _P_STATUS],
+        )
 
     # --- dropbox ---
-    p_drop = sub.add_parser("dropbox", help="Local file dropbox (human-dropbox) intake")
-    _add_profile_args(p_drop)
+    p_drop = sub.add_parser("dropbox", help="Local file dropbox (human-dropbox) intake", parents=[_P_PROFILE])
     d_sub = p_drop.add_subparsers(dest="action", required=True)
 
-    d_scan = d_sub.add_parser("scan", help="Scan a local dropbox folder into the bucket")
+    d_scan = d_sub.add_parser(
+        "scan",
+        help="Scan a local dropbox folder into the bucket",
+        parents=[_P_BUCKET, _P_PROFILE, _P_HANDLING],
+    )
     d_scan.add_argument("dropbox_dir", help="Local directory to scan")
     d_scan.add_argument("--system", default="human-dropbox", help="Origin system label (default: human-dropbox)")
     d_scan.add_argument(
@@ -845,21 +801,19 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("restricted", "internal", "public"),
         help="Default handling source_scope (default: profile scope or restricted)",
     )
-    _add_collection_args(d_scan, with_no_attachments=False)
 
     # --- gdrive ---
-    p_gdrive = sub.add_parser("gdrive", help="Read-only Google Drive collection (folders and shared drives)")
-    _add_profile_args(p_gdrive)
+    p_gdrive = sub.add_parser(
+        "gdrive", help="Read-only Google Drive collection (folders and shared drives)", parents=[_P_PROFILE]
+    )
     g_sub = p_gdrive.add_subparsers(dest="action", required=True)
     g_collect = g_sub.add_parser(
-        "collect", help="Collect files under approved folders or shared drives into the bucket"
+        "collect",
+        help="Collect files under approved folders or shared drives into the bucket",
+        parents=[_P_BUCKET, _P_PROFILE, _P_HANDLING],
     )
-    g_collect.add_argument(
-        "--folder", action="append", default=[], dest="roots", help="Drive folder ID (repeatable)"
-    )
-    g_collect.add_argument(
-        "--drive-id", action="append", default=[], dest="roots", help="Shared-drive ID (repeatable)"
-    )
+    g_collect.add_argument("--folder", action="append", default=[], dest="roots", help="Drive folder ID (repeatable)")
+    g_collect.add_argument("--drive-id", action="append", default=[], dest="roots", help="Shared-drive ID (repeatable)")
     g_collect.add_argument(
         "--max",
         type=int,
@@ -869,139 +823,140 @@ def build_parser() -> argparse.ArgumentParser:
     )
     g_collect.add_argument("--gdrive-config", help="Optional path to gdrive.env (mode 0600)")
     g_collect.add_argument("--rclone-remote", help="Override the rclone read-only OAuth remote for Drive")
-    _add_bucket_arg(g_collect)
-    _add_profile_args(g_collect)
-    _add_handling_args(g_collect)
 
     # --- email ---
-    p_email = sub.add_parser("email", help="Read-only Gmail web app and .eml file connector")
+    p_email = sub.add_parser("email", help="Read-only Gmail web app and .eml file connector", parents=[_P_PROFILE])
     p_email.add_argument("--config", help="Optional path to mail.env (mode 0600)")
     p_email.add_argument("--rclone-remote", help="Override rclone OAuth remote name")
-    _add_profile_args(p_email)
     e_sub = p_email.add_subparsers(dest="action", required=True)
 
-    e_setup = e_sub.add_parser("setup", help="Save Gmail Apps Script /exec URL and verify whoami")
+    e_setup = e_sub.add_parser(
+        "setup", help="Save Gmail Apps Script /exec URL and verify whoami", parents=[_P_PROFILE, _P_RCLONE]
+    )
     e_setup.add_argument("webapp_url", help="https://script.google.com/.../exec URL")
 
-    e_whoami = e_sub.add_parser("whoami", help="Verify read-only Gmail profile")
+    e_sub.add_parser("whoami", help="Verify read-only Gmail profile", parents=[_P_PROFILE, _P_RCLONE])
 
-    e_search = e_sub.add_parser("search", help="Search Gmail messages")
+    e_search = e_sub.add_parser("search", help="Search Gmail messages", parents=[_P_PROFILE, _P_RCLONE])
     e_search.add_argument("query", help="Gmail search query")
-    e_search.add_argument("--max", type=int, default=25, dest="max_results")
+    e_search.add_argument("--max", type=int, default=25, dest="limit")
 
-    e_get = e_sub.add_parser("get", help="Print a Gmail message as Markdown")
+    e_get = e_sub.add_parser("get", help="Print a Gmail message as Markdown", parents=[_P_PROFILE, _P_RCLONE])
     e_get.add_argument("message_id", help="Gmail message ID")
 
-    e_thread = e_sub.add_parser("thread", help="Print a Gmail thread as Markdown")
+    e_thread = e_sub.add_parser("thread", help="Print a Gmail thread as Markdown", parents=[_P_PROFILE, _P_RCLONE])
     e_thread.add_argument("thread_id", help="Gmail thread ID")
 
-    e_collect = e_sub.add_parser("collect", help="Collect Gmail messages and attachments into the bucket")
+    e_collect = e_sub.add_parser(
+        "collect",
+        help="Collect Gmail messages and attachments into the bucket",
+        parents=[_P_BUCKET, _P_PROFILE, _P_NO_ATTACH, _P_HANDLING, _P_INCREMENTAL, _P_RCLONE],
+    )
     e_collect.add_argument("--id", action="append", default=[], dest="message_ids", help="Message ID (repeatable)")
     e_collect.add_argument("--query", help="Gmail query to collect")
-    e_collect.add_argument("--max", type=int, default=25, dest="max_results")
-    _add_collection_args(e_collect, with_incremental=True)
+    e_collect.add_argument("--max", type=int, default=25, dest="limit")
 
-    for remote_parser in (e_setup, e_whoami, e_search, e_get, e_thread, e_collect):
-        remote_parser.add_argument(
-            "--rclone-remote",
-            dest="sub_rclone_remote",
-            default=argparse.SUPPRESS,
-            help="Override rclone OAuth remote name",
-        )
-
-    e_eml_list = e_sub.add_parser("eml-list", help="List local .eml files in a directory")
+    e_eml_list = e_sub.add_parser("eml-list", help="List local .eml files in a directory", parents=[_P_PROFILE])
     e_eml_list.add_argument("inbox_dir", help="Directory containing .eml files")
-    e_eml_list.add_argument("--max", type=int, default=50, dest="max_results")
+    e_eml_list.add_argument("--max", type=int, default=50, dest="limit")
 
-    e_eml_get = e_sub.add_parser("eml-get", help="Render one local .eml file as Markdown")
+    e_eml_get = e_sub.add_parser("eml-get", help="Render one local .eml file as Markdown", parents=[_P_PROFILE])
     e_eml_get.add_argument("eml_path", help="Path to .eml file")
 
-    e_eml_collect = e_sub.add_parser("eml-collect", help="Collect local .eml file(s) and attachments into the bucket")
+    e_eml_collect = e_sub.add_parser(
+        "eml-collect",
+        help="Collect local .eml file(s) and attachments into the bucket",
+        parents=[_P_BUCKET, _P_PROFILE, _P_NO_ATTACH, _P_HANDLING],
+    )
     e_eml_collect.add_argument("source_path", help=".eml file or directory")
     e_eml_collect.add_argument("--system", default="email-inbox", help="Origin system label")
-    _add_collection_args(e_eml_collect)
 
     # --- jira ---
-    p_jira = sub.add_parser("jira", help="Read-only Jira REST and XML export connector")
+    p_jira = sub.add_parser("jira", help="Read-only Jira REST and XML export connector", parents=[_P_PROFILE])
     p_jira.add_argument("--config", help="Optional path to atlassian.env (mode 0600)")
-    _add_profile_args(p_jira)
     j_sub = p_jira.add_subparsers(dest="action", required=True)
 
-    j_whoami = j_sub.add_parser("whoami", help="Verify Atlassian account identity")
-    _add_profile_args(j_whoami)
+    j_sub.add_parser("whoami", help="Verify Atlassian account identity", parents=[_P_PROFILE])
 
-    j_mine = j_sub.add_parser("mine", help="List unresolved issues assigned to the current user")
-    _add_profile_args(j_mine)
+    j_sub.add_parser("mine", help="List unresolved issues assigned to the current user", parents=[_P_PROFILE])
 
-    j_search = j_sub.add_parser("search", help="Search Jira issues with JQL")
+    j_search = j_sub.add_parser("search", help="Search Jira issues with JQL", parents=[_P_PROFILE])
     j_search.add_argument("jql", help="JQL query string")
     j_search.add_argument("--max", type=int, default=50, dest="limit")
-    _add_profile_args(j_search)
 
-    j_get = j_sub.add_parser("get", help="Print a Jira issue as Markdown")
+    j_get = j_sub.add_parser("get", help="Print a Jira issue as Markdown", parents=[_P_PROFILE])
     j_get.add_argument("key", help="Issue key (e.g. PROJ-123)")
-    _add_profile_args(j_get)
 
-    j_collect = j_sub.add_parser("collect", help="Collect Jira issues and attachments into the bucket")
+    j_collect = j_sub.add_parser(
+        "collect",
+        help="Collect Jira issues and attachments into the bucket",
+        parents=[_P_BUCKET, _P_PROFILE, _P_NO_ATTACH, _P_HANDLING, _P_INCREMENTAL],
+    )
     j_collect.add_argument("--key", action="append", default=[], dest="keys", help="Issue key (repeatable)")
     j_collect.add_argument("--jql", help="JQL query to collect")
     j_collect.add_argument("--max", type=int, default=50, dest="limit")
-    _add_collection_args(j_collect, with_incremental=True)
 
-    j_xml = j_sub.add_parser("collect-xml", help="Collect local Jira single-issue RSS/XML export(s)")
+    j_xml = j_sub.add_parser(
+        "collect-xml",
+        help="Collect local Jira single-issue RSS/XML export(s)",
+        parents=[_P_BUCKET, _P_PROFILE, _P_HANDLING],
+    )
     j_xml.add_argument("source_path", help="XML file or directory")
-    _add_collection_args(j_xml, with_no_attachments=False)
 
     # --- confluence ---
-    p_conf = sub.add_parser("confluence", help="Read-only Confluence REST space and page connector")
+    p_conf = sub.add_parser(
+        "confluence", help="Read-only Confluence REST space and page connector", parents=[_P_PROFILE]
+    )
     p_conf.add_argument("--config", help="Optional path to atlassian.env (mode 0600)")
-    _add_profile_args(p_conf)
     c_sub = p_conf.add_subparsers(dest="action", required=True)
 
-    c_spaces = c_sub.add_parser("spaces", help="List accessible Confluence spaces")
+    c_spaces = c_sub.add_parser("spaces", help="List accessible Confluence spaces", parents=[_P_PROFILE])
     c_spaces.add_argument("--max", type=int, default=50, dest="limit")
-    _add_profile_args(c_spaces)
 
-    c_search = c_sub.add_parser("search", help="Search Confluence pages with CQL")
+    c_search = c_sub.add_parser("search", help="Search Confluence pages with CQL", parents=[_P_PROFILE])
     c_search.add_argument("cql", help="CQL query string")
     c_search.add_argument("--max", type=int, default=50, dest="limit")
-    _add_profile_args(c_search)
 
-    c_get = c_sub.add_parser("get", help="Print a Confluence page as Markdown")
+    c_get = c_sub.add_parser("get", help="Print a Confluence page as Markdown", parents=[_P_PROFILE])
     c_get.add_argument("page_id", help="Numeric Confluence page ID")
-    _add_profile_args(c_get)
 
-    c_collect = c_sub.add_parser("collect", help="Collect Confluence pages and attachments into the bucket")
+    c_collect = c_sub.add_parser(
+        "collect",
+        help="Collect Confluence pages and attachments into the bucket",
+        parents=[_P_BUCKET, _P_PROFILE, _P_NO_ATTACH, _P_HANDLING, _P_INCREMENTAL],
+    )
     c_collect.add_argument(
         "--page-id", action="append", default=[], dest="page_ids", help="Numeric page ID (repeatable)"
     )
     c_collect.add_argument("--space", dest="space_key", help="Collect pages in a Confluence space key")
     c_collect.add_argument("--cql", help="Collect pages matching CQL")
     c_collect.add_argument("--max", type=int, default=50, dest="limit")
-    _add_collection_args(c_collect, with_incremental=True)
 
     # --- servicenow ---
-    p_snow = sub.add_parser("servicenow", help="Read-only ServiceNow Table API connector (tickets, knowledge, CMDB)")
+    p_snow = sub.add_parser(
+        "servicenow", help="Read-only ServiceNow Table API connector (tickets, knowledge, CMDB)", parents=[_P_PROFILE]
+    )
     p_snow.add_argument("--config", help="Optional path to servicenow.env (mode 0600)")
-    _add_profile_args(p_snow)
     n_sub = p_snow.add_subparsers(dest="action", required=True)
 
-    n_search = n_sub.add_parser("search", help="List records of an allowed table (keyset-paged)")
+    n_search = n_sub.add_parser("search", help="List records of an allowed table (keyset-paged)", parents=[_P_PROFILE])
     n_search.add_argument("table", choices=SERVICENOW_TABLES)
     n_search.add_argument("--query", help="Encoded query (AND-ed conditions only)")
     n_search.add_argument("--max", type=int, default=50, dest="limit")
     n_search.add_argument("--include-drafts", action="store_true", help="Include unpublished knowledge articles")
     n_search.add_argument("--cmdb-class", action="append", default=[], dest="cmdb_classes", help=_CMDB_CLASS_HELP)
-    _add_profile_args(n_search)
 
-    n_get = n_sub.add_parser("get", help="Print one record as Markdown")
+    n_get = n_sub.add_parser("get", help="Print one record as Markdown", parents=[_P_PROFILE])
     n_get.add_argument("table", choices=SERVICENOW_TABLES)
     n_get.add_argument("sys_id", help="32-character record sys_id")
     n_get.add_argument("--include-drafts", action="store_true", help="Allow an unpublished knowledge article")
     n_get.add_argument("--cmdb-class", action="append", default=[], dest="cmdb_classes", help=_CMDB_CLASS_HELP)
-    _add_profile_args(n_get)
 
-    n_collect = n_sub.add_parser("collect", help="Collect records into the bucket")
+    n_collect = n_sub.add_parser(
+        "collect",
+        help="Collect records into the bucket",
+        parents=[_P_BUCKET, _P_PROFILE, _P_HANDLING, _P_INCREMENTAL],
+    )
     n_collect.add_argument("table", choices=SERVICENOW_TABLES)
     n_collect.add_argument("--sys-id", action="append", default=[], dest="sys_ids", help="Record sys_id (repeatable)")
     n_collect.add_argument("--query", help="Encoded query (AND-ed conditions only)")
@@ -1023,16 +978,14 @@ def build_parser() -> argparse.ArgumentParser:
         dest="child_tables",
         help="Also read this child table for each ticket (repeatable; with a profile, list it in allow_tables)",
     )
-    _add_collection_args(n_collect, with_no_attachments=False, with_incremental=True)
 
     # --- changes ---
-    p_changes = sub.add_parser("changes", help="Inspect append-only change feed and manage consumer cursors")
-    _add_profile_args(p_changes)
+    p_changes = sub.add_parser(
+        "changes", help="Inspect append-only change feed and manage consumer cursors", parents=[_P_PROFILE]
+    )
     ch_sub = p_changes.add_subparsers(dest="action", required=True)
 
-    ch_list = ch_sub.add_parser("list", help="List append-only change events")
-    _add_bucket_arg(ch_list)
-    _add_profile_args(ch_list)
+    ch_list = ch_sub.add_parser("list", help="List append-only change events", parents=[_P_BUCKET, _P_PROFILE])
     ch_list.add_argument("--since-seq", type=int, default=None, help="Only events with seq > N")
     ch_list.add_argument("--consumer", help="Read starting cursor from state/consumers/<consumer>.json")
     ch_list.add_argument(
@@ -1044,19 +997,18 @@ def build_parser() -> argparse.ArgumentParser:
     ch_list.add_argument("--system", help="Filter by origin.system")
     ch_list.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON array")
 
-    ch_ack = ch_sub.add_parser("ack", help="Advance consumer cursor to sequence N")
-    _add_bucket_arg(ch_ack)
-    _add_profile_args(ch_ack)
+    ch_ack = ch_sub.add_parser("ack", help="Advance consumer cursor to sequence N", parents=[_P_BUCKET, _P_PROFILE])
     ch_ack.add_argument("--consumer", required=True, help="Consumer name (e.g. falcon-librarian, engineer)")
     ch_ack.add_argument("--seq", required=True, type=int, help="Acknowledge through sequence number N")
 
     # --- export ---
-    p_exp = sub.add_parser("export", help="Stage local exports for The Librarian or The Engineer")
-    _add_profile_args(p_exp)
+    p_exp = sub.add_parser("export", help="Stage local exports for The Librarian or The Engineer", parents=[_P_PROFILE])
     x_sub = p_exp.add_subparsers(dest="action", required=True)
 
     x_drop = x_sub.add_parser(
-        "librarian-drop", help="Export a .librarian-drop folder with .submission.json descriptors"
+        "librarian-drop",
+        help="Export a .librarian-drop folder with .submission.json descriptors",
+        parents=[_P_BUCKET, _P_PROFILE],
     )
     x_drop.add_argument("--actor", default=None, help="Actor recorded in Librarian descriptors")
     x_drop.add_argument("--reason", default=None, help="Submission reason")
@@ -1067,10 +1019,12 @@ def build_parser() -> argparse.ArgumentParser:
         "(only for a Librarian reader that accepts them; default output is plain v1)",
     )
 
-    x_cohort = x_sub.add_parser("cohort-inbox", help="Export a deterministic --inbox cohort tree for The Librarian")
+    x_cohort = x_sub.add_parser(
+        "cohort-inbox",
+        help="Export a deterministic --inbox cohort tree for The Librarian",
+        parents=[_P_BUCKET, _P_PROFILE],
+    )
     for x_parser in (x_drop, x_cohort):
-        _add_bucket_arg(x_parser)
-        _add_profile_args(x_parser)
         x_parser.add_argument("--out", required=False, help="Destination export directory")
         x_parser.add_argument("--connector", help="Optional connector filter")
         x_parser.add_argument("--system", help="Optional system filter")
@@ -1085,9 +1039,8 @@ def build_parser() -> argparse.ArgumentParser:
     x_docbank = x_sub.add_parser(
         "docbank",
         help="Publish retained items into a docbank vault over its public HTTP API (generic; not the Librarian drop)",
+        parents=[_P_BUCKET, _P_PROFILE],
     )
-    _add_bucket_arg(x_docbank)
-    _add_profile_args(x_docbank)
     x_docbank.add_argument("--consumer", required=True, help="Publisher name; keeps the cursor and per-file state")
     x_docbank.add_argument("--url", help=f"Vault API base URL (or {ENV_DOCBANK_URL[0]})")
     x_docbank.add_argument(
@@ -1131,9 +1084,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     x_docbank.add_argument("--dry-run", action="store_true", help="Reconcile with the vault and report; write nothing")
 
-    x_ticket = x_sub.add_parser("jira-ticket", help="Export normalized Jira ticket JSON + receipt for The Engineer")
-    _add_bucket_arg(x_ticket)
-    _add_profile_args(x_ticket)
+    x_ticket = x_sub.add_parser(
+        "jira-ticket",
+        help="Export normalized Jira ticket JSON + receipt for The Engineer",
+        parents=[_P_BUCKET, _P_PROFILE],
+    )
     x_ticket.add_argument("--receipt", required=False, dest="receipt_id", help="Receipt ID (rcpt-...)")
     x_ticket.add_argument("--out", required=False, help="Destination private directory")
     x_ticket.add_argument(
@@ -1147,9 +1102,8 @@ def build_parser() -> argparse.ArgumentParser:
     x_batch = x_sub.add_parser(
         "evidence-batch",
         help="Stage a profile-scoped, replayable collector.batch/v1 evidence batch (all revisions) for Silver intake",
+        parents=[_P_BUCKET, _P_PROFILE],
     )
-    _add_bucket_arg(x_batch)
-    _add_profile_args(x_batch)
     x_batch.add_argument("--out", required=False, help="Destination directory inside the profile outbox")
     x_batch.add_argument("--consumer", required=True, help="Consumer name (e.g. the_librarian)")
     x_batch.add_argument("--from-seq", type=int, default=None, help="First change seq (default: acked seq + 1)")
@@ -1170,7 +1124,7 @@ def _run_docbank_export(args: argparse.Namespace, profile: ProfileConfig | None)
             f"export docbank requires --url and --api-key-file (or {ENV_DOCBANK_URL[0]} and "
             f"{ENV_DOCBANK_API_KEY_FILE[0]})"
         )
-    target = DeclaredFloor(args.target_source_scope, bool(args.target_cui), tuple(sorted(set(args.target_marking))))
+    target = HandlingFloor(args.target_source_scope, bool(args.target_cui), tuple(sorted(set(args.target_marking))))
     try:
         client = DocbankClient(url, load_docbank_api_key(key_file))
         return publish_to_docbank(
@@ -1213,7 +1167,7 @@ def _sync_email_domain(
             ctx.bucket,
             eml_path,
             include_attachments=not args.no_attachments,
-            **ctx.floor.kwargs,
+            floor=ctx.floor,
         )
         summary["email"].extend(_stored_receipt_rows(stored_eml, **_EML_ROWS))
     if profile.email_queries:
@@ -1317,9 +1271,7 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
 
     if "dropbox" in requested:
         for drop_path in profile.dropbox_paths:
-            summary["dropbox"].append(
-                scan_dropbox(bucket, drop_path, system=profile.dropbox_system, **floor.kwargs)
-            )
+            summary["dropbox"].append(scan_dropbox(bucket, drop_path, system=profile.dropbox_system, floor=floor))
     if "email" in requested:
         _sync_email_domain(args, ctx, profile, summary)
     _sync_atlassian_domains(args, ctx, profile, requested, summary)
@@ -1332,7 +1284,7 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
                 drive_client,
                 roots=profile.gdrive_collect_roots,
                 allowed_roots=_gdrive_allowed_roots(profile),
-                handling=floor.handling,
+                floor=floor,
                 limit=args.limit,
             )
         )
@@ -1468,8 +1420,8 @@ def _run_federation_command(args: argparse.Namespace) -> None:
 def _run_init_instance_domain(args: argparse.Namespace) -> int:
     _print_json(
         init_instance(
-            instance_root=_effective_root(args),
-            profiles_config=_effective_profiles_config(args),
+            instance_root=args.root,
+            profiles_config=args.profiles_config,
             instance_name=args.instance_name,
         )
     )
@@ -1478,8 +1430,8 @@ def _run_init_instance_domain(args: argparse.Namespace) -> int:
 
 def _run_profile_domain(args: argparse.Namespace) -> int:
     manifest = load_profiles_manifest(
-        instance_root=_effective_root(args),
-        profiles_config=_effective_profiles_config(args),
+        instance_root=args.root,
+        profiles_config=args.profiles_config,
     )
     if args.action == "list":
         _print_json(
@@ -1501,8 +1453,8 @@ def _run_profile_domain(args: argparse.Namespace) -> int:
     elif args.action == "show":
         prof = resolve_profile(
             args.profile_name,
-            instance_root=_effective_root(args),
-            profiles_config=_effective_profiles_config(args),
+            instance_root=args.root,
+            profiles_config=args.profiles_config,
         )
         _print_json(prof.to_dict())
     elif args.action == "validate":
@@ -1628,7 +1580,7 @@ def _run_bucket_domain(args: argparse.Namespace, active_profile: ProfileConfig |
 
 def _run_dropbox_domain(args: argparse.Namespace, active_profile: ProfileConfig | None, _cursor_profile: str) -> int:
     ctx = _collect_context(args, active_profile, cursors=False)
-    _print_json(scan_dropbox(ctx.bucket, args.dropbox_dir, system=args.system, **ctx.floor.kwargs))
+    _print_json(scan_dropbox(ctx.bucket, args.dropbox_dir, system=args.system, floor=ctx.floor))
     return 0
 
 
@@ -1639,7 +1591,7 @@ def _run_gdrive_domain(args: argparse.Namespace, active_profile: ProfileConfig |
         _build_gdrive_client(args.gdrive_config, args.rclone_remote),
         roots=args.roots,
         allowed_roots=_gdrive_allowed_roots(active_profile),
-        handling=ctx.floor.handling,
+        floor=ctx.floor,
         limit=args.limit,
     )
     _print_json(report)
@@ -1647,13 +1599,13 @@ def _run_gdrive_domain(args: argparse.Namespace, active_profile: ProfileConfig |
 
 
 def _run_email_domain(args: argparse.Namespace, active_profile: ProfileConfig | None, cursor_profile_name: str) -> int:
-    rclone_remote = getattr(args, "sub_rclone_remote", None) or args.rclone_remote
+    rclone_remote = args.rclone_remote
     if args.action == "setup":
         cfg_path = save_mail_setup(args.webapp_url, rclone_remote=rclone_remote, config_file=args.config)
         _print_json({"config_path": str(cfg_path), "status": "saved"})
         return 0
     if args.action == "eml-list":
-        for msg in list_local_eml(args.inbox_dir, limit=args.max_results):
+        for msg in list_local_eml(args.inbox_dir, limit=args.limit):
             print(f"{msg['id']}\t{msg['date'][:31]}\t{msg['from'][:40]}\t{msg['subject']}")
         return 0
     if args.action == "eml-get":
@@ -1669,7 +1621,7 @@ def _run_email_domain(args: argparse.Namespace, active_profile: ProfileConfig | 
             args.source_path,
             system=args.system,
             include_attachments=not args.no_attachments,
-            **ctx.floor.kwargs,
+            floor=ctx.floor,
         )
         _print_stored_receipts(stored, **_EML_ROWS)
         return 0
@@ -1678,7 +1630,7 @@ def _run_email_domain(args: argparse.Namespace, active_profile: ProfileConfig | 
     if args.action == "whoami":
         _print_json(client.whoami())
     elif args.action == "search":
-        for m in client.search_messages(args.query, max_results=args.max_results):
+        for m in client.search_messages(args.query, max_results=args.limit):
             print(
                 f"{m['id']}\t{m.get('thread', '')}\t{str(m.get('date') or '')[:31]}\t"
                 f"{str(m.get('from') or '')[:40]}\t{m.get('subject', '')}"
@@ -1700,7 +1652,7 @@ def _run_email_domain(args: argparse.Namespace, active_profile: ProfileConfig | 
             incremental=args.incremental,
             message_ids=args.message_ids,
             query=args.query,
-            max_results=args.max_results,
+            max_results=args.limit,
         )
         _print_stored_receipts(stored, **_GMAIL_ROWS)
     return 0
@@ -1710,7 +1662,7 @@ def _run_jira_domain(args: argparse.Namespace, active_profile: ProfileConfig | N
     allow_projects = active_profile.jira_allow_projects if active_profile is not None else None
     if args.action == "collect-xml":
         ctx = _collect_context(args, active_profile, cursors=False)
-        stored = collect_jira_xml(ctx.bucket, args.source_path, allow_projects=allow_projects, **ctx.floor.kwargs)
+        stored = collect_jira_xml(ctx.bucket, args.source_path, allow_projects=allow_projects, floor=ctx.floor)
         _print_stored_receipts(stored, id_field="key", include_completeness=False)
         return 0
 
@@ -1849,8 +1801,8 @@ def run(argv: list[str] | None = None) -> int:
         if pre_handler is not None:
             return pre_handler(args)
 
-        explicit_profile_name = (_effective_profile_name(args) or os.environ.get(ENV_PROFILE, "")).strip() or None
-        if args.domain == "status" or (args.domain == "bucket" and args.action == "status"):
+        explicit_profile_name = (args.profile or os.environ.get(ENV_PROFILE, "")).strip() or None
+        if (args.domain, getattr(args, "action", None)) in (("status", None), ("bucket", "status")):
             return _run_status_domain(args, explicit_profile_name)
 
         active_profile: ProfileConfig | None = None

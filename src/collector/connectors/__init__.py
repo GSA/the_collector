@@ -11,7 +11,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from collector.bucket import assert_safe_storage_path
+from collector.bucket import (
+    AttachmentInput,
+    CollectorBucket,
+    RenditionInput,
+    StoredReceipt,
+    assert_safe_storage_path,
+)
+from collector.constants import DEFAULT_OVERLAP_SECONDS
+from collector.cursors import CursorStore
+from collector.handling import HandlingFloor, detect_handling
 
 HttpOpener = Callable[[urllib.request.Request, int], bytes]
 
@@ -149,24 +158,132 @@ def select_unretained[Item, Hit, Cursor](
     return items, hits
 
 
+@dataclass
+class IncrementalRun:
+    """State of one incremental collect run: scope, prior cursor, receipts, observed versions, skips.
+
+    `incremental` is set when a cursor is read and committed; `preflight` is set unless the run is a
+    full rescan. Plain functions drive the connector loops; this object only holds their shared state.
+    """
+
+    store: CursorStore
+    connector: str
+    scope_key: str
+    profile: str
+    overlap_seconds: int
+    incremental: bool
+    preflight: bool
+    stored: list[StoredReceipt] = field(default_factory=list)
+    observed_versions: list[str | None] = field(default_factory=list)
+    skipped_count: int = 0
+
+    @classmethod
+    def start(
+        cls,
+        bucket: CollectorBucket,
+        connector: str,
+        scope_key: str,
+        *,
+        incremental: bool,
+        full_rescan: bool,
+        profile: str = "default",
+        overlap_seconds: int = DEFAULT_OVERLAP_SECONDS,
+        cursor_store: CursorStore | None = None,
+    ) -> IncrementalRun:
+        use_incremental = bool(incremental and not full_rescan)
+        store = cursor_store or CursorStore(bucket)
+        return cls(
+            store=store,
+            connector=connector,
+            scope_key=scope_key,
+            profile=profile,
+            overlap_seconds=overlap_seconds,
+            incremental=use_incremental,
+            preflight=not full_rescan,
+        )
+
+    @property
+    def watermark(self) -> str | None:
+        """Prior cursor watermark of an incremental run; `None` on first run or when not incremental."""
+        if not self.incremental:
+            return None
+        prior = self.store.get_cursor(self.connector, self.scope_key, profile=self.profile)
+        return prior.watermark_updated_at if prior else None
+
+    def observe(self, version: str | None) -> None:
+        self.observed_versions.append(version)
+
+    def reuse(self, receipt: StoredReceipt) -> None:
+        """Keep an already-retained receipt and count it as skipped."""
+        self.stored.append(receipt)
+        self.skipped_count += 1
+
+    def record(self, receipt: StoredReceipt) -> None:
+        self.stored.append(receipt)
+
+    def commit(self, *, has_work: bool, **batch: Any) -> list[StoredReceipt]:
+        """Advance the cursor for an incremental run that had work, then return the stored receipts."""
+        if self.incremental and has_work:
+            self.store.commit_batch(
+                self.connector,
+                self.scope_key,
+                profile=self.profile,
+                observed_versions=self.observed_versions,
+                stored_receipts=self.stored,
+                skipped_count=self.skipped_count,
+                overlap_seconds=self.overlap_seconds,
+                **batch,
+            )
+        return self.stored
+
+
 def dedupe_nonempty_ids(values: Iterable[Any]) -> list[str]:
     """Strip, discard blanks, and deduplicate string identifiers while preserving order."""
     return list(dict.fromkeys(cleaned for raw in values if (cleaned := str(raw).strip())))
 
 
-def finalize_scan_result(
-    base_metadata: Mapping[str, Any],
+def record_remote_receipt(
+    bucket: CollectorBucket,
     *,
+    connector: str,
+    system: str,
+    instance: str | None,
+    upstream_id: str,
+    upstream_version: str | None,
+    locator: str,
+    artifact_bytes: bytes,
+    artifact_filename: str,
+    markdown_bytes: bytes,
+    floor: HandlingFloor,
+    base_metadata: Mapping[str, Any],
+    renditions: list[RenditionInput] | None = None,
+    attachments: list[AttachmentInput] | None = None,
     include_attachments: bool = True,
     errors: Sequence[str] = (),
-) -> tuple[str, dict[str, Any]]:
-    """Compute `(scan_completeness, metadata)` with standard attachment-skip and error fields."""
+) -> StoredReceipt:
+    """Record a JSON-artifact remote receipt; attachment errors make it `partial`, skipped attachments are flagged."""
     metadata = dict(base_metadata)
     if not include_attachments:
         metadata["attachments_skipped"] = True
     if errors:
         metadata["errors"] = list(errors)
-    return ("partial" if errors else "complete"), metadata
+    return bucket.record(
+        connector=connector,
+        origin_kind="declared-remote",
+        system=system,
+        instance=instance,
+        upstream_id=upstream_id,
+        upstream_version=upstream_version,
+        locator=locator,
+        artifact_bytes=artifact_bytes,
+        artifact_filename=artifact_filename,
+        artifact_mime="application/json",
+        renditions=renditions,
+        attachments=attachments,
+        handling=detect_handling(markdown_bytes, mime="text/markdown", floor=floor),
+        metadata=metadata,
+        scan_completeness="partial" if errors else "complete",
+    )
 
 
 def iter_local_source_files(

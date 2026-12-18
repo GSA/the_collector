@@ -21,13 +21,14 @@ from collector.constants import DIFF_CLASSIFICATIONS, DIFF_SCHEMA
 from collector.diff import (
     DiffError,
     DiffPolicy,
+    _field_delta,
     classify_receipt_diff,
     is_material_diff,
     normalize_markdown_sections,
     normalize_storage_xhtml,
     validate_diff,
 )
-from collector.handling import detect_handling
+from collector.handling import HandlingFloor, detect_handling
 
 DIFF_SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schemas" / "collector-diff-v1.schema.json"
 
@@ -183,6 +184,18 @@ class DiffSchemaAndNormalizationTests(unittest.TestCase):
         self.assertNotEqual(normalize_markdown_sections(req_v1), normalize_markdown_sections(req_v2))
 
 
+class FieldDeltaTests(unittest.TestCase):
+    def test_reports_sorted_added_removed_modified_and_change_flag(self) -> None:
+        delta, changed = _field_delta({"a": 1, "b": 2, "c": 3}, {"b": 2, "c": 4, "d": 5, "e": 6})
+        self.assertEqual(delta, {"added": ["d", "e"], "removed": ["a"], "modified": ["c"]})
+        self.assertTrue(changed)
+
+    def test_equal_maps_report_no_change(self) -> None:
+        delta, changed = _field_delta({"a": ("x", "y")}, {"a": ("x", "y")})
+        self.assertEqual(delta, {"added": [], "removed": [], "modified": []})
+        self.assertFalse(changed)
+
+
 class SourceAwareDiffClassificationTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -213,8 +226,7 @@ class SourceAwareDiffClassificationTests(unittest.TestCase):
         handling = detect_handling(
             md_bytes,
             mime="text/markdown",
-            explicit_cui=explicit_cui,
-            explicit_markings=explicit_markings or (),
+            floor=HandlingFloor("restricted", explicit_cui, tuple(explicit_markings or ())),
         )
         updated = str(fields.get("updated") or "").strip() or None
         return self.bucket.record(
@@ -261,7 +273,7 @@ class SourceAwareDiffClassificationTests(unittest.TestCase):
                 mime="application/xhtml+xml",
             ),
         ]
-        handling = detect_handling(md_bytes, mime="text/markdown", explicit_cui=explicit_cui)
+        handling = detect_handling(md_bytes, mime="text/markdown", floor=HandlingFloor("restricted", explicit_cui))
         return self.bucket.record(
             connector="confluence",
             origin_kind="declared-remote",
@@ -640,8 +652,7 @@ class SourceAwareDiffClassificationTests(unittest.TestCase):
             handling=detect_handling(
                 b"%PDF-1.4 binary payload v3 modified",
                 mime="application/pdf",
-                explicit_cui=True,
-                explicit_markings=["CUI//SP-PRVCY"],
+                floor=HandlingFloor("restricted", True, ("CUI//SP-PRVCY",)),
             ),
         ).receipt
         d_cui = classify_receipt_diff(pdf_v3_new_bytes, pdf_v4_cui, bucket=self.bucket)

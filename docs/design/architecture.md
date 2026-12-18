@@ -55,7 +55,7 @@ clean in both the product repo and instance clones:
 ```text
 <instance_root>/
   config/
-    profiles.example.json                   # Tracked synthetic template (collector.profiles/v1)
+    profiles.example.json                   # Optional tracked override of the packaged template (collector.profiles/v1)
     profiles.local.json                     # Gitignored 0600 live profile definitions
   .local/
     instance.json                           # Gitignored 0600 binding (collector.instance/v1)

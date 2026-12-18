@@ -10,13 +10,12 @@ are fetched, and nothing here ever writes to, moves, or deletes anything in Driv
 from __future__ import annotations
 
 import hashlib
-import json
 import mimetypes
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import PurePosixPath
 from typing import Any
 
-from collector.bucket import CollectorBucket, RenditionInput, StoredReceipt, canonical_json_bytes, write_private_bytes
+from collector.bucket import CollectorBucket, RenditionInput, StoredReceipt
 from collector.connectors.gdrive import DriveClient, DriveError, is_folder, is_shortcut
 from collector.constants import (
     GDRIVE_CONNECTOR,
@@ -33,7 +32,7 @@ from collector.constants import (
     GDRIVE_TEXT_EXPORTS,
 )
 from collector.cursors import preflight_upstream_version
-from collector.handling import detect_handling, guess_mime, sanitize_filename
+from collector.handling import HandlingFloor, detect_handling, guess_mime, sanitize_filename
 from collector.versions import VersionError, gdrive_binary_upstream_version, gdrive_native_upstream_version
 
 _LOST_STATUSES = {403, 404}
@@ -112,14 +111,12 @@ class _Collector:
         bucket: CollectorBucket,
         client: DriveClient,
         *,
-        handling: Mapping[str, Any],
+        floor: HandlingFloor,
         limit: int,
     ) -> None:
         self.bucket = bucket
         self.client = client
-        self.cui = bool(handling["cui"])
-        self.markings = list(handling["markings"])
-        self.source_scope = str(handling["source_scope"])
+        self.floor = floor
         self.limit = limit
         self.created: list[str] = []
         self.unchanged: list[str] = []
@@ -188,9 +185,7 @@ class _Collector:
             instance=GDRIVE_INSTANCE,
             upstream_id=str(meta["id"]),
             upstream_version=upstream_version,
-            explicit_cui=self.cui,
-            explicit_markings=self.markings,
-            source_scope=self.source_scope,
+            floor=self.floor,
         )
 
     def _record(
@@ -210,9 +205,7 @@ class _Collector:
         handling = detect_handling(
             handling_bytes,
             mime=handling_mime,
-            explicit_cui=self.cui,
-            explicit_markings=self.markings,
-            source_scope=self.source_scope,
+            floor=self.floor,
         )
         if errors:
             metadata["errors"] = errors
@@ -333,13 +326,13 @@ def collect_gdrive(
     *,
     roots: Iterable[str],
     allowed_roots: Sequence[str] | None = None,
-    handling: Mapping[str, Any],
+    floor: HandlingFloor,
     limit: int = GDRIVE_DEFAULT_COLLECT_LIMIT,
 ) -> dict[str, Any]:
     """Collect every non-trashed file under each root folder or shared drive into the bucket."""
     root_ids = validate_collect_roots(roots, allowed=allowed_roots)
     bucket.initialize()
-    state = _Collector(bucket, client, handling=handling, limit=limit)
+    state = _Collector(bucket, client, floor=floor, limit=limit)
     reports: list[dict[str, Any]] = []
     for root in root_ids:
         try:
@@ -374,15 +367,12 @@ def _reconcile(
     removed and access-revoked files alike, so this reports "not observed", never "deleted". Receipts and blobs
     stay untouched. A partial run only adds observations, so it can never cause a false report.
     """
-    path = bucket.root / "state" / GDRIVE_OBSERVED_FILENAME
     with bucket.lock():
-        previous: dict[str, set[str]] = {}
-        if path.is_file() and not path.is_symlink():
-            try:
-                raw = json.loads(path.read_text(encoding="utf-8")).get("roots", {})
-                previous = {str(r): {str(i) for i in ids} for r, ids in raw.items()}
-            except OSError, ValueError, AttributeError:
-                previous = {}  # unreadable state is rebuilt by the next complete run
+        try:
+            raw = bucket.load_observed_state(GDRIVE_OBSERVED_FILENAME).get("roots", {})
+            previous = {str(r): {str(i) for i in ids} for r, ids in raw.items()}
+        except AttributeError:
+            previous = {}  # unreadable state is rebuilt by the next complete run
         current = {root: set(ids) for root, ids in previous.items()}
         moved_in = set().union(*seen_by_root.values()) if seen_by_root else set()
         for root, ids in seen_by_root.items():
@@ -404,7 +394,7 @@ def _reconcile(
                         name = str(receipt["metadata"].get("name", ""))
                         missing.append({"file_id": file_id, "receipt_id": receipt["receipt_id"], "name": name})
         payload = {"schema": GDRIVE_OBSERVED_SCHEMA, "roots": {r: sorted(ids) for r, ids in sorted(current.items())}}
-        write_private_bytes(path, canonical_json_bytes(payload))
+        bucket.save_observed_state(GDRIVE_OBSERVED_FILENAME, payload)
     return sorted(missing, key=lambda m: m["file_id"])
 
 

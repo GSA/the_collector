@@ -21,11 +21,12 @@ from collector.bucket import (
 from collector.connectors import (
     ConnectorError,
     HttpOpener,
+    IncrementalRun,
     dedupe_nonempty_ids,
-    finalize_scan_result,
     http_get_bytes,
     http_get_json,
     iter_local_source_files,
+    record_remote_receipt,
     select_unretained,
 )
 from collector.constants import CONFLUENCE_CONNECTOR, DEFAULT_OVERLAP_SECONDS, JIRA_CONNECTOR, JIRA_KEY_RE
@@ -37,6 +38,8 @@ from collector.cursors import (
     preflight_upstream_version,
 )
 from collector.handling import (
+    DEFAULT_FLOOR,
+    HandlingFloor,
     adf_to_text,
     detect_handling,
     guess_mime,
@@ -437,9 +440,7 @@ class AtlassianClient:
         *,
         limit: int,
         include_attachments: bool,
-        explicit_cui: bool,
-        explicit_markings: list[str],
-        source_scope: str,
+        floor: HandlingFloor,
         seen_keys: set[str],
         allow_projects: Sequence[str] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, StoredReceipt]]:
@@ -490,9 +491,7 @@ class AtlassianClient:
                 expected_attachment_ids=exp_atts,
                 expected_comment_ids=exp_comms,
                 require_attachments_collected=include_attachments,
-                explicit_cui=explicit_cui,
-                explicit_markings=explicit_markings,
-                source_scope=source_scope,
+                floor=floor,
             )
 
         return select_unretained(
@@ -515,9 +514,7 @@ class AtlassianClient:
         watermark_updated_at: str | None,
         overlap_seconds: int,
         include_attachments: bool,
-        explicit_cui: bool,
-        markings_list: list[str],
-        source_scope: str,
+        floor: HandlingFloor,
         allow_projects: Sequence[str] | None,
     ) -> tuple[list[str], set[str], dict[str, str | None], dict[str, StoredReceipt]]:
         target_keys = list(base_keys)
@@ -533,9 +530,7 @@ class AtlassianClient:
                 effective_jql,
                 limit=limit,
                 include_attachments=include_attachments,
-                explicit_cui=explicit_cui,
-                explicit_markings=markings_list,
-                source_scope=source_scope,
+                floor=floor,
                 seen_keys=set(target_keys),
                 allow_projects=allow_projects,
             )
@@ -583,9 +578,7 @@ class AtlassianClient:
         issue: dict[str, Any],
         updated: str | None,
         include_attachments: bool,
-        explicit_cui: bool,
-        markings_list: list[str],
-        source_scope: str,
+        floor: HandlingFloor,
     ) -> StoredReceipt:
         fields = issue.get("fields") or {}
         raw_json = canonical_json_bytes(issue)
@@ -598,25 +591,9 @@ class AtlassianClient:
         attachments, errors = (
             self._collect_jira_attachments(fields.get("attachment") or []) if include_attachments else ([], [])
         )
-        handling = detect_handling(
-            md_bytes,
-            mime="text/markdown",
-            explicit_cui=explicit_cui,
-            explicit_markings=markings_list,
-            source_scope=source_scope,
-        )
-        completeness, metadata = finalize_scan_result(
-            {
-                "issue_id": str(issue.get("id") or ""),
-                "issue_key": key,
-                "status": str((fields.get("status") or {}).get("name") or ""),
-            },
-            include_attachments=include_attachments,
-            errors=errors,
-        )
-        return bucket.record(
+        return record_remote_receipt(
+            bucket,
             connector=JIRA_CONNECTOR,
-            origin_kind="declared-remote",
             system="jira",
             instance=self.base_url,
             upstream_id=key,
@@ -624,12 +601,17 @@ class AtlassianClient:
             locator=f"{self.base_url}/browse/{key}",
             artifact_bytes=raw_json,
             artifact_filename=f"{key}.json",
-            artifact_mime="application/json",
+            markdown_bytes=md_bytes,
+            floor=floor,
+            base_metadata={
+                "issue_id": str(issue.get("id") or ""),
+                "issue_key": key,
+                "status": str((fields.get("status") or {}).get("name") or ""),
+            },
             renditions=renditions,
             attachments=attachments,
-            handling=handling,
-            metadata=metadata,
-            scan_completeness=completeness,
+            include_attachments=include_attachments,
+            errors=errors,
         )
 
     def collect_jira_issues(
@@ -640,9 +622,7 @@ class AtlassianClient:
         jql: str | None = None,
         limit: int = 50,
         include_attachments: bool = True,
-        explicit_cui: bool = False,
-        explicit_markings: Iterable[str] = (),
-        source_scope: str = "restricted",
+        floor: HandlingFloor = DEFAULT_FLOOR,
         allow_projects: Sequence[str] | None = None,
         incremental: bool = False,
         full_rescan: bool = False,
@@ -654,42 +634,40 @@ class AtlassianClient:
         if allow_projects is not None:
             for key in key_list:
                 assert_jira_key_allowed(key, allow_projects, error_cls=AtlassianError)
-        markings_list = list(explicit_markings)
-        use_incremental = bool(incremental and not full_rescan)
-        use_preflight = not full_rescan
-        store = cursor_store or CursorStore(bucket)
-        scope_key = build_scope_key(
-            "jira",
-            instance=self.base_url,
-            jql=jql,
-            keys=key_list,
-            include_attachments=include_attachments,
+        run = IncrementalRun.start(
+            bucket,
+            JIRA_CONNECTOR,
+            build_scope_key(
+                "jira",
+                instance=self.base_url,
+                jql=jql,
+                keys=key_list,
+                include_attachments=include_attachments,
+            ),
+            incremental=incremental,
+            full_rescan=full_rescan,
+            profile=profile,
+            overlap_seconds=overlap_seconds,
+            cursor_store=cursor_store,
         )
-        prior_cursor = store.get_cursor("jira", scope_key, profile=profile) if use_incremental else None
         target_keys, jql_keys, search_versions, preflight_hits = self._discover_jira_targets(
             bucket,
             base_keys=key_list,
             jql=jql,
             limit=limit,
-            use_incremental=use_incremental,
-            watermark_updated_at=prior_cursor.watermark_updated_at if prior_cursor else None,
+            use_incremental=run.incremental,
+            watermark_updated_at=run.watermark,
             overlap_seconds=overlap_seconds,
             include_attachments=include_attachments,
-            explicit_cui=explicit_cui,
-            markings_list=markings_list,
-            source_scope=source_scope,
+            floor=floor,
             allow_projects=allow_projects,
         )
 
-        stored: list[StoredReceipt] = []
-        observed_versions: list[str | None] = []
-        skipped_count = 0
         for key in target_keys:
-            if use_preflight and key in preflight_hits:
-                stored.append(preflight_hits[key])
+            if run.preflight and key in preflight_hits:
+                run.reuse(preflight_hits[key])
                 if key in jql_keys:
-                    observed_versions.append(search_versions.get(key))
-                skipped_count += 1
+                    run.observe(search_versions.get(key))
                 continue
 
             issue = self.get_jira_issue(key, allow_projects=allow_projects)
@@ -697,9 +675,9 @@ class AtlassianClient:
             updated = str(fields.get("updated") or "").strip() or None
             if key in jql_keys:
                 # Advance query watermark only to the search-time frontier, never post-search detail timestamp
-                observed_versions.append(search_versions.get(key) or updated)
+                run.observe(search_versions.get(key) or updated)
 
-            if use_preflight and updated is not None:
+            if run.preflight and updated is not None:
                 exp_atts = (
                     [
                         str(a.get("id") or sanitize_filename(str(a.get("filename") or "attachment")))
@@ -719,39 +697,24 @@ class AtlassianClient:
                     expected_attachment_ids=exp_atts,
                     expected_comment_ids=exp_comms,
                     require_attachments_collected=include_attachments,
-                    explicit_cui=explicit_cui,
-                    explicit_markings=markings_list,
-                    source_scope=source_scope,
+                    floor=floor,
                 )
                 if hit is not None:
-                    stored.append(hit)
-                    skipped_count += 1
+                    run.reuse(hit)
                     continue
 
-            stored.append(
+            run.record(
                 self._record_jira_issue(
                     bucket,
                     key=key,
                     issue=issue,
                     updated=updated,
                     include_attachments=include_attachments,
-                    explicit_cui=explicit_cui,
-                    markings_list=markings_list,
-                    source_scope=source_scope,
+                    floor=floor,
                 )
             )
 
-        if use_incremental and (key_list or (jql and limit > 0)):
-            store.commit_batch(
-                "jira",
-                scope_key,
-                profile=profile,
-                observed_versions=observed_versions,
-                stored_receipts=stored,
-                skipped_count=skipped_count,
-                overlap_seconds=overlap_seconds,
-            )
-        return stored
+        return run.commit(has_work=bool(key_list or (jql and limit > 0)))
 
     # --- Confluence read-only methods ---
 
@@ -867,9 +830,7 @@ class AtlassianClient:
         *,
         limit: int,
         include_attachments: bool,
-        explicit_cui: bool,
-        explicit_markings: list[str],
-        source_scope: str,
+        floor: HandlingFloor,
         seen_ids: set[str],
         allow_spaces: Sequence[str] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, StoredReceipt]]:
@@ -903,9 +864,7 @@ class AtlassianClient:
                 upstream_id=str(item["id"]),
                 upstream_version=str(ver_num),
                 require_attachments_collected=include_attachments,
-                explicit_cui=explicit_cui,
-                explicit_markings=explicit_markings,
-                source_scope=source_scope,
+                floor=floor,
             )
 
         return select_unretained(
@@ -942,9 +901,7 @@ class AtlassianClient:
         watermark_updated_at: str | None,
         overlap_seconds: int,
         include_attachments: bool,
-        explicit_cui: bool,
-        markings_list: list[str],
-        source_scope: str,
+        floor: HandlingFloor,
         allow_spaces: Sequence[str] | None,
     ) -> tuple[list[str], set[str], dict[str, str | None], dict[str, StoredReceipt]]:
         target_ids = list(base_ids)
@@ -960,9 +917,7 @@ class AtlassianClient:
                 effective_cql,
                 limit=limit,
                 include_attachments=include_attachments,
-                explicit_cui=explicit_cui,
-                explicit_markings=markings_list,
-                source_scope=source_scope,
+                floor=floor,
                 seen_ids=set(target_ids),
                 allow_spaces=allow_spaces,
             )
@@ -1027,9 +982,7 @@ class AtlassianClient:
         upstream_version: str | None,
         include_attachments: bool,
         attachment_page_limit: int,
-        explicit_cui: bool,
-        markings_list: list[str],
-        source_scope: str,
+        floor: HandlingFloor,
     ) -> StoredReceipt:
         webui = ((page.get("_links") or {}).get("webui") or f"/pages/{canonical_id}").lstrip("/")
         raw_json = canonical_json_bytes(page)
@@ -1058,25 +1011,9 @@ class AtlassianClient:
             if include_attachments
             else ([], [])
         )
-        handling = detect_handling(
-            md_bytes,
-            mime="text/markdown",
-            explicit_cui=explicit_cui,
-            explicit_markings=markings_list,
-            source_scope=source_scope,
-        )
-        completeness, metadata = finalize_scan_result(
-            {
-                "page_id": canonical_id,
-                "title": str(page.get("title") or ""),
-                "space_key": str((page.get("space") or {}).get("key") or ""),
-            },
-            include_attachments=include_attachments,
-            errors=errors,
-        )
-        return bucket.record(
+        return record_remote_receipt(
+            bucket,
             connector=CONFLUENCE_CONNECTOR,
-            origin_kind="declared-remote",
             system="confluence",
             instance=self.confluence_base,
             upstream_id=canonical_id,
@@ -1084,12 +1021,17 @@ class AtlassianClient:
             locator=f"{self.confluence_base}/{webui}",
             artifact_bytes=raw_json,
             artifact_filename=f"confluence-{canonical_id}.json",
-            artifact_mime="application/json",
+            markdown_bytes=md_bytes,
+            floor=floor,
+            base_metadata={
+                "page_id": canonical_id,
+                "title": str(page.get("title") or ""),
+                "space_key": str((page.get("space") or {}).get("key") or ""),
+            },
             renditions=renditions,
             attachments=attachments,
-            handling=handling,
-            metadata=metadata,
-            scan_completeness=completeness,
+            include_attachments=include_attachments,
+            errors=errors,
         )
 
     def collect_confluence(
@@ -1102,9 +1044,7 @@ class AtlassianClient:
         limit: int = 50,
         include_attachments: bool = True,
         attachment_page_limit: int = 100,
-        explicit_cui: bool = False,
-        explicit_markings: Iterable[str] = (),
-        source_scope: str = "restricted",
+        floor: HandlingFloor = DEFAULT_FLOOR,
         allow_spaces: Sequence[str] | None = None,
         incremental: bool = False,
         full_rescan: bool = False,
@@ -1115,44 +1055,42 @@ class AtlassianClient:
         if allow_spaces is not None and not tuple(s.strip() for s in allow_spaces if s.strip()):
             raise AtlassianError("Profile does not allow any Confluence spaces (fail-closed)")
         pid_list = dedupe_nonempty_ids(page_ids)
-        markings_list = list(explicit_markings)
-        use_incremental = bool(incremental and not full_rescan)
-        use_preflight = not full_rescan
-        store = cursor_store or CursorStore(bucket)
-        scope_key = build_scope_key(
-            "confluence",
-            instance=self.confluence_base,
-            space_key=space_key,
-            cql=cql,
-            page_ids=pid_list,
-            include_attachments=include_attachments,
+        run = IncrementalRun.start(
+            bucket,
+            CONFLUENCE_CONNECTOR,
+            build_scope_key(
+                "confluence",
+                instance=self.confluence_base,
+                space_key=space_key,
+                cql=cql,
+                page_ids=pid_list,
+                include_attachments=include_attachments,
+            ),
+            incremental=incremental,
+            full_rescan=full_rescan,
+            profile=profile,
+            overlap_seconds=overlap_seconds,
+            cursor_store=cursor_store,
         )
-        prior_cursor = store.get_cursor("confluence", scope_key, profile=profile) if use_incremental else None
         query_cql = self._resolve_confluence_query(space_key, cql, allow_spaces)
         target_ids, cql_ids, search_timestamps, preflight_hits = self._discover_confluence_targets(
             bucket,
             base_ids=pid_list,
             query_cql=query_cql,
             limit=limit,
-            use_incremental=use_incremental,
-            watermark_updated_at=prior_cursor.watermark_updated_at if prior_cursor else None,
+            use_incremental=run.incremental,
+            watermark_updated_at=run.watermark,
             overlap_seconds=overlap_seconds,
             include_attachments=include_attachments,
-            explicit_cui=explicit_cui,
-            markings_list=markings_list,
-            source_scope=source_scope,
+            floor=floor,
             allow_spaces=allow_spaces,
         )
 
-        stored: list[StoredReceipt] = []
-        observed_versions: list[str | None] = []
-        skipped_count = 0
         for pid in target_ids:
-            if use_preflight and pid in preflight_hits:
-                stored.append(preflight_hits[pid])
+            if run.preflight and pid in preflight_hits:
+                run.reuse(preflight_hits[pid])
                 if pid in cql_ids:
-                    observed_versions.append(search_timestamps.get(pid))
-                skipped_count += 1
+                    run.observe(search_timestamps.get(pid))
                 continue
 
             page = self.get_confluence_page(pid, allow_spaces=allow_spaces)
@@ -1162,9 +1100,9 @@ class AtlassianClient:
             upstream_version = str(version_num) if version_num is not None else None
             version_when = str(ver_obj.get("when") or ver_obj.get("createdAt") or "").strip() or None
             if pid in cql_ids:
-                observed_versions.append(search_timestamps.get(pid) or version_when)
+                run.observe(search_timestamps.get(pid) or version_when)
 
-            if use_preflight and upstream_version is not None:
+            if run.preflight and upstream_version is not None:
                 hit = preflight_upstream_version(
                     bucket,
                     connector=CONFLUENCE_CONNECTOR,
@@ -1173,16 +1111,13 @@ class AtlassianClient:
                     upstream_id=canonical_id,
                     upstream_version=upstream_version,
                     require_attachments_collected=include_attachments,
-                    explicit_cui=explicit_cui,
-                    explicit_markings=markings_list,
-                    source_scope=source_scope,
+                    floor=floor,
                 )
                 if hit is not None:
-                    stored.append(hit)
-                    skipped_count += 1
+                    run.reuse(hit)
                     continue
 
-            stored.append(
+            run.record(
                 self._record_confluence_page(
                     bucket,
                     canonical_id=canonical_id,
@@ -1190,32 +1125,18 @@ class AtlassianClient:
                     upstream_version=upstream_version,
                     include_attachments=include_attachments,
                     attachment_page_limit=attachment_page_limit,
-                    explicit_cui=explicit_cui,
-                    markings_list=markings_list,
-                    source_scope=source_scope,
+                    floor=floor,
                 )
             )
 
-        if use_incremental and (pid_list or (query_cql and limit > 0)):
-            store.commit_batch(
-                "confluence",
-                scope_key,
-                profile=profile,
-                observed_versions=observed_versions,
-                stored_receipts=stored,
-                skipped_count=skipped_count,
-                overlap_seconds=overlap_seconds,
-            )
-        return stored
+        return run.commit(has_work=bool(pid_list or (query_cql and limit > 0)))
 
 
 def collect_jira_xml(
     bucket: CollectorBucket,
     source_path: Path | str,
     *,
-    explicit_cui: bool = False,
-    explicit_markings: Iterable[str] = (),
-    source_scope: str = "restricted",
+    floor: HandlingFloor = DEFAULT_FLOOR,
     allow_projects: Sequence[str] | None = None,
 ) -> list[StoredReceipt]:
     """Ingest a local Jira RSS/XML file or directory of .xml files into the bucket."""
@@ -1237,9 +1158,7 @@ def collect_jira_xml(
         handling = detect_handling(
             raw_bytes,
             mime="application/xml",
-            explicit_cui=explicit_cui,
-            explicit_markings=explicit_markings,
-            source_scope=source_scope,
+            floor=floor,
         )
         site = parsed.get("site") or None
         locator = parsed.get("url") or xml_file.name

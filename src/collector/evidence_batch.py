@@ -24,15 +24,17 @@ from collector.bucket import (
     assert_safe_storage_path,
     blob_is_retained,
     canonical_json_bytes,
+    paths_overlap,
     read_regular_file_bytes,
     receipt_upstream_key,
     write_private_bytes,
 )
 from collector.changes import load_consumer_state, read_all_changes, validate_consumer_name
-from collector.constants import APP_SLUG, BATCH_MANIFEST_FILENAME, BATCH_SCHEMA, SOURCE_SCOPE_RANK
+from collector.constants import APP_SLUG, BATCH_MANIFEST_FILENAME, BATCH_SCHEMA
 from collector.cursors import normalize_watermark_iso
 from collector.export import _prepare_export_dir
-from collector.instance import HandlingFloor, ProfileConfig
+from collector.handling import HandlingFloor
+from collector.instance import ProfileConfig
 
 BATCH_BLOBS_DIRNAME = "blobs"
 _ISO_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
@@ -63,17 +65,13 @@ def upstream_effective_at(origin: Mapping[str, Any], upstream_version: str | Non
 
 def floor_violations(floor: HandlingFloor, handling: Mapping[str, Any], *, owner: str = "profile") -> list[str]:
     """Return why `handling` is stronger than `floor` (empty when within it). `owner` names the floor in messages."""
-    problems: list[str] = []
-    if SOURCE_SCOPE_RANK[handling["source_scope"]] > SOURCE_SCOPE_RANK[floor.source_scope]:
-        problems.append(
-            f"source_scope {handling['source_scope']!r} is stronger than the {owner}'s declared {floor.source_scope!r}"
-        )
-    if handling["cui"] and not floor.cui:
-        problems.append(f"CUI handling is stronger than the {owner}'s non-CUI declaration")
-    extra = sorted(set(handling["markings"]) - set(floor.markings))
-    if extra:
-        problems.append(f"markings not covered by the {owner} floor: {', '.join(extra)}")
-    return problems
+    declared = f"the {owner}'s declared {floor.source_scope!r}"
+    messages = {
+        "source_scope": lambda v: f"source_scope {v.detail!r} is stronger than {declared}",
+        "cui": lambda v: f"CUI handling is stronger than the {owner}'s non-CUI declaration",
+        "markings": lambda v: f"markings not covered by the {owner} floor: {', '.join(v.detail)}",
+    }
+    return [messages[v.kind](v) for v in floor.violations(handling)]
 
 
 def _assert_within_floor(floor: HandlingFloor, handling: Mapping[str, Any], *, receipt_id: str) -> None:
@@ -111,9 +109,8 @@ def _assert_event_matches_receipt(event: Mapping[str, Any], receipt: Mapping[str
 
 
 def _assert_destination_outside_bucket(dest: Path, bucket: CollectorBucket) -> None:
-    root = bucket.root
-    if dest == root or root in dest.parents or dest in root.parents:
-        raise BatchError(f"Batch destination {dest} must not overlap the bucket {root}")
+    if paths_overlap(dest, bucket.root):
+        raise BatchError(f"Batch destination {dest} must not overlap the bucket {bucket.root}")
 
 
 def _file_entry(role: str, ref: Mapping[str, Any], extra: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -194,138 +191,115 @@ def export_evidence_batch(
     lock, so concurrent stagings to one destination cannot prune each other's blobs.
     """
     with bucket.lock():
-        return _export_evidence_batch_locked(
-            bucket,
-            out_dir,
-            profile=profile,
-            consumer=consumer,
-            from_seq=from_seq,
-            to_seq=to_seq,
-            connector=connector,
-            system=system,
-            enforce_private=enforce_private,
-        )
+        consumer = validate_consumer_name(consumer)
+        assert_bucket_matches_profile(bucket, profile)
+        dest_path = assert_safe_storage_path(out_dir)
+        if dest_path != profile.outbox_dir and profile.outbox_dir not in dest_path.parents:
+            raise BatchError(
+                f"Batch destination {dest_path} must reside inside profile outbox_dir ({profile.outbox_dir})"
+            )
+        _assert_destination_outside_bucket(dest_path, bucket)
 
+        # Snapshot the feed once so events arriving mid-run stay pending for the next batch.
+        events = read_all_changes(bucket)
+        max_seq = events[-1]["seq"] if events else 0
+        start, end = resolve_window(bucket, consumer, from_seq, to_seq, max_seq)
+        if start > end:
+            return {
+                "staged": False,
+                "profile": profile.name,
+                "consumer": consumer,
+                "from_seq": start,
+                "to_seq": end,
+                "events": 0,
+            }
+        window = [ev for ev in events if start <= ev["seq"] <= end]
 
-def _export_evidence_batch_locked(
-    bucket: CollectorBucket,
-    out_dir: Path | str,
-    *,
-    profile: ProfileConfig,
-    consumer: str,
-    from_seq: int | None = None,
-    to_seq: int | None = None,
-    connector: str | None = None,
-    system: str | None = None,
-    enforce_private: bool = True,
-) -> dict[str, Any]:
-    consumer = validate_consumer_name(consumer)
-    assert_bucket_matches_profile(bucket, profile)
-    dest_path = assert_safe_storage_path(out_dir)
-    if dest_path != profile.outbox_dir and profile.outbox_dir not in dest_path.parents:
-        raise BatchError(f"Batch destination {dest_path} must reside inside profile outbox_dir ({profile.outbox_dir})")
-    _assert_destination_outside_bucket(dest_path, bucket)
+        manifest_events: list[dict[str, Any]] = []
+        refs_to_verify: dict[tuple[str, int], Mapping[str, Any]] = {}
+        to_stage: dict[str, Mapping[str, Any]] = {}
+        batch_complete = True
+        for ev in window:
+            if connector is not None and ev["origin"]["connector"] != connector:
+                continue
+            if system is not None and ev["origin"]["system"] != system:
+                continue
+            receipt = bucket.get_receipt(ev["receipt_id"])
+            _assert_event_matches_receipt(ev, receipt)
+            _assert_within_floor(profile.handling, receipt["handling"], receipt_id=receipt["receipt_id"])
+            files, refs = _receipt_files(receipt)
+            for ref in refs:
+                refs_to_verify[(ref["sha256"], ref["byte_length"])] = ref
+                to_stage.setdefault(ref["sha256"], ref)
+            if receipt["scan_completeness"] != "complete":
+                batch_complete = False
+            manifest_events.append(
+                {
+                    "seq": ev["seq"],
+                    "observed_at": ev["observed_at"],
+                    "upstream_effective_at": upstream_effective_at(
+                        receipt["origin"], receipt["origin"]["upstream_version"]
+                    ),
+                    "upstream_key": ev["upstream_key"],
+                    "origin": dict(ev["origin"]),
+                    "upstream_version": ev["upstream_version"],
+                    "receipt_id": ev["receipt_id"],
+                    "correction_of": ev["previous_receipt_id"],
+                    "classification": ev["classification"],
+                    "changed_fields": list(ev["changed_fields"]),
+                    "changed_sections": list(ev["changed_sections"]),
+                    "scan_completeness": receipt["scan_completeness"],
+                    "handling": dict(receipt["handling"]),
+                    "files": files,
+                }
+            )
 
-    # Snapshot the feed once so events arriving mid-run stay pending for the next batch.
-    events = read_all_changes(bucket)
-    max_seq = events[-1]["seq"] if events else 0
-    start, end = resolve_window(bucket, consumer, from_seq, to_seq, max_seq)
-    if start > end:
+        # Verify every retained blob (existence, length, SHA-256) before the output directory changes.
+        blob_bytes_total = 0
+        for ref in refs_to_verify.values():
+            bucket.read_blob(dict(ref))
+        for ref in to_stage.values():
+            blob_bytes_total += ref["byte_length"]
+
+        body: dict[str, Any] = {
+            "schema": BATCH_SCHEMA,
+            "producer": {"product": APP_SLUG, "collector_id": bucket.collector_id()},
+            "profile": profile.name,
+            "audience": profile.audience,
+            "consumer": consumer,
+            "handling_floor": profile.handling.to_dict(),
+            "window": {"from_seq": start, "to_seq": end},
+            "scan_completeness": "complete" if batch_complete else "partial",
+            "events": manifest_events,
+        }
+        batch_id = "batch-" + hashlib.sha256(canonical_json_bytes(body)).hexdigest()[:24]
+        manifest = {"batch_id": batch_id, **body}
+
+        dest = _prepare_export_dir(out_dir, enforce_private=enforce_private)
+        keep: set[str] = set()
+        for ref in to_stage.values():
+            rel = ref["blob_path"]
+            keep.add(rel)
+            target = assert_safe_storage_path(dest / rel)
+            if target.is_file() and not target.is_symlink():
+                if hashlib.sha256(target.read_bytes()).hexdigest() == ref["sha256"]:
+                    continue
+            write_private_bytes(target, bucket.read_blob(dict(ref)))
+        # Manifest last: a reader that sees batch.json always finds its blobs.
+        write_private_bytes(dest / BATCH_MANIFEST_FILENAME, canonical_json_bytes(manifest))
+        pruned = _prune_unreferenced_blobs(dest / BATCH_BLOBS_DIRNAME, keep)
+
         return {
-            "staged": False,
+            "staged": True,
+            "batch_dir": str(dest),
+            "batch_id": batch_id,
             "profile": profile.name,
             "consumer": consumer,
             "from_seq": start,
             "to_seq": end,
-            "events": 0,
+            "events": len(manifest_events),
+            "blobs": len(to_stage),
+            "blob_bytes": blob_bytes_total,
+            "pruned_blobs": pruned,
+            "scan_completeness": manifest["scan_completeness"],
         }
-    window = [ev for ev in events if start <= ev["seq"] <= end]
-
-    manifest_events: list[dict[str, Any]] = []
-    refs_to_verify: dict[tuple[str, int], Mapping[str, Any]] = {}
-    to_stage: dict[str, Mapping[str, Any]] = {}
-    batch_complete = True
-    for ev in window:
-        if connector is not None and ev["origin"]["connector"] != connector:
-            continue
-        if system is not None and ev["origin"]["system"] != system:
-            continue
-        receipt = bucket.get_receipt(ev["receipt_id"])
-        _assert_event_matches_receipt(ev, receipt)
-        _assert_within_floor(profile.handling, receipt["handling"], receipt_id=receipt["receipt_id"])
-        files, refs = _receipt_files(receipt)
-        for ref in refs:
-            refs_to_verify[(ref["sha256"], ref["byte_length"])] = ref
-            to_stage.setdefault(ref["sha256"], ref)
-        if receipt["scan_completeness"] != "complete":
-            batch_complete = False
-        manifest_events.append(
-            {
-                "seq": ev["seq"],
-                "observed_at": ev["observed_at"],
-                "upstream_effective_at": upstream_effective_at(
-                    receipt["origin"], receipt["origin"]["upstream_version"]
-                ),
-                "upstream_key": ev["upstream_key"],
-                "origin": dict(ev["origin"]),
-                "upstream_version": ev["upstream_version"],
-                "receipt_id": ev["receipt_id"],
-                "correction_of": ev["previous_receipt_id"],
-                "classification": ev["classification"],
-                "changed_fields": list(ev["changed_fields"]),
-                "changed_sections": list(ev["changed_sections"]),
-                "scan_completeness": receipt["scan_completeness"],
-                "handling": dict(receipt["handling"]),
-                "files": files,
-            }
-        )
-
-    # Verify every retained blob (existence, length, SHA-256) before the output directory changes.
-    blob_bytes_total = 0
-    for ref in refs_to_verify.values():
-        bucket.read_blob(dict(ref))
-    for ref in to_stage.values():
-        blob_bytes_total += ref["byte_length"]
-
-    body: dict[str, Any] = {
-        "schema": BATCH_SCHEMA,
-        "producer": {"product": APP_SLUG, "collector_id": bucket.collector_id()},
-        "profile": profile.name,
-        "audience": profile.audience,
-        "consumer": consumer,
-        "handling_floor": profile.handling.to_dict(),
-        "window": {"from_seq": start, "to_seq": end},
-        "scan_completeness": "complete" if batch_complete else "partial",
-        "events": manifest_events,
-    }
-    batch_id = "batch-" + hashlib.sha256(canonical_json_bytes(body)).hexdigest()[:24]
-    manifest = {"batch_id": batch_id, **body}
-
-    dest = _prepare_export_dir(out_dir, enforce_private=enforce_private)
-    keep: set[str] = set()
-    for ref in to_stage.values():
-        rel = ref["blob_path"]
-        keep.add(rel)
-        target = assert_safe_storage_path(dest / rel)
-        if target.is_file() and not target.is_symlink():
-            if hashlib.sha256(target.read_bytes()).hexdigest() == ref["sha256"]:
-                continue
-        write_private_bytes(target, bucket.read_blob(dict(ref)))
-    # Manifest last: a reader that sees batch.json always finds its blobs.
-    write_private_bytes(dest / BATCH_MANIFEST_FILENAME, canonical_json_bytes(manifest))
-    pruned = _prune_unreferenced_blobs(dest / BATCH_BLOBS_DIRNAME, keep)
-
-    return {
-        "staged": True,
-        "batch_dir": str(dest),
-        "batch_id": batch_id,
-        "profile": profile.name,
-        "consumer": consumer,
-        "from_seq": start,
-        "to_seq": end,
-        "events": len(manifest_events),
-        "blobs": len(to_stage),
-        "blob_bytes": blob_bytes_total,
-        "pruned_blobs": pruned,
-        "scan_completeness": manifest["scan_completeness"],
-    }

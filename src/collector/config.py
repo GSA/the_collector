@@ -6,14 +6,13 @@ import datetime as dt
 import json
 import os
 import re
-import stat
 import subprocess
 import urllib.parse
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from collector.bucket import BucketError, write_private_bytes
+from collector.bucket import BucketError, read_regular_file_bytes, write_private_bytes
 from collector.constants import (
     APP_NAME,
     ATLASSIAN_ENV_FILENAMES,
@@ -66,24 +65,16 @@ def config_search_dirs(environ: Mapping[str, str] | None = None) -> list[Path]:
     return dirs
 
 
-def _checked_config_file(path: Path | str, *, require_private_mode: bool = True) -> Path:
-    """Return `path` expanded once it is a regular, non-symlink file (owner-only unless relaxed)."""
-    file_path = Path(path).expanduser()
-    try:
-        st = file_path.stat(follow_symlinks=False)
-    except FileNotFoundError as exc:
-        raise ConfigError(f"Configuration file does not exist: {file_path}") from exc
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise ConfigError(f"Configuration file must be a regular non-symlink file: {file_path}")
-    if require_private_mode and (st.st_mode & (stat.S_IRWXG | stat.S_IRWXO)):
-        raise ConfigError(f"{file_path} must have 0600 permissions (run: chmod 600 {file_path})")
-    return file_path
+def _read_config_text(path: Path | str, *, require_private_mode: bool = True) -> str:
+    """Read a regular, non-symlink configuration file (owner-only unless relaxed)."""
+    return read_regular_file_bytes(
+        path, error_cls=ConfigError, require_private_mode=require_private_mode, check_ancestors=False
+    ).decode("utf-8")
 
 
 def parse_env_file(path: Path | str, *, require_private_mode: bool = True) -> dict[str, str]:
-    file_path = _checked_config_file(path, require_private_mode=require_private_mode)
     values: dict[str, str] = {}
-    for raw_line in file_path.read_text(encoding="utf-8").splitlines():
+    for raw_line in _read_config_text(path, require_private_mode=require_private_mode).splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -101,8 +92,8 @@ def parse_env_file(path: Path | str, *, require_private_mode: bool = True) -> di
 
 def load_docbank_api_key(path: Path | str) -> str:
     """Read a docbank API key from an owner-only (0600) file holding the key, or `DOCBANK_API_KEY=<key>`."""
-    file_path = _checked_config_file(path)
-    lines = [ln.strip() for ln in file_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    file_path = Path(path).expanduser()
+    lines = [ln.strip() for ln in _read_config_text(file_path).splitlines() if ln.strip()]
     if len(lines) != 1:
         raise ConfigError(f"{file_path} must hold exactly one docbank API key")
     key = lines[0].removeprefix("DOCBANK_API_KEY=").strip().strip("'\"")
@@ -151,24 +142,40 @@ def _load_first_matching_file(
     return {}, None
 
 
+def _load_env_config(
+    filenames: Iterable[str],
+    keys: Mapping[str, tuple[str, ...]],
+    *,
+    config_file: Path | str | None,
+    environ: Mapping[str, str],
+) -> dict[str, str | None]:
+    """Resolve each `keys` field from `environ`, then the first matching 0600 env file; add `config_path`."""
+    file_vals, source_path = _load_first_matching_file(
+        filenames,
+        explicit_file=config_file,
+        require_private_mode=True,
+        environ=environ,
+    )
+    values: dict[str, str | None] = {name: _first_set(names, environ, file_vals) for name, names in keys.items()}
+    values["config_path"] = str(source_path) if source_path else None
+    return values
+
+
 def load_mail_config(
     *,
     config_file: Path | str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, str | None]:
-    env = os.environ if environ is None else environ
-    file_vals, source_path = _load_first_matching_file(
+    return _load_env_config(
         MAIL_ENV_FILENAMES,
-        explicit_file=config_file,
-        require_private_mode=True,
-        environ=env,
+        {
+            "webapp_url": ENV_MAIL_WEBAPP_URL,
+            "bearer_token": ENV_MAIL_BEARER_TOKEN,
+            "rclone_remote": ENV_MAIL_RCLONE_REMOTE,
+        },
+        config_file=config_file,
+        environ=os.environ if environ is None else environ,
     )
-    return {
-        "webapp_url": _first_set(ENV_MAIL_WEBAPP_URL, env, file_vals),
-        "bearer_token": _first_set(ENV_MAIL_BEARER_TOKEN, env, file_vals),
-        "rclone_remote": _first_set(ENV_MAIL_RCLONE_REMOTE, env, file_vals),
-        "config_path": str(source_path) if source_path else None,
-    }
 
 
 def load_atlassian_config(
@@ -177,36 +184,27 @@ def load_atlassian_config(
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, str | None]:
     env = os.environ if environ is None else environ
-    file_vals, source_path = _load_first_matching_file(
+    cfg = _load_env_config(
         ATLASSIAN_ENV_FILENAMES,
-        explicit_file=config_file,
-        require_private_mode=True,
+        {
+            "base_url": ENV_ATLASSIAN_BASE,
+            "confluence_base": ENV_CONFLUENCE_BASE,
+            "email": ENV_ATLASSIAN_EMAIL,
+            "token": ENV_ATLASSIAN_TOKEN,
+        },
+        config_file=config_file,
         environ=env,
     )
-    base_url = _first_set(ENV_ATLASSIAN_BASE, env, file_vals)
-    if base_url:
-        base_url = base_url.rstrip("/")
-    confluence_base = _first_set(ENV_CONFLUENCE_BASE, env, file_vals)
-    if confluence_base:
-        confluence_base = confluence_base.rstrip("/")
-    elif base_url:
-        # Atlassian Cloud serves Confluence under <base>/wiki by default.
-        confluence_base = f"{base_url}/wiki"
-    email_addr = _first_set(ENV_ATLASSIAN_EMAIL, env, file_vals)
-    token = _first_set(ENV_ATLASSIAN_TOKEN, env, file_vals)
-    if not base_url or not email_addr or not token:
+    if not cfg["base_url"] or not cfg["email"] or not cfg["token"]:
         expected = config_file or (primary_config_dir(env) / ATLASSIAN_ENV_FILENAMES[0])
         raise ConfigError(
             "Missing Atlassian base URL, email, or API token. "
             f"Configure {expected} (mode 0600) or environment variables."
         )
-    return {
-        "base_url": base_url,
-        "confluence_base": confluence_base,
-        "email": email_addr,
-        "token": token,
-        "config_path": str(source_path) if source_path else None,
-    }
+    cfg["base_url"] = cfg["base_url"].rstrip("/")
+    # Atlassian Cloud serves Confluence under <base>/wiki by default.
+    cfg["confluence_base"] = cfg["confluence_base"].rstrip("/") if cfg["confluence_base"] else f"{cfg['base_url']}/wiki"
+    return cfg
 
 
 def load_gdrive_config(
@@ -215,18 +213,12 @@ def load_gdrive_config(
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, str | None]:
     """Resolve the read-only Google Drive token source (bearer token or rclone remote) from env or gdrive.env."""
-    env = os.environ if environ is None else environ
-    file_vals, source_path = _load_first_matching_file(
+    return _load_env_config(
         GDRIVE_ENV_FILENAMES,
-        explicit_file=config_file,
-        require_private_mode=True,
-        environ=env,
+        {"bearer_token": ENV_GDRIVE_BEARER_TOKEN, "rclone_remote": ENV_GDRIVE_RCLONE_REMOTE},
+        config_file=config_file,
+        environ=os.environ if environ is None else environ,
     )
-    return {
-        "bearer_token": _first_set(ENV_GDRIVE_BEARER_TOKEN, env, file_vals),
-        "rclone_remote": _first_set(ENV_GDRIVE_RCLONE_REMOTE, env, file_vals),
-        "config_path": str(source_path) if source_path else None,
-    }
 
 
 def resolve_rclone_bearer_token(
@@ -303,31 +295,26 @@ def load_servicenow_config(
     Credentials come from the environment or a `0600` `servicenow.env`; they are never passed as arguments.
     """
     env = os.environ if environ is None else environ
-    file_vals, source_path = _load_first_matching_file(
+    cfg = _load_env_config(
         SERVICENOW_ENV_FILENAMES,
-        explicit_file=config_file,
-        require_private_mode=True,
+        {
+            "base_url": ENV_SERVICENOW_BASE,
+            "bearer_token": ENV_SERVICENOW_BEARER_TOKEN,
+            "user": ENV_SERVICENOW_USER,
+            "password": ENV_SERVICENOW_PASSWORD,
+        },
+        config_file=config_file,
         environ=env,
     )
-    base_url = _first_set(ENV_SERVICENOW_BASE, env, file_vals)
-    token = _first_set(ENV_SERVICENOW_BEARER_TOKEN, env, file_vals)
-    user = _first_set(ENV_SERVICENOW_USER, env, file_vals)
-    password = _first_set(ENV_SERVICENOW_PASSWORD, env, file_vals)
-    if not base_url or not (token or (user and password)):
+    if not cfg["base_url"] or not (cfg["bearer_token"] or (cfg["user"] and cfg["password"])):
         expected = config_file or (primary_config_dir(env) / SERVICENOW_ENV_FILENAMES[0])
         raise ConfigError(
             "Missing ServiceNow instance URL or credentials (bearer token, or user and password). "
             f"Configure {expected} (mode 0600) or environment variables."
         )
-    base_url = base_url.rstrip("/")
+    cfg["base_url"] = base_url = cfg["base_url"].rstrip("/")
     parsed = urllib.parse.urlparse(base_url)
     loopback = parsed.hostname in {"localhost", "127.0.0.1", "::1"}
     if not parsed.hostname or parsed.scheme not in {"https", "http"} or (parsed.scheme == "http" and not loopback):
         raise ConfigError("ServiceNow base URL must be https (plain http is allowed only for loopback)")
-    return {
-        "base_url": base_url,
-        "bearer_token": token,
-        "user": user,
-        "password": password,
-        "config_path": str(source_path) if source_path else None,
-    }
+    return cfg

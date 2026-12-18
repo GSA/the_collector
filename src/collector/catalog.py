@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from collector.bucket import BucketError, assert_safe_storage_path, utc_now_iso
 from collector.constants import CATALOG_RELATIVE, CATALOG_SCHEMA, UTC_ISO_RE
+from collector.sqlite_cache import build_private_cache, open_readonly, read_meta
 
 if TYPE_CHECKING:
     from collector.bucket import CollectorBucket
@@ -159,26 +160,16 @@ class Catalog:
 
     def _latest_ids(self) -> set[str]:
         """Read latest receipt ids from `index/by-upstream/` without loading receipts."""
-        index_dir = assert_safe_storage_path(self.bucket.upstream_index_dir)
-        latest: set[str] = set()
-        if index_dir.is_dir():
-            for idx_file in index_dir.glob("*.json"):
-                assert_safe_storage_path(idx_file)
-                latest_id = json.loads(idx_file.read_text(encoding="utf-8")).get("latest_receipt_id")
-                if latest_id:
-                    latest.add(latest_id)
-        return latest
+        return {e["latest_receipt_id"] for e in self.bucket.iter_upstream_entries() if e.get("latest_receipt_id")}
 
     # -- connection helpers ---------------------------------------------------
 
     def _open_readonly(self) -> sqlite3.Connection:
         path = assert_safe_storage_path(self.path)
-        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
-        conn.row_factory = sqlite3.Row
-        return conn
+        return open_readonly(path, row_factory=True)
 
     def _catalog_seq(self, conn: sqlite3.Connection) -> int:
-        meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+        meta = read_meta(conn)
         if meta.get("schema") != CATALOG_SCHEMA:
             raise CatalogError(f"Unsupported catalog schema: {meta.get('schema')!r}")
         return int(meta["change_seq"])
@@ -209,32 +200,23 @@ class Catalog:
             seq = self.feed_seq()
             receipts = self.bucket.iter_receipts()
             latest_ids = self._latest_ids()
-            target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            os.chmod(target.parent, 0o700)
-            tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
-            tmp.unlink(missing_ok=True)
-            os.close(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600))
-            try:
-                with contextlib.closing(sqlite3.connect(tmp)) as conn:
-                    conn.executescript(_DDL)
-                    marks = [(r["receipt_id"], m) for r in receipts for m in sorted(_markings_for(r))]
-                    with conn:
-                        conn.executemany(
-                            f"INSERT INTO receipts ({', '.join(_ROW_COLUMNS)}, is_latest) "
-                            f"VALUES ({', '.join('?' * (len(_ROW_COLUMNS) + 1))})",
-                            [(*_row_for(r), 1 if r["receipt_id"] in latest_ids else 0) for r in receipts],
-                        )
-                        conn.executemany("INSERT INTO markings (receipt_id, marking) VALUES (?, ?)", marks)
-                        conn.executemany(
-                            "INSERT INTO meta (key, value) VALUES (?, ?)",
-                            [("schema", CATALOG_SCHEMA), ("change_seq", str(seq)), ("built_at", utc_now_iso())],
-                        )
-                os.chmod(tmp, 0o600)
-                if target.is_symlink():
-                    raise BucketError(f"Refusing to overwrite symlinked catalog path: {target}")
-                os.replace(tmp, target)
-            finally:
-                tmp.unlink(missing_ok=True)
+            marks = [(r["receipt_id"], m) for r in receipts for m in sorted(_markings_for(r))]
+
+            def populate(conn: sqlite3.Connection) -> None:
+                conn.executemany(
+                    f"INSERT INTO receipts ({', '.join(_ROW_COLUMNS)}, is_latest) "
+                    f"VALUES ({', '.join('?' * (len(_ROW_COLUMNS) + 1))})",
+                    [(*_row_for(r), 1 if r["receipt_id"] in latest_ids else 0) for r in receipts],
+                )
+                conn.executemany("INSERT INTO markings (receipt_id, marking) VALUES (?, ?)", marks)
+
+            build_private_cache(
+                target,
+                _DDL,
+                [("schema", CATALOG_SCHEMA), ("change_seq", str(seq)), ("built_at", utc_now_iso())],
+                label="catalog",
+                populate=populate,
+            )
             return {"catalog": str(target), "receipts_indexed": len(receipts), "change_seq": seq}
 
     def note_receipt(self, receipt: dict[str, Any]) -> None:

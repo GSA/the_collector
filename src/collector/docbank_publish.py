@@ -51,15 +51,14 @@ from collector.constants import (
     DOCBANK_STATE_CHECKPOINT_WRITES,
     DOCBANK_STATE_DIRNAME,
     DOCBANK_STATE_SCHEMA,
-    SOURCE_SCOPE_RANK,
     UTC_ISO_RE,
 )
 from collector.docbank_client import DocbankClient, DocbankError, DocbankTransportError, Node, safe_mime
 from collector.docbank_primary import select_primary, validate_primary_mode
 from collector.evidence_batch import assert_bucket_matches_profile, floor_violations, resolve_window
 from collector.export import safe_segment
-from collector.handling import sanitize_filename
-from collector.instance import HandlingFloor, ProfileConfig
+from collector.handling import HandlingFloor, sanitize_filename
+from collector.instance import ProfileConfig
 
 _WRITE_RETRIES = 3
 _IDENTITY_CONFLICT = (
@@ -232,14 +231,7 @@ def policy_reasons(owner: str, floor: HandlingFloor, handling: Mapping[str, Any]
 
     Mirrors `floor_violations`, which words the same comparisons for the refuse-mode error.
     """
-    codes: list[str] = []
-    if SOURCE_SCOPE_RANK[handling["source_scope"]] > SOURCE_SCOPE_RANK[floor.source_scope]:
-        codes.append(f"{owner}-source-scope")
-    if handling["cui"] and not floor.cui:
-        codes.append(f"{owner}-cui")
-    if set(handling["markings"]) - set(floor.markings):
-        codes.append(f"{owner}-markings")
-    return codes
+    return [f"{owner}-{v.kind.replace('_', '-')}" for v in floor.violations(handling)]
 
 
 def load_holds(bucket: CollectorBucket, consumer: str, events: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -371,10 +363,8 @@ def _provenance(spec: FileSpec, supersedes: str | None) -> dict[str, str]:
 
 
 def _history_ids(bucket: CollectorBucket, upstream_key: str) -> list[str]:
-    index = assert_safe_storage_path(bucket.upstream_index_dir / f"{upstream_key}.json")
-    if not index.is_file():
-        return []
-    return [h["receipt_id"] for h in json.loads(index.read_text(encoding="utf-8")).get("history", [])]
+    entry = bucket.get_upstream_index(upstream_key)
+    return [h["receipt_id"] for h in (entry or {}).get("history", [])]
 
 
 def fact_parts(description: str) -> tuple[str, str]:

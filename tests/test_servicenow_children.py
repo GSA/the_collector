@@ -26,6 +26,7 @@ from collector.bucket import CollectorBucket, validate_receipt
 from collector.connectors.servicenow import ServiceNowClient, ServiceNowError
 from collector.cursors import CursorStore
 from collector.export import export_cohort_inbox, export_librarian_drop
+from collector.handling import HandlingFloor
 
 CHILDREN = ("sys_journal_field", "sysapproval_approver", "sys_attachment")
 ALLOW = ("incident", "problem", "change_request", "cmdb_ci", "cmdb_rel_ci", *CHILDREN)
@@ -60,7 +61,7 @@ class ChildFixture(unittest.TestCase):
     def collect(self, table: str = "incident", **kw: Any) -> list[Any]:
         kw.setdefault("allow_tables", ALLOW)
         kw.setdefault("child_tables", CHILDREN)
-        return self.client.collect_table(self.bucket, table, source_scope="internal", **kw)
+        return self.client.collect_table_report(self.bucket, table, floor=HandlingFloor("internal"), **kw).stored
 
     def children(self, stored: Any) -> dict[str, Any]:
         rend = next(r for r in stored.receipt["renditions"] if r["role"] == "structured-record")
@@ -242,14 +243,20 @@ class ItsmMaterialityTests(unittest.TestCase):
     def run_table(self, table: str, make: Any) -> None:
         fake = FakeServiceNow({table: [make(1, "2026-03-01 10:00:00")]})
         client = _client(fake)
-        (first,) = client.collect_table(self.bucket, table, allow_tables=[table], source_scope="internal")
+        (first,) = client.collect_table_report(
+            self.bucket, table, allow_tables=[table], floor=HandlingFloor("internal")
+        ).stored
         self.assertEqual(first.receipt["origin"]["upstream_id"], f"{table}/{sid(1)}")
         self.assertEqual(first.diff["classification"], "initial")
         fake.tables[table][0].update(sys_updated_on="2026-03-01 11:00:00", sys_mod_count="2")
-        (noise,) = client.collect_table(self.bucket, table, allow_tables=[table], source_scope="internal")
+        (noise,) = client.collect_table_report(
+            self.bucket, table, allow_tables=[table], floor=HandlingFloor("internal")
+        ).stored
         self.assertEqual(noise.diff["classification"], "trivial", noise.diff)
         fake.tables[table][0].update(sys_updated_on="2026-03-01 12:00:00", sys_mod_count="3", priority="1")
-        (real,) = client.collect_table(self.bucket, table, allow_tables=[table], source_scope="internal")
+        (real,) = client.collect_table_report(
+            self.bucket, table, allow_tables=[table], floor=HandlingFloor("internal")
+        ).stored
         self.assertEqual(real.diff["classification"], "material")
         self.assertIn("priority", real.diff["changed_fields"])
 
@@ -264,13 +271,15 @@ class ItsmMaterialityTests(unittest.TestCase):
 
         fake = FakeServiceNow({"kb_knowledge": [make_kb(1, "2026-03-01 10:00:00")]})
         client = _client(fake)
-        client.collect_table(self.bucket, "kb_knowledge", allow_tables=["kb_knowledge"], source_scope="internal")
+        client.collect_table_report(
+            self.bucket, "kb_knowledge", allow_tables=["kb_knowledge"], floor=HandlingFloor("internal")
+        )
         fake.tables["kb_knowledge"][0].update(
             sys_updated_on="2026-03-01 11:00:00", sys_mod_count="1", text="<p>Rewritten synthetic steps.</p>"
         )
-        (stored,) = client.collect_table(
-            self.bucket, "kb_knowledge", allow_tables=["kb_knowledge"], source_scope="internal"
-        )
+        (stored,) = client.collect_table_report(
+            self.bucket, "kb_knowledge", allow_tables=["kb_knowledge"], floor=HandlingFloor("internal")
+        ).stored
         self.assertEqual(stored.diff["classification"], "material")
 
 
@@ -297,7 +306,7 @@ class CmdbTests(unittest.TestCase):
     def collect(self, table: str, **kw: Any) -> list[Any]:
         kw.setdefault("allow_tables", ("cmdb_ci", "cmdb_rel_ci"))
         kw.setdefault("cmdb_classes", ("cmdb_ci_server", "cmdb_ci_appl"))
-        return self.client.collect_table(self.bucket, table, source_scope="internal", **kw)
+        return self.client.collect_table_report(self.bucket, table, floor=HandlingFloor("internal"), **kw).stored
 
     def test_only_allowlisted_classes_are_collected_with_inheritance_metadata(self) -> None:
         stored = self.collect("cmdb_ci")
@@ -372,8 +381,8 @@ class CmdbTests(unittest.TestCase):
             }
         )
         fake.files[sid(71)] = PDF
-        _client(fake).collect_table(
-            self.bucket, "incident", allow_tables=ALLOW, child_tables=CHILDREN, source_scope="internal"
+        _client(fake).collect_table_report(
+            self.bucket, "incident", allow_tables=ALLOW, child_tables=CHILDREN, floor=HandlingFloor("internal")
         )
         drop = export_librarian_drop(self.bucket, self.root / "drop")
         inbox_summary = export_cohort_inbox(self.bucket, self.root / "inbox")

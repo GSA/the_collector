@@ -676,20 +676,18 @@ def _empty_attachments_delta() -> dict[str, list[str]]:
     return {"added": [], "removed": [], "modified": []}
 
 
-def _has_delta(delta: Mapping[str, list[str]]) -> bool:
-    return bool(delta["added"] or delta["removed"] or delta["modified"])
-
-
 def _normalize_multiline_text(text: str) -> str:
     return "\n".join(line.rstrip() for line in text.replace("\r\n", "\n").split("\n"))
 
 
-def _diff_keyed_maps(prev_map: Mapping[str, Any], curr_map: Mapping[str, Any]) -> dict[str, list[str]]:
-    return {
+def _field_delta(prev_map: Mapping[str, Any], curr_map: Mapping[str, Any]) -> tuple[dict[str, list[str]], bool]:
+    """Return the added/removed/modified key lists of two keyed maps and whether any of them is non-empty."""
+    delta = {
         "added": sorted(k for k in curr_map if k not in prev_map),
         "removed": sorted(k for k in prev_map if k not in curr_map),
         "modified": sorted(k for k in (set(curr_map) & set(prev_map)) if prev_map[k] != curr_map[k]),
     }
+    return delta, any(delta.values())
 
 
 def _named_or_str(value: Any) -> str | None:
@@ -718,30 +716,23 @@ def _build_jira_field_id_map(raw_issue: Any) -> dict[str, str]:
     return field_id_map
 
 
-def _extract_jira_comments(norm: Mapping[str, Any], fields: Mapping[str, Any]) -> list[tuple[str, str, str]]:
+def _extract_jira_comments(norm: Mapping[str, Any], fields: Mapping[str, Any]) -> dict[str, tuple[str, str]]:
+    """Map comment id to (author, whitespace-collapsed body), from the normalized ticket else raw fields."""
     raw_comments = norm.get("comments")
-    if isinstance(raw_comments, list):
-        return [
-            (
-                str(c.get("id") or f"idx-{idx}:{c.get('created', '')}"),
-                str(c.get("author") or ""),
-                " ".join(str(c.get("body_text") or "").split()),
-            )
-            for idx, c in enumerate(raw_comments, start=1)
-            if isinstance(c, dict)
-        ]
-    field_comments = (fields.get("comment") or {}).get("comments")
-    if not isinstance(field_comments, list):
-        return []
-    return [
-        (
-            str(c.get("id") or f"idx-{idx}:{c.get('created', '')}"),
-            user_display_name(c.get("author")),
-            " ".join(adf_to_text(c.get("body")).split()),
-        )
-        for idx, c in enumerate(field_comments, start=1)
-        if isinstance(c, dict)
-    ]
+    from_norm = isinstance(raw_comments, list)
+    comments = raw_comments if from_norm else (fields.get("comment") or {}).get("comments")
+    if not isinstance(comments, list):
+        return {}
+    out: dict[str, tuple[str, str]] = {}
+    for idx, c in enumerate(comments, start=1):
+        if not isinstance(c, dict):
+            continue
+        cid = str(c.get("id") or f"idx-{idx}:{c.get('created', '')}")
+        if from_norm:
+            out[cid] = (str(c.get("author") or ""), " ".join(str(c.get("body_text") or "").split()))
+        else:
+            out[cid] = (user_display_name(c.get("author")), " ".join(adf_to_text(c.get("body")).split()))
+    return out
 
 
 def _extract_jira_changelog(raw_issue: Any) -> list[tuple[str, list[tuple[str, str]]]]:
@@ -928,17 +919,15 @@ def _diff_jira_snapshots(
                     continue
                 _record_jira_field(f_id or f_name, f_name or None)
 
-    source_att_delta = _diff_keyed_maps(prev_snap["source_attachments"], curr_snap["source_attachments"])
-    source_att_changed = changelog_attachment_changed or _has_delta(source_att_delta)
+    source_att_delta, source_att_delta_changed = _field_delta(
+        prev_snap["source_attachments"], curr_snap["source_attachments"]
+    )
+    source_att_changed = changelog_attachment_changed or source_att_delta_changed
     if source_att_changed:
         changed_fields.add("attachments")
         material_fields.add("attachments")
 
-    comment_delta = _diff_keyed_maps(
-        {cid: (author, body) for cid, author, body in prev_snap["comments"]},
-        {cid: (author, body) for cid, author, body in curr_snap["comments"]},
-    )
-    comments_changed = _has_delta(comment_delta)
+    comment_delta, comments_changed = _field_delta(prev_snap["comments"], curr_snap["comments"])
     if comments_changed:
         changed_fields.add("comments")
         material_fields.add("comments")
@@ -1001,8 +990,8 @@ class _DiffState:
         else:
             self.trivial_reasons.add("whitespace_or_macro_noise")
 
-    def apply_source_attachments(self, delta: dict[str, list[str]], *, changed: bool | None = None) -> None:
-        if changed if changed is not None else _has_delta(delta):
+    def apply_source_attachments(self, delta: dict[str, list[str]], *, changed: bool) -> None:
+        if changed:
             self.material_reasons.add("attachments_changed")
             if not self.has_manifest_attachments:
                 self.attachments_delta = delta
@@ -1046,9 +1035,9 @@ def _apply_servicenow_diff(
 
     prev_kids = _servicenow_children(previous_receipt, reader)
     curr_kids = _servicenow_children(current_receipt, reader)
-    j_delta = _diff_keyed_maps(_keyed_rows(prev_kids.get("journals")), _keyed_rows(curr_kids.get("journals")))
+    j_delta, j_changed = _field_delta(_keyed_rows(prev_kids.get("journals")), _keyed_rows(curr_kids.get("journals")))
     state.added_comments_count = len(j_delta["added"])
-    if _has_delta(j_delta):
+    if j_changed:
         state.mark_material_field("comments", "comments_changed")
     if _keyed_rows(prev_kids.get("approvals")) != _keyed_rows(curr_kids.get("approvals")):
         state.mark_material_field("approvals", "approvals_changed")
@@ -1200,10 +1189,10 @@ def _apply_email_diff(
             _add("body")
             email_sections.append("body")
 
-        att_delta = _diff_keyed_maps(_extract_email_att_map(prev_json), _extract_email_att_map(curr_json))
-        if _has_delta(att_delta):
+        att_delta, att_changed = _field_delta(_extract_email_att_map(prev_json), _extract_email_att_map(curr_json))
+        if att_changed:
             _add("attachments")
-            state.apply_source_attachments(att_delta)
+            state.apply_source_attachments(att_delta, changed=True)
 
         skip_keys = {"id", "subject", "from", "to", "cc", "date", "thread", "body", "html", "attachments"}
         for key in (set(prev_json) | set(curr_json)) - skip_keys:
@@ -1327,15 +1316,12 @@ def _compare_envelope_invariants(
     if previous_receipt["scan_completeness"] != current_receipt["scan_completeness"]:
         state.mark_material_field("scan_completeness", "completeness_changed")
 
-    prev_att = {
-        str(a["attachment_id"]): (a["sha256"], a["filename"]) for a in (previous_receipt.get("attachments") or [])
-    }
-    curr_att = {
-        str(a["attachment_id"]): (a["sha256"], a["filename"]) for a in (current_receipt.get("attachments") or [])
-    }
+    prev_att, curr_att = (
+        {str(a["attachment_id"]): (a["sha256"], a["filename"]) for a in (receipt.get("attachments") or [])}
+        for receipt in (previous_receipt, current_receipt)
+    )
     state.has_manifest_attachments = bool(prev_att or curr_att)
-    state.attachments_delta = _diff_keyed_maps(prev_att, curr_att)
-    state.manifest_att_changed = _has_delta(state.attachments_delta)
+    state.attachments_delta, state.manifest_att_changed = _field_delta(prev_att, curr_att)
     if state.manifest_att_changed:
         state.mark_material_field("attachments", "attachments_changed")
 
