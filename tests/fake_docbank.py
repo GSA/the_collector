@@ -260,6 +260,7 @@ class FakeDocbank:
                 "original_path": f["original_path"],
                 "active": f["active"],
                 "content_version_id": f["version"],
+                **({"supersedes": f["supersedes"]} if f.get("supersedes") else {}),
             }
             for f in reversed(self.facts)
             if f["node"] == node_id

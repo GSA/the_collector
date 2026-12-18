@@ -114,6 +114,10 @@ DOCBANK_SOURCE_KIND = RECEIPT_SCHEMA
 DOCBANK_DEFAULT_PARENT_PATH = "/"
 DOCBANK_PRIMARY_MODES = ("prose", "original")
 DOCBANK_DEFAULT_PRIMARY_MODE = "prose"
+# History replay (docs/docbank-history.md): `latest` publishes the newest event per item in the window; `all` replays
+# every eligible revision in change-feed order.
+DOCBANK_HISTORY_MODES = ("latest", "all")
+DOCBANK_DEFAULT_HISTORY_MODE = "latest"
 # Durable policy holds (docs/docbank-policy-holds.md): `refuse` stops a window that has a prohibited receipt; `hold`
 # withholds those items, persists a minimal per-consumer record, and publishes the rest.
 DOCBANK_HOLDS_SCHEMA = "collector.docbank-holds/v1"
