@@ -24,6 +24,7 @@ from collector.bucket import (
     assert_safe_storage_path,
     blob_is_retained,
     canonical_json_bytes,
+    paths_overlap,
     read_regular_file_bytes,
     receipt_upstream_key,
     write_private_bytes,
@@ -108,9 +109,8 @@ def _assert_event_matches_receipt(event: Mapping[str, Any], receipt: Mapping[str
 
 
 def _assert_destination_outside_bucket(dest: Path, bucket: CollectorBucket) -> None:
-    root = bucket.root
-    if dest == root or root in dest.parents or dest in root.parents:
-        raise BatchError(f"Batch destination {dest} must not overlap the bucket {root}")
+    if paths_overlap(dest, bucket.root):
+        raise BatchError(f"Batch destination {dest} must not overlap the bucket {bucket.root}")
 
 
 def _file_entry(role: str, ref: Mapping[str, Any], extra: Mapping[str, Any] | None = None) -> dict[str, Any]:

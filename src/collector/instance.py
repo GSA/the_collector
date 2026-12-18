@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import stat
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from importlib import resources
@@ -19,6 +18,7 @@ from collector.bucket import (
     canonical_json_bytes,
     ensure_private_directory,
     paths_overlap,
+    read_regular_file_bytes,
     utc_now_iso,
     write_private_bytes,
 )
@@ -228,17 +228,10 @@ def resolve_profile_path(instance_root: Path, raw_path: Any, *, field_name: str,
 
 
 def read_private_json_file(path: Path | str, *, require_private_mode: bool = True) -> dict[str, Any]:
-    file_path = assert_safe_storage_path(path, error_cls=ConfigError)
+    file_path = Path(path).expanduser()
+    raw = read_regular_file_bytes(path, error_cls=ConfigError, require_private_mode=require_private_mode)
     try:
-        st = file_path.stat(follow_symlinks=False)
-    except FileNotFoundError as exc:
-        raise ConfigError(f"Configuration file does not exist: {file_path}") from exc
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise ConfigError(f"Configuration file must be a regular non-symlink file: {file_path}")
-    if require_private_mode and (st.st_mode & (stat.S_IRWXG | stat.S_IRWXO)):
-        raise ConfigError(f"{file_path} must have 0600 permissions (run: chmod 600 {file_path})")
-    try:
-        data = json.loads(file_path.read_text(encoding="utf-8"))
+        data = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise ConfigError(f"Invalid JSON in {file_path}: {exc}") from exc
     if not isinstance(data, dict):

@@ -6,14 +6,13 @@ import datetime as dt
 import json
 import os
 import re
-import stat
 import subprocess
 import urllib.parse
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from collector.bucket import BucketError, write_private_bytes
+from collector.bucket import BucketError, read_regular_file_bytes, write_private_bytes
 from collector.constants import (
     APP_NAME,
     ATLASSIAN_ENV_FILENAMES,
@@ -66,24 +65,16 @@ def config_search_dirs(environ: Mapping[str, str] | None = None) -> list[Path]:
     return dirs
 
 
-def _checked_config_file(path: Path | str, *, require_private_mode: bool = True) -> Path:
-    """Return `path` expanded once it is a regular, non-symlink file (owner-only unless relaxed)."""
-    file_path = Path(path).expanduser()
-    try:
-        st = file_path.stat(follow_symlinks=False)
-    except FileNotFoundError as exc:
-        raise ConfigError(f"Configuration file does not exist: {file_path}") from exc
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise ConfigError(f"Configuration file must be a regular non-symlink file: {file_path}")
-    if require_private_mode and (st.st_mode & (stat.S_IRWXG | stat.S_IRWXO)):
-        raise ConfigError(f"{file_path} must have 0600 permissions (run: chmod 600 {file_path})")
-    return file_path
+def _read_config_text(path: Path | str, *, require_private_mode: bool = True) -> str:
+    """Read a regular, non-symlink configuration file (owner-only unless relaxed)."""
+    return read_regular_file_bytes(
+        path, error_cls=ConfigError, require_private_mode=require_private_mode, check_ancestors=False
+    ).decode("utf-8")
 
 
 def parse_env_file(path: Path | str, *, require_private_mode: bool = True) -> dict[str, str]:
-    file_path = _checked_config_file(path, require_private_mode=require_private_mode)
     values: dict[str, str] = {}
-    for raw_line in file_path.read_text(encoding="utf-8").splitlines():
+    for raw_line in _read_config_text(path, require_private_mode=require_private_mode).splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -101,8 +92,8 @@ def parse_env_file(path: Path | str, *, require_private_mode: bool = True) -> di
 
 def load_docbank_api_key(path: Path | str) -> str:
     """Read a docbank API key from an owner-only (0600) file holding the key, or `DOCBANK_API_KEY=<key>`."""
-    file_path = _checked_config_file(path)
-    lines = [ln.strip() for ln in file_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    file_path = Path(path).expanduser()
+    lines = [ln.strip() for ln in _read_config_text(file_path).splitlines() if ln.strip()]
     if len(lines) != 1:
         raise ConfigError(f"{file_path} must hold exactly one docbank API key")
     key = lines[0].removeprefix("DOCBANK_API_KEY=").strip().strip("'\"")

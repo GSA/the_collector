@@ -150,15 +150,34 @@ def write_private_bytes(path: Path | str, data: bytes, *, check_ancestors: bool 
     return safe_target
 
 
-def read_regular_file_bytes(path: Path | str, *, error_cls: type[Exception] = BucketError) -> bytes:
-    """Read a regular non-symlink file once, refusing '..'/symlinks and concurrent mutation."""
-    safe_path = assert_safe_storage_path(path, error_cls=error_cls)
+def read_regular_file_bytes(
+    path: Path | str,
+    *,
+    error_cls: type[Exception] = BucketError,
+    require_private_mode: bool = False,
+    check_ancestors: bool = True,
+) -> bytes:
+    """Read a regular non-symlink file once, refusing '..'/symlinks and concurrent mutation.
+
+    `require_private_mode` also refuses a file readable by group or others. `check_ancestors=False`
+    skips the symlinked-ancestor check; the file itself must still be a non-symlink.
+    """
+    if check_ancestors:
+        safe_path = assert_safe_storage_path(path, error_cls=error_cls)
+    else:
+        safe_path = Path(path).expanduser()
+        if ".." in safe_path.parts:
+            raise error_cls(f"Storage path must not contain '..' traversal components: {path}")
     try:
         before = safe_path.stat(follow_symlinks=False)
+    except FileNotFoundError as exc:
+        raise error_cls(f"File does not exist: {safe_path}") from exc
     except OSError as exc:
         raise error_cls(f"Cannot stat file {path}: {exc}") from exc
     if stat.S_ISLNK(before.st_mode) or not stat.S_ISREG(before.st_mode):
         raise error_cls(f"Refusing non-regular or symlinked file: {path}")
+    if require_private_mode and (before.st_mode & (stat.S_IRWXG | stat.S_IRWXO)):
+        raise error_cls(f"{safe_path} must have 0600 permissions (run: chmod 600 {safe_path})")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(safe_path, flags)
@@ -748,8 +767,7 @@ class CollectorBucket:
             if self._peer_event_already_applied(existing, source_event):
                 return StoredReceipt(receipt=existing, receipt_path=receipt_path, created=False, diff=None)
             with self.lock():
-                diff = self._update_upstream_index(existing, policy=policy)
-                self._mark_peer_event(existing, source_event)
+                diff = self.sync_upstream_index(existing, policy=policy, source_event=source_event)
                 self._note_in_catalog(existing)
             return StoredReceipt(receipt=existing, receipt_path=receipt_path, created=False, diff=diff)
 
@@ -771,8 +789,7 @@ class CollectorBucket:
         receipt = validate_receipt(payload)
         write_private_bytes(receipt_path, canonical_json_bytes(receipt))
         with self.lock():
-            diff = self._update_upstream_index(receipt, policy=policy)
-            self._mark_peer_event(receipt, source_event)
+            diff = self.sync_upstream_index(receipt, policy=policy, source_event=source_event)
             self._note_in_catalog(receipt)
         return StoredReceipt(receipt=receipt, receipt_path=receipt_path, created=True, diff=diff)
 
@@ -794,17 +811,16 @@ class CollectorBucket:
         applied = (entry or {}).get("peer_seq", {}).get(source_event[0], 0)
         return source_event[1] <= applied
 
-    def _mark_peer_event(self, receipt: dict[str, Any], source_event: tuple[str, int] | None) -> None:
+    @staticmethod
+    def _apply_peer_event(entry: dict[str, Any], source_event: tuple[str, int] | None) -> bool:
+        """Raise `entry["peer_seq"]` for the peer's (collector_id, seq); True when the entry changed."""
         if source_event is None:
-            return
-        with self.lock():
-            key = receipt_upstream_key(receipt)
-            index_path = self._safe_subpath("index", "by-upstream", f"{key}.json")
-            entry = json.loads(index_path.read_text(encoding="utf-8"))
-            peer_seq = dict(entry.get("peer_seq") or {})
-            peer_seq[source_event[0]] = max(source_event[1], peer_seq.get(source_event[0], 0))
-            entry["peer_seq"] = peer_seq
-            write_private_bytes(index_path, canonical_json_bytes(entry))
+            return False
+        peer_seq = dict(entry.get("peer_seq") or {})
+        peer_seq[source_event[0]] = max(source_event[1], peer_seq.get(source_event[0], 0))
+        changed = entry.get("peer_seq") != peer_seq
+        entry["peer_seq"] = peer_seq
+        return changed
 
     def record_federated(
         self,
@@ -947,8 +963,12 @@ class CollectorBucket:
         receipt: dict[str, Any],
         *,
         policy: DiffPolicy | None = None,
+        source_event: tuple[str, int] | None = None,
     ) -> dict[str, Any]:
-        """Advance or verify the upstream index and change feed for `receipt`."""
+        """Advance or verify the upstream index and change feed for `receipt`.
+
+        A peer `source_event` is recorded in the same index write.
+        """
         from collector.changes import append_change_event, is_material_classification
 
         active_policy = policy or self.diff_policy
@@ -970,6 +990,8 @@ class CollectorBucket:
                     policy=active_policy,
                 )
                 if identical_diff is not None:
+                    if self._apply_peer_event(entry, source_event):
+                        write_private_bytes(index_path, canonical_json_bytes(entry))
                     return identical_diff
 
             diff = self._classify_upstream_transition(prev_latest, receipt, policy=active_policy)
@@ -1003,16 +1025,9 @@ class CollectorBucket:
                 or not entry.get("latest_material_receipt_id")
             ):
                 entry["latest_material_receipt_id"] = receipt["receipt_id"]
+            self._apply_peer_event(entry, source_event)
             write_private_bytes(index_path, canonical_json_bytes(entry))
             return diff
-
-    def _update_upstream_index(
-        self,
-        receipt: dict[str, Any],
-        *,
-        policy: DiffPolicy | None = None,
-    ) -> dict[str, Any]:
-        return self.sync_upstream_index(receipt, policy=policy)
 
     def get_upstream_index(self, origin_or_key: Mapping[str, Any] | str) -> dict[str, Any] | None:
         key = origin_or_key if isinstance(origin_or_key, str) else compute_upstream_key(dict(origin_or_key))
@@ -1022,6 +1037,15 @@ class CollectorBucket:
         if not index_path.is_file():
             return None
         return json.loads(index_path.read_text(encoding="utf-8"))
+
+    def iter_upstream_entries(self) -> Iterator[dict[str, Any]]:
+        """Yield every upstream index entry in key order, refusing symlinked storage paths."""
+        assert_safe_storage_path(self.upstream_index_dir)
+        if not self.upstream_index_dir.is_dir():
+            return
+        for idx_file in sorted(self.upstream_index_dir.glob("*.json")):
+            assert_safe_storage_path(idx_file)
+            yield json.loads(idx_file.read_text(encoding="utf-8"))
 
     def diff_receipts(
         self,
@@ -1059,13 +1083,11 @@ class CollectorBucket:
             return []
         assert_safe_storage_path(self.receipts_dir)
         if latest_only and self.upstream_index_dir.exists():
-            assert_safe_storage_path(self.upstream_index_dir)
-            receipts: list[dict[str, Any]] = []
-            for idx_file in sorted(self.upstream_index_dir.glob("*.json")):
-                assert_safe_storage_path(idx_file)
-                latest_id = json.loads(idx_file.read_text(encoding="utf-8")).get("latest_receipt_id")
-                if latest_id:
-                    receipts.append(self.get_receipt(latest_id))
+            receipts = [
+                self.get_receipt(entry["latest_receipt_id"])
+                for entry in self.iter_upstream_entries()
+                if entry.get("latest_receipt_id")
+            ]
         else:
             receipts = []
             for path in sorted(self.receipts_dir.glob("rcpt-*.json")):

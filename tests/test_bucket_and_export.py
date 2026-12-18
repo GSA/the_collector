@@ -914,7 +914,7 @@ class BucketAndExportTests(unittest.TestCase):
         changes_lines = self.bucket.changes_path.read_text(encoding="utf-8").splitlines(keepends=True)
         self.bucket.changes_path.write_text("".join(changes_lines[:-1]), encoding="utf-8")
         before_count = len(list_changes(self.bucket))
-        self.bucket._update_upstream_index(jr3.receipt)
+        self.bucket.sync_upstream_index(jr3.receipt)
         after_events = list_changes(self.bucket)
         self.assertEqual(len(after_events), before_count + 1)
         self.assertEqual(after_events[-1]["receipt_id"], jr3.receipt["receipt_id"])
