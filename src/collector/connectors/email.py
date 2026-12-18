@@ -24,6 +24,7 @@ from collector.config import primary_config_dir, write_private_env_file
 from collector.connectors import (
     ConnectorError,
     HttpOpener,
+    IncrementalRun,
     dedupe_nonempty_ids,
     http_get_json,
     iter_local_source_files,
@@ -452,17 +453,23 @@ class GmailWebAppClient:
         cursor_store: CursorStore | None = None,
     ) -> list[StoredReceipt]:
         mid_list = dedupe_nonempty_ids(message_ids)
-        use_incremental = bool(incremental and not full_rescan)
-        use_preflight = not full_rescan
-        store = cursor_store or CursorStore(bucket)
         has_work = bool(mid_list or (query and max_results > 0))
         instance = self._resolve_mailbox_instance(mailbox_instance, has_work=has_work)
-        scope_key = build_scope_key(
-            "gmail",
-            instance=instance or self.webapp_url,
-            query=query,
-            message_ids=mid_list,
-            include_attachments=include_attachments,
+        run = IncrementalRun.start(
+            bucket,
+            GMAIL_CONNECTOR,
+            build_scope_key(
+                "gmail",
+                instance=instance or self.webapp_url,
+                query=query,
+                message_ids=mid_list,
+                include_attachments=include_attachments,
+            ),
+            incremental=incremental,
+            full_rescan=full_rescan,
+            profile=profile,
+            overlap_seconds=overlap_seconds,
+            cursor_store=cursor_store,
         )
         target_ids, query_ids, preflight_hits = self._discover_message_targets(
             bucket,
@@ -470,35 +477,31 @@ class GmailWebAppClient:
             query=query,
             max_results=max_results,
             search_page_size=search_page_size,
-            use_incremental=use_incremental,
+            use_incremental=run.incremental,
             instance=instance,
             include_attachments=include_attachments,
             floor=floor,
         )
 
-        stored: list[StoredReceipt] = []
-        observed_versions: list[str | None] = []
-        skipped_count = 0
         latest_history_id: str | None = None
         for mid in target_ids:
-            if use_incremental and mid in preflight_hits:
+            if run.incremental and mid in preflight_hits:
                 hit = preflight_hits[mid]
-                stored.append(hit)
+                run.reuse(hit)
                 if mid in query_ids:
-                    observed_versions.append(hit.receipt["origin"].get("upstream_version"))
-                skipped_count += 1
+                    run.observe(hit.receipt["origin"].get("upstream_version"))
                 continue
 
             msg = self.get_message(mid)
             internal_date = str(msg.get("internalDate") or "").strip() or None
             if mid in query_ids:
-                observed_versions.append(internal_date)
+                run.observe(internal_date)
             if msg_history_id := (str(msg.get("historyId") or "").strip() or None):
                 latest_history_id = msg_history_id
 
             raw_json = canonical_json_bytes(msg)
             prior_complete: StoredReceipt | None = None
-            if use_preflight:
+            if run.preflight:
                 exact_hit, prior_complete = self._preflight_gmail_message(
                     bucket,
                     mid=mid,
@@ -510,11 +513,10 @@ class GmailWebAppClient:
                     floor=floor,
                 )
                 if exact_hit is not None:
-                    stored.append(exact_hit)
-                    skipped_count += 1
+                    run.reuse(exact_hit)
                     continue
 
-            stored.append(
+            run.record(
                 self._record_gmail_message(
                     bucket,
                     mid=mid,
@@ -528,20 +530,12 @@ class GmailWebAppClient:
                 )
             )
 
-        if use_incremental and has_work:
-            store.commit_batch(
-                "gmail",
-                scope_key,
-                profile=profile,
-                observed_versions=observed_versions,
-                stored_receipts=stored,
-                skipped_count=skipped_count,
-                overlap_seconds=overlap_seconds,
-                history_id=latest_history_id,
-                seen_ids=target_ids,
-                metadata={"instance": instance} if instance else None,
-            )
-        return stored
+        return run.commit(
+            has_work=has_work,
+            history_id=latest_history_id,
+            seen_ids=target_ids,
+            metadata={"instance": instance} if instance else None,
+        )
 
 
 def parse_eml_bytes(raw_bytes: bytes, *, default_id: str = "message") -> tuple[dict[str, Any], list[AttachmentInput]]:

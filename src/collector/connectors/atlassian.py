@@ -21,6 +21,7 @@ from collector.bucket import (
 from collector.connectors import (
     ConnectorError,
     HttpOpener,
+    IncrementalRun,
     dedupe_nonempty_ids,
     http_get_bytes,
     http_get_json,
@@ -633,39 +634,40 @@ class AtlassianClient:
         if allow_projects is not None:
             for key in key_list:
                 assert_jira_key_allowed(key, allow_projects, error_cls=AtlassianError)
-        use_incremental = bool(incremental and not full_rescan)
-        use_preflight = not full_rescan
-        store = cursor_store or CursorStore(bucket)
-        scope_key = build_scope_key(
-            "jira",
-            instance=self.base_url,
-            jql=jql,
-            keys=key_list,
-            include_attachments=include_attachments,
+        run = IncrementalRun.start(
+            bucket,
+            JIRA_CONNECTOR,
+            build_scope_key(
+                "jira",
+                instance=self.base_url,
+                jql=jql,
+                keys=key_list,
+                include_attachments=include_attachments,
+            ),
+            incremental=incremental,
+            full_rescan=full_rescan,
+            profile=profile,
+            overlap_seconds=overlap_seconds,
+            cursor_store=cursor_store,
         )
-        prior_cursor = store.get_cursor("jira", scope_key, profile=profile) if use_incremental else None
         target_keys, jql_keys, search_versions, preflight_hits = self._discover_jira_targets(
             bucket,
             base_keys=key_list,
             jql=jql,
             limit=limit,
-            use_incremental=use_incremental,
-            watermark_updated_at=prior_cursor.watermark_updated_at if prior_cursor else None,
+            use_incremental=run.incremental,
+            watermark_updated_at=run.watermark,
             overlap_seconds=overlap_seconds,
             include_attachments=include_attachments,
             floor=floor,
             allow_projects=allow_projects,
         )
 
-        stored: list[StoredReceipt] = []
-        observed_versions: list[str | None] = []
-        skipped_count = 0
         for key in target_keys:
-            if use_preflight and key in preflight_hits:
-                stored.append(preflight_hits[key])
+            if run.preflight and key in preflight_hits:
+                run.reuse(preflight_hits[key])
                 if key in jql_keys:
-                    observed_versions.append(search_versions.get(key))
-                skipped_count += 1
+                    run.observe(search_versions.get(key))
                 continue
 
             issue = self.get_jira_issue(key, allow_projects=allow_projects)
@@ -673,9 +675,9 @@ class AtlassianClient:
             updated = str(fields.get("updated") or "").strip() or None
             if key in jql_keys:
                 # Advance query watermark only to the search-time frontier, never post-search detail timestamp
-                observed_versions.append(search_versions.get(key) or updated)
+                run.observe(search_versions.get(key) or updated)
 
-            if use_preflight and updated is not None:
+            if run.preflight and updated is not None:
                 exp_atts = (
                     [
                         str(a.get("id") or sanitize_filename(str(a.get("filename") or "attachment")))
@@ -698,11 +700,10 @@ class AtlassianClient:
                     floor=floor,
                 )
                 if hit is not None:
-                    stored.append(hit)
-                    skipped_count += 1
+                    run.reuse(hit)
                     continue
 
-            stored.append(
+            run.record(
                 self._record_jira_issue(
                     bucket,
                     key=key,
@@ -713,17 +714,7 @@ class AtlassianClient:
                 )
             )
 
-        if use_incremental and (key_list or (jql and limit > 0)):
-            store.commit_batch(
-                "jira",
-                scope_key,
-                profile=profile,
-                observed_versions=observed_versions,
-                stored_receipts=stored,
-                skipped_count=skipped_count,
-                overlap_seconds=overlap_seconds,
-            )
-        return stored
+        return run.commit(has_work=bool(key_list or (jql and limit > 0)))
 
     # --- Confluence read-only methods ---
 
@@ -1064,41 +1055,42 @@ class AtlassianClient:
         if allow_spaces is not None and not tuple(s.strip() for s in allow_spaces if s.strip()):
             raise AtlassianError("Profile does not allow any Confluence spaces (fail-closed)")
         pid_list = dedupe_nonempty_ids(page_ids)
-        use_incremental = bool(incremental and not full_rescan)
-        use_preflight = not full_rescan
-        store = cursor_store or CursorStore(bucket)
-        scope_key = build_scope_key(
-            "confluence",
-            instance=self.confluence_base,
-            space_key=space_key,
-            cql=cql,
-            page_ids=pid_list,
-            include_attachments=include_attachments,
+        run = IncrementalRun.start(
+            bucket,
+            CONFLUENCE_CONNECTOR,
+            build_scope_key(
+                "confluence",
+                instance=self.confluence_base,
+                space_key=space_key,
+                cql=cql,
+                page_ids=pid_list,
+                include_attachments=include_attachments,
+            ),
+            incremental=incremental,
+            full_rescan=full_rescan,
+            profile=profile,
+            overlap_seconds=overlap_seconds,
+            cursor_store=cursor_store,
         )
-        prior_cursor = store.get_cursor("confluence", scope_key, profile=profile) if use_incremental else None
         query_cql = self._resolve_confluence_query(space_key, cql, allow_spaces)
         target_ids, cql_ids, search_timestamps, preflight_hits = self._discover_confluence_targets(
             bucket,
             base_ids=pid_list,
             query_cql=query_cql,
             limit=limit,
-            use_incremental=use_incremental,
-            watermark_updated_at=prior_cursor.watermark_updated_at if prior_cursor else None,
+            use_incremental=run.incremental,
+            watermark_updated_at=run.watermark,
             overlap_seconds=overlap_seconds,
             include_attachments=include_attachments,
             floor=floor,
             allow_spaces=allow_spaces,
         )
 
-        stored: list[StoredReceipt] = []
-        observed_versions: list[str | None] = []
-        skipped_count = 0
         for pid in target_ids:
-            if use_preflight and pid in preflight_hits:
-                stored.append(preflight_hits[pid])
+            if run.preflight and pid in preflight_hits:
+                run.reuse(preflight_hits[pid])
                 if pid in cql_ids:
-                    observed_versions.append(search_timestamps.get(pid))
-                skipped_count += 1
+                    run.observe(search_timestamps.get(pid))
                 continue
 
             page = self.get_confluence_page(pid, allow_spaces=allow_spaces)
@@ -1108,9 +1100,9 @@ class AtlassianClient:
             upstream_version = str(version_num) if version_num is not None else None
             version_when = str(ver_obj.get("when") or ver_obj.get("createdAt") or "").strip() or None
             if pid in cql_ids:
-                observed_versions.append(search_timestamps.get(pid) or version_when)
+                run.observe(search_timestamps.get(pid) or version_when)
 
-            if use_preflight and upstream_version is not None:
+            if run.preflight and upstream_version is not None:
                 hit = preflight_upstream_version(
                     bucket,
                     connector=CONFLUENCE_CONNECTOR,
@@ -1122,11 +1114,10 @@ class AtlassianClient:
                     floor=floor,
                 )
                 if hit is not None:
-                    stored.append(hit)
-                    skipped_count += 1
+                    run.reuse(hit)
                     continue
 
-            stored.append(
+            run.record(
                 self._record_confluence_page(
                     bucket,
                     canonical_id=canonical_id,
@@ -1138,17 +1129,7 @@ class AtlassianClient:
                 )
             )
 
-        if use_incremental and (pid_list or (query_cql and limit > 0)):
-            store.commit_batch(
-                "confluence",
-                scope_key,
-                profile=profile,
-                observed_versions=observed_versions,
-                stored_receipts=stored,
-                skipped_count=skipped_count,
-                overlap_seconds=overlap_seconds,
-            )
-        return stored
+        return run.commit(has_work=bool(pid_list or (query_cql and limit > 0)))
 
 
 def collect_jira_xml(
