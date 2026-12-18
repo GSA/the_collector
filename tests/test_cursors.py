@@ -21,6 +21,7 @@ from collector.cursors import (
     parse_upstream_timestamp,
     preflight_upstream_version,
 )
+from collector.handling import HandlingFloor
 
 
 class CursorAndPreflightTests(unittest.TestCase):
@@ -317,7 +318,7 @@ class CursorAndPreflightTests(unittest.TestCase):
                 instance="https://example.atlassian.net",
                 upstream_id="PROJ-1",
                 upstream_version="2026-12-09T11:00:00.000+0000",
-                explicit_cui=True,
+                floor=HandlingFloor("restricted", True, ()),
             )
         )
 

@@ -5,12 +5,13 @@ from __future__ import annotations
 import hashlib
 import mimetypes
 import re
-from collections.abc import Iterable
+from collections.abc import Mapping
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
-from collector.constants import SAFE_NAME_RE, SOURCE_SCOPES
+from collector.constants import SAFE_NAME_RE, SOURCE_SCOPE_RANK, SOURCE_SCOPES
 
 CUI_BANNER_RE = re.compile(
     r"(?im)^\s*(?:banner|marking|classification)?\s*[:=-]?\s*"
@@ -60,21 +61,58 @@ def sanitize_filename(raw_name: str, *, fallback: str = "artifact.bin") -> str:
     return cleaned
 
 
+class FloorViolation(NamedTuple):
+    """One way handling is stronger than a floor: `kind` is source_scope, cui or markings; `detail` the excess."""
+
+    kind: str
+    detail: Any
+
+
+@dataclass(frozen=True)
+class HandlingFloor:
+    """Handling every item must carry at least: scope, CUI flag and markings."""
+
+    source_scope: str = "restricted"
+    cui: bool = False
+    markings: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source_scope": self.source_scope,
+            "cui": self.cui,
+            "markings": list(self.markings),
+        }
+
+    def violations(self, handling: Mapping[str, Any]) -> list[FloorViolation]:
+        """How `handling` is stronger than this floor (empty when covered), in scope, CUI, markings order."""
+        found: list[FloorViolation] = []
+        if SOURCE_SCOPE_RANK[handling["source_scope"]] > SOURCE_SCOPE_RANK[self.source_scope]:
+            found.append(FloorViolation("source_scope", handling["source_scope"]))
+        if handling["cui"] and not self.cui:
+            found.append(FloorViolation("cui", None))
+        extra = sorted(set(handling["markings"]) - set(self.markings))
+        if extra:
+            found.append(FloorViolation("markings", extra))
+        return found
+
+
+DEFAULT_FLOOR = HandlingFloor()
+
+
 def detect_handling(
     payload_bytes: bytes,
     *,
     mime: str = "application/octet-stream",
-    explicit_cui: bool = False,
-    explicit_markings: Iterable[str] = (),
-    source_scope: str = "restricted",
+    floor: HandlingFloor = DEFAULT_FLOOR,
 ) -> dict[str, object]:
-    """Inspect textual bytes for CUI banners and combine with explicit operator markings."""
+    """Inspect textual bytes for CUI banners and combine with the operator's handling floor."""
+    source_scope = floor.source_scope
     if source_scope not in SOURCE_SCOPES:
         raise ValueError(f"Unsupported source_scope: {source_scope!r}")
 
     markings: list[str] = []
     seen: set[str] = set()
-    for item in explicit_markings:
+    for item in floor.markings:
         cleaned = item.strip()
         if cleaned and cleaned not in seen:
             seen.add(cleaned)
@@ -100,7 +138,7 @@ def detect_handling(
                 seen.add(token)
                 markings.append(token)
 
-    cui = bool(explicit_cui or detected_banner is not None or any(m.upper().startswith("CUI") for m in markings))
+    cui = bool(floor.cui or detected_banner is not None or any(m.upper().startswith("CUI") for m in markings))
     if cui and "CUI" not in seen and not any(m.upper().startswith("CUI//") for m in markings):
         markings.insert(0, "CUI")
 

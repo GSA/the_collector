@@ -30,6 +30,7 @@ from collector.constants import (
     DEFAULT_OVERLAP_SECONDS,
     SOURCE_SCOPE_RANK,
 )
+from collector.handling import HandlingFloor
 from collector.orderby import split_order_by
 
 
@@ -555,9 +556,7 @@ def _receipt_matches_preflight(
     upstream_version: str | None,
     expected_artifact_sha256: str | None,
     require_attachments_collected: bool,
-    explicit_cui: bool,
-    req_markings: set[str],
-    source_scope: str | None,
+    floor: HandlingFloor | None,
     expected_att_sorted: list[str] | None,
     expected_comm_list: list[str] | None,
 ) -> bool:
@@ -570,13 +569,13 @@ def _receipt_matches_preflight(
     if expected_artifact_sha256 is not None and receipt["artifact"].get("sha256") != expected_artifact_sha256:
         return False
     handling = receipt["handling"]
-    if explicit_cui and not handling.get("cui"):
-        return False
-    if req_markings and not req_markings.issubset(set(handling.get("markings") or [])):
-        return False
-    if source_scope is not None:
+    if floor is not None:
+        if floor.cui and not handling.get("cui"):
+            return False
+        if not set(floor.markings).issubset(handling.get("markings") or ()):
+            return False
         stored_scope = str(handling.get("source_scope") or "restricted")
-        if SOURCE_SCOPE_RANK.get(stored_scope, 0) < SOURCE_SCOPE_RANK.get(source_scope, 0):
+        if SOURCE_SCOPE_RANK.get(stored_scope, 0) < SOURCE_SCOPE_RANK.get(floor.source_scope, 0):
             return False
     if expected_att_sorted is not None:
         actual_att_sorted = sorted(str(a.get("attachment_id") or "") for a in receipt.get("attachments") or [])
@@ -600,9 +599,7 @@ def preflight_upstream_version(
     expected_comment_ids: Iterable[str] | None = None,
     expected_artifact_sha256: str | None = None,
     require_attachments_collected: bool = False,
-    explicit_cui: bool = False,
-    explicit_markings: Iterable[str] = (),
-    source_scope: str | None = None,
+    floor: HandlingFloor | None = None,
 ) -> StoredReceipt | None:
     """Check index/by-upstream/<key>.json for an existing complete receipt matching upstream_version.
 
@@ -628,7 +625,6 @@ def preflight_upstream_version(
         return None
 
     latest_id = entry.get("latest_receipt_id")
-    req_markings = {str(m).strip() for m in explicit_markings if str(m).strip()}
     expected_att_sorted = (
         sorted(str(a) for a in expected_attachment_ids) if expected_attachment_ids is not None else None
     )
@@ -645,9 +641,7 @@ def preflight_upstream_version(
             upstream_version=upstream_version,
             expected_artifact_sha256=expected_artifact_sha256,
             require_attachments_collected=require_attachments_collected,
-            explicit_cui=explicit_cui,
-            req_markings=req_markings,
-            source_scope=source_scope,
+            floor=floor,
             expected_att_sorted=expected_att_sorted,
             expected_comm_list=expected_comm_list,
         ):

@@ -88,7 +88,7 @@ from collector.federation import (
     sync_peers,
     validate_peers,
 )
-from collector.instance import HandlingFloor as DeclaredFloor
+from collector.handling import HandlingFloor
 from collector.instance import (
     ProfileConfig,
     init_instance,
@@ -300,23 +300,6 @@ _CONFLUENCE_ROWS: dict[str, Any] = {"id_field": "page_id", "include_version": Tr
 _SERVICENOW_ROWS: dict[str, Any] = {"id_field": "record", "include_version": True}
 
 
-class HandlingFloor(NamedTuple):
-    """Effective handling after merging the profile floor with explicit CLI flags."""
-
-    cui: bool
-    markings: list[str]
-    source_scope: str
-
-    @property
-    def kwargs(self) -> dict[str, Any]:
-        """Keyword arguments the connector `collect_*` entry points take."""
-        return {"explicit_cui": self.cui, "explicit_markings": self.markings, "source_scope": self.source_scope}
-
-    @property
-    def handling(self) -> dict[str, Any]:
-        return {"cui": self.cui, "markings": self.markings, "source_scope": self.source_scope}
-
-
 class CollectContext(NamedTuple):
     """`(bucket, cursor_store, floor)`, built once per CLI invocation for `sync` and leaf `collect`."""
 
@@ -334,13 +317,11 @@ def _collect_context(
     """
     bucket = _resolve_bucket(getattr(args, "bucket", None), profile=profile)
     store = _resolve_cursor_store(bucket, getattr(args, "cursor_state", None), profile=profile) if cursors else None
-    floor = HandlingFloor(
-        *merge_handling_floor(
-            profile,
-            explicit_cui=getattr(args, "cui", False),
-            explicit_markings=getattr(args, "marking", ()),
-            source_scope=getattr(args, "source_scope", None),
-        )
+    floor = merge_handling_floor(
+        profile,
+        explicit_cui=getattr(args, "cui", False),
+        explicit_markings=getattr(args, "marking", ()),
+        source_scope=getattr(args, "source_scope", None),
     )
     return CollectContext(bucket, store, floor)
 
@@ -350,7 +331,7 @@ def _scan_kwargs(
 ) -> dict[str, Any]:
     """Handling floor and cursor settings common to the cursor-aware connector collectors."""
     return {
-        **ctx.floor.kwargs,
+        "floor": ctx.floor,
         "incremental": incremental,
         "full_rescan": args.full_rescan,
         "overlap_seconds": args.overlap_seconds,
@@ -516,10 +497,7 @@ def _run_inventory(args: argparse.Namespace, profile: ProfileConfig | None) -> N
     if args.action == "scan":
         bucket.initialize()
         platforms = args.platforms or ["gdrive"]
-        cui, markings, source_scope = merge_handling_floor(
-            profile, explicit_cui=args.cui, explicit_markings=args.marking
-        )
-        handling = {"cui": cui, "markings": markings, "source_scope": source_scope}
+        floor = merge_handling_floor(profile, explicit_cui=args.cui, explicit_markings=args.marking)
         report: list[dict[str, Any]] = []
         errors: list[str] = []
         if "gdrive" in platforms:
@@ -533,7 +511,7 @@ def _run_inventory(args: argparse.Namespace, profile: ProfileConfig | None) -> N
                         collections=collections,
                         drive_ids=args.drive_id,
                         allow_drives=list(profile.gdrive_allow_drives) if profile else None,
-                        handling=handling,
+                        floor=floor,
                         profile=profile.name if profile else None,
                         full_rescan=args.full_rescan,
                         overlap_seconds=args.overlap_seconds,
@@ -1137,7 +1115,7 @@ def _run_docbank_export(args: argparse.Namespace, profile: ProfileConfig | None)
             f"export docbank requires --url and --api-key-file (or {ENV_DOCBANK_URL[0]} and "
             f"{ENV_DOCBANK_API_KEY_FILE[0]})"
         )
-    target = DeclaredFloor(args.target_source_scope, bool(args.target_cui), tuple(sorted(set(args.target_marking))))
+    target = HandlingFloor(args.target_source_scope, bool(args.target_cui), tuple(sorted(set(args.target_marking))))
     try:
         client = DocbankClient(url, load_docbank_api_key(key_file))
         return publish_to_docbank(
@@ -1179,7 +1157,7 @@ def _sync_email_domain(
             ctx.bucket,
             eml_path,
             include_attachments=not args.no_attachments,
-            **ctx.floor.kwargs,
+            floor=ctx.floor,
         )
         summary["email"].extend(_stored_receipt_rows(stored_eml, **_EML_ROWS))
     if profile.email_queries:
@@ -1283,7 +1261,7 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
 
     if "dropbox" in requested:
         for drop_path in profile.dropbox_paths:
-            summary["dropbox"].append(scan_dropbox(bucket, drop_path, system=profile.dropbox_system, **floor.kwargs))
+            summary["dropbox"].append(scan_dropbox(bucket, drop_path, system=profile.dropbox_system, floor=floor))
     if "email" in requested:
         _sync_email_domain(args, ctx, profile, summary)
     _sync_atlassian_domains(args, ctx, profile, requested, summary)
@@ -1296,7 +1274,7 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
                 drive_client,
                 roots=profile.gdrive_collect_roots,
                 allowed_roots=_gdrive_allowed_roots(profile),
-                handling=floor.handling,
+                floor=floor,
                 limit=args.limit,
             )
         )
@@ -1592,7 +1570,7 @@ def _run_bucket_domain(args: argparse.Namespace, active_profile: ProfileConfig |
 
 def _run_dropbox_domain(args: argparse.Namespace, active_profile: ProfileConfig | None, _cursor_profile: str) -> int:
     ctx = _collect_context(args, active_profile, cursors=False)
-    _print_json(scan_dropbox(ctx.bucket, args.dropbox_dir, system=args.system, **ctx.floor.kwargs))
+    _print_json(scan_dropbox(ctx.bucket, args.dropbox_dir, system=args.system, floor=ctx.floor))
     return 0
 
 
@@ -1603,7 +1581,7 @@ def _run_gdrive_domain(args: argparse.Namespace, active_profile: ProfileConfig |
         _build_gdrive_client(args.gdrive_config, args.rclone_remote),
         roots=args.roots,
         allowed_roots=_gdrive_allowed_roots(active_profile),
-        handling=ctx.floor.handling,
+        floor=ctx.floor,
         limit=args.limit,
     )
     _print_json(report)
@@ -1633,7 +1611,7 @@ def _run_email_domain(args: argparse.Namespace, active_profile: ProfileConfig | 
             args.source_path,
             system=args.system,
             include_attachments=not args.no_attachments,
-            **ctx.floor.kwargs,
+            floor=ctx.floor,
         )
         _print_stored_receipts(stored, **_EML_ROWS)
         return 0
@@ -1674,7 +1652,7 @@ def _run_jira_domain(args: argparse.Namespace, active_profile: ProfileConfig | N
     allow_projects = active_profile.jira_allow_projects if active_profile is not None else None
     if args.action == "collect-xml":
         ctx = _collect_context(args, active_profile, cursors=False)
-        stored = collect_jira_xml(ctx.bucket, args.source_path, allow_projects=allow_projects, **ctx.floor.kwargs)
+        stored = collect_jira_xml(ctx.bucket, args.source_path, allow_projects=allow_projects, floor=ctx.floor)
         _print_stored_receipts(stored, id_field="key", include_completeness=False)
         return 0
 
