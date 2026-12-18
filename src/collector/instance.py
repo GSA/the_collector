@@ -8,6 +8,7 @@ import re
 import stat
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from importlib import resources
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +30,6 @@ from collector.constants import (
     ENV_PROFILE,
     ENV_PROFILES_CONFIG,
     GDRIVE_COLLECTIONS,
-    GDRIVE_ID_RE,
     INSTANCE_MANIFEST,
     INSTANCE_SCHEMA,
     JIRA_KEY_RE,
@@ -38,6 +38,7 @@ from collector.constants import (
     PROFILES_EXAMPLE_RELATIVE,
     PROFILES_LOCAL_RELATIVE,
     PROFILES_SCHEMA,
+    PROFILES_TEMPLATE_RESOURCE,
     SERVICENOW_CHILD_TABLES,
     SERVICENOW_CMDB_TABLES,
     SERVICENOW_TABLE_RE,
@@ -45,6 +46,7 @@ from collector.constants import (
     SOURCE_SCOPE_RANK,
     SOURCE_SCOPES,
 )
+from collector.drive_scope import normalize_drive_ids, validate_drive_scope
 from collector.orderby import mask_quoted_literals, split_order_by
 
 _ORDER_BY_SPLIT_RE = re.compile(r"\bORDER\s+BY\b", re.IGNORECASE)
@@ -193,85 +195,6 @@ class ProfilesManifest:
     profiles: dict[str, ProfileConfig]
     config_path: Path | None
     instance_root: Path
-
-
-def default_profiles_template() -> dict[str, Any]:
-    return {
-        "schema": PROFILES_SCHEMA,
-        "default_profile": "alpha-program",
-        "profiles": {
-            "alpha-program": {
-                "description": "Synthetic alpha engineering corpus profile",
-                "audience": "alpha-engineering",
-                "bucket": ".local/bucket/alpha-program",
-                "state_dir": ".local/state/alpha-program",
-                "outbox_dir": ".local/outbox/alpha-program",
-                "handling": {
-                    "source_scope": "restricted",
-                    "cui": True,
-                    "markings": ["CUI//SP-CTI"],
-                },
-                "jira": {
-                    "allow_projects": ["ALPHA", "PLAT"],
-                    "jql_scopes": ["project IN (ALPHA, PLAT) ORDER BY updated DESC"],
-                },
-                "confluence": {
-                    "allow_spaces": ["ALPHA", "ARCH"],
-                    "cql_scopes": ['space IN ("ALPHA", "ARCH") AND type = page ORDER BY id ASC'],
-                },
-                "email": {"queries": ["label:alpha-intake"], "eml_paths": []},
-                "dropbox": {"paths": [], "system": "human-dropbox"},
-                "consumers": {
-                    "alpha-librarian": {
-                        "kind": "librarian-drop",
-                        "out_dir": ".local/outbox/alpha-program/librarian-drop",
-                        "actor": "collector:alpha-program",
-                        "reason": "Profile export for alpha-program",
-                    },
-                    "alpha-cohort": {
-                        "kind": "cohort-inbox",
-                        "out_dir": ".local/outbox/alpha-program/cohort-inbox",
-                    },
-                },
-            },
-            "service-desk": {
-                "description": "Synthetic service desk operations profile",
-                "audience": "operations-support",
-                "bucket": ".local/bucket/service-desk",
-                "state_dir": ".local/state/service-desk",
-                "outbox_dir": ".local/outbox/service-desk",
-                "handling": {
-                    "source_scope": "internal",
-                    "cui": False,
-                    "markings": [],
-                },
-                "jira": {
-                    "allow_projects": ["SD", "OPS"],
-                    "jql_scopes": ["project IN (SD, OPS) ORDER BY updated DESC"],
-                },
-                "confluence": {
-                    "allow_spaces": ["SD", "RUNBOOK"],
-                    "cql_scopes": ['space IN ("SD", "RUNBOOK") AND type = page ORDER BY id ASC'],
-                },
-                "email": {"queries": [], "eml_paths": []},
-                "dropbox": {"paths": [], "system": "service-desk-dropbox"},
-                "servicenow": {
-                    "allow_tables": ["incident", "kb_knowledge", "sys_journal_field", "cmdb_ci"],
-                    "queries": {"incident": "priority<=3"},
-                    "include_drafts": False,
-                    "cmdb_classes": ["cmdb_ci_server"],
-                },
-                "consumers": {
-                    "service-desk-librarian": {
-                        "kind": "librarian-drop",
-                        "out_dir": ".local/outbox/service-desk/librarian-drop",
-                        "actor": "collector:service-desk",
-                        "reason": "Profile export for service-desk",
-                    }
-                },
-            },
-        },
-    }
 
 
 def resolve_instance_root(
@@ -546,7 +469,7 @@ def merge_handling_floor(
     return cui, merged_markings, effective_scope
 
 
-def _optional_section(spec: Mapping[str, Any], key: str, profile_name: str) -> dict[str, Any]:
+def _section(spec: Mapping[str, Any], key: str, profile_name: str) -> dict[str, Any]:
     raw = spec.get(key)
     if raw is None:
         return {}
@@ -555,7 +478,7 @@ def _optional_section(spec: Mapping[str, Any], key: str, profile_name: str) -> d
     return raw
 
 
-def _require_str_list(raw: Any, label: str, *, nonempty: bool = False) -> list[str]:
+def _str_list(raw: Any, label: str, *, nonempty: bool = False) -> list[str]:
     if not isinstance(raw, list) or not all(isinstance(v, str) and (not nonempty or v.strip()) for v in raw):
         suffix = "non-empty strings" if nonempty else "strings"
         raise ConfigError(f"{label} must be a list of {suffix}")
@@ -570,7 +493,7 @@ def _parse_regex_tokens(
     item_err: Callable[[str], str],
     upper: bool = False,
 ) -> tuple[str, ...]:
-    items = _require_str_list(raw, list_label)
+    items = _str_list(raw, list_label)
     out: list[str] = []
     for item in items:
         cleaned = item.strip().upper() if upper else item.strip()
@@ -591,7 +514,7 @@ def _parse_handling_floor(raw_name: str, spec: Mapping[str, Any]) -> HandlingFlo
     cui_val = raw_handling.get("cui")
     if not isinstance(cui_val, bool):
         raise ConfigError(f"Profile {raw_name!r} handling.cui must be a boolean")
-    raw_markings = _require_str_list(
+    raw_markings = _str_list(
         raw_handling.get("markings"),
         f"Profile {raw_name!r} handling.markings",
         nonempty=True,
@@ -649,7 +572,7 @@ def _parse_profile_dirs(
 
 
 def _parse_jira_section(raw_name: str, spec: Mapping[str, Any]) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    raw_jira = _optional_section(spec, "jira", raw_name)
+    raw_jira = _section(spec, "jira", raw_name)
     projects = _parse_regex_tokens(
         raw_jira.get("allow_projects", []),
         JIRA_PROJECT_KEY_RE,
@@ -657,27 +580,27 @@ def _parse_jira_section(raw_name: str, spec: Mapping[str, Any]) -> tuple[tuple[s
         item_err=lambda p: f"Profile {raw_name!r} has invalid Jira project key: {p!r}",
         upper=True,
     )
-    jql_scopes = _require_str_list(
+    jql_scopes = _str_list(
         raw_jira.get("jql_scopes", []), f"Profile {raw_name!r} jira.jql_scopes", nonempty=True
     )
     return projects, tuple(scope_jira_jql(q, projects) for q in jql_scopes)
 
 
 def _parse_confluence_section(raw_name: str, spec: Mapping[str, Any]) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    raw_conf = _optional_section(spec, "confluence", raw_name)
+    raw_conf = _section(spec, "confluence", raw_name)
     spaces = _parse_regex_tokens(
         raw_conf.get("allow_spaces", []),
         CONFLUENCE_SPACE_KEY_RE,
         list_label=f"Profile {raw_name!r} confluence.allow_spaces",
         item_err=lambda s: f"Profile {raw_name!r} has invalid Confluence space key: {s!r}",
     )
-    cql_scopes = _require_str_list(
+    cql_scopes = _str_list(
         raw_conf.get("cql_scopes", []), f"Profile {raw_name!r} confluence.cql_scopes", nonempty=True
     )
     return spaces, tuple(scope_confluence_cql(q, spaces) for q in cql_scopes)
 
 
-def _parse_path_list(root: Path, raw_paths: Any, *, list_err: str, field_name: str) -> tuple[Path, ...]:
+def _path_list(root: Path, raw_paths: Any, *, list_err: str, field_name: str) -> tuple[Path, ...]:
     if not isinstance(raw_paths, list):
         raise ConfigError(list_err)
     return tuple(resolve_profile_path(root, p, field_name=field_name, enforce_private=False) for p in raw_paths)
@@ -686,9 +609,9 @@ def _parse_path_list(root: Path, raw_paths: Any, *, list_err: str, field_name: s
 def _parse_email_section(
     root: Path, raw_name: str, spec: Mapping[str, Any]
 ) -> tuple[tuple[str, ...], tuple[Path, ...]]:
-    raw_email = _optional_section(spec, "email", raw_name)
-    queries = _require_str_list(raw_email.get("queries", []), f"Profile {raw_name!r} email.queries", nonempty=True)
-    eml_paths = _parse_path_list(
+    raw_email = _section(spec, "email", raw_name)
+    queries = _str_list(raw_email.get("queries", []), f"Profile {raw_name!r} email.queries", nonempty=True)
+    eml_paths = _path_list(
         root,
         raw_email.get("eml_paths", []),
         list_err=f"Profile {raw_name!r} email.eml_paths must be a list",
@@ -698,8 +621,8 @@ def _parse_email_section(
 
 
 def _parse_dropbox_section(root: Path, raw_name: str, spec: Mapping[str, Any]) -> tuple[tuple[Path, ...], str]:
-    raw_dropbox = _optional_section(spec, "dropbox", raw_name)
-    dropbox_paths = _parse_path_list(
+    raw_dropbox = _section(spec, "dropbox", raw_name)
+    dropbox_paths = _path_list(
         root,
         raw_dropbox.get("paths", []),
         list_err=f"Profile {raw_name!r} dropbox.paths must be a list",
@@ -711,41 +634,40 @@ def _parse_dropbox_section(root: Path, raw_name: str, spec: Mapping[str, Any]) -
     return dropbox_paths, dropbox_system
 
 
-def _parse_gdrive_ids(raw: Any, err_msg: str) -> tuple[str, ...]:
-    if not isinstance(raw, list) or not all(isinstance(v, str) and GDRIVE_ID_RE.fullmatch(v.strip()) for v in raw):
-        raise ConfigError(err_msg)
-    return tuple(dict.fromkeys(v.strip() for v in raw))
-
-
 def _parse_gdrive_section(
     raw_name: str, spec: Mapping[str, Any]
 ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
-    raw_gdrive = _optional_section(spec, "gdrive", raw_name)
+    raw_gdrive = _section(spec, "gdrive", raw_name)
+    prefix = f"Profile {raw_name!r} gdrive"
     raw_collections = raw_gdrive.get("collections", [])
-    if not isinstance(raw_collections, list) or not all(c in GDRIVE_COLLECTIONS for c in raw_collections):
-        raise ConfigError(f"Profile {raw_name!r} gdrive.collections must be a list of {list(GDRIVE_COLLECTIONS)}")
-    drives = _parse_gdrive_ids(
-        raw_gdrive.get("allow_drives", []),
-        f"Profile {raw_name!r} gdrive.allow_drives must be a list of shared-drive IDs",
-    )
-    roots = _parse_gdrive_ids(
-        raw_gdrive.get("collect_roots", []),
-        f"Profile {raw_name!r} gdrive.collect_roots must be a list of Drive folder or shared-drive IDs",
-    )
-    collections = tuple(dict.fromkeys(raw_collections))
-    if "shared-drive" in collections and not drives:
-        raise ConfigError(f"Profile {raw_name!r} gdrive.collections lists shared-drive but allow_drives is empty")
-    if drives and "shared-drive" not in collections:
-        collections = (*collections, "shared-drive")
-    return collections, drives, roots
+    raw_drives = raw_gdrive.get("allow_drives", [])
+    raw_roots = raw_gdrive.get("collect_roots", [])
+
+    def roots_error(_bad: Any) -> ConfigError:
+        return ConfigError(f"{prefix}.collect_roots must be a list of Drive folder or shared-drive IDs")
+
+    def error(kind: str, _detail: Any) -> ConfigError:
+        if kind == "collection":
+            return ConfigError(f"{prefix}.collections must be a list of {list(GDRIVE_COLLECTIONS)}")
+        if kind == "drive":
+            return ConfigError(f"{prefix}.allow_drives must be a list of shared-drive IDs")
+        normalize_drive_ids(raw_roots, roots_error)  # a bad collect_roots entry is reported first
+        return ConfigError(f"{prefix}.collections lists shared-drive but allow_drives is empty")
+
+    if not isinstance(raw_collections, list):
+        raise error("collection", raw_collections)
+    if not isinstance(raw_drives, list):
+        raise error("drive", raw_drives)
+    collections, drives = validate_drive_scope(raw_collections, raw_drives, allow_drives=None, error=error)
+    return tuple(collections), tuple(drives), tuple(normalize_drive_ids(raw_roots, roots_error))
 
 
 def _parse_servicenow_section(
     raw_name: str, spec: Mapping[str, Any]
 ) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...], bool, tuple[str, ...]]:
-    raw_snow = _optional_section(spec, "servicenow", raw_name)
+    raw_snow = _section(spec, "servicenow", raw_name)
     supported_tables = (*SERVICENOW_TABLES, *SERVICENOW_CHILD_TABLES)
-    raw_tables = _require_str_list(raw_snow.get("allow_tables", []), f"Profile {raw_name!r} servicenow.allow_tables")
+    raw_tables = _str_list(raw_snow.get("allow_tables", []), f"Profile {raw_name!r} servicenow.allow_tables")
     snow_tables: list[str] = []
     for tbl in raw_tables:
         cleaned_tbl = tbl.strip()
@@ -780,7 +702,7 @@ def _parse_servicenow_section(
     if not isinstance(snow_drafts, bool):
         raise ConfigError(f"Profile {raw_name!r} servicenow.include_drafts must be a boolean")
 
-    raw_classes = _require_str_list(raw_snow.get("cmdb_classes", []), f"Profile {raw_name!r} servicenow.cmdb_classes")
+    raw_classes = _str_list(raw_snow.get("cmdb_classes", []), f"Profile {raw_name!r} servicenow.cmdb_classes")
     from collector.connectors.servicenow import ServiceNowError, validate_cmdb_classes
 
     try:
@@ -802,7 +724,7 @@ def _parse_consumers_section(
     *,
     enforce_private: bool,
 ) -> tuple[ConsumerConfig, ...]:
-    raw_consumers = _optional_section(spec, "consumers", raw_name)
+    raw_consumers = _section(spec, "consumers", raw_name)
     consumers: list[ConsumerConfig] = []
     seen_dirs: list[Path] = []
     for cname, cspec in raw_consumers.items():
@@ -999,11 +921,10 @@ def _ensure_profiles_config(root: Path, cfg_path: Path) -> bool:
     except BucketError as exc:
         raise ConfigError(str(exc)) from exc
     example_path = root / PROFILES_EXAMPLE_RELATIVE
-    template = (
-        json.loads(example_path.read_text(encoding="utf-8"))
-        if example_path.is_file() and not example_path.is_symlink()
-        else default_profiles_template()
-    )
+    if example_path.is_file() and not example_path.is_symlink():
+        template = json.loads(example_path.read_text(encoding="utf-8"))
+    else:
+        template = json.loads(resources.files("collector").joinpath(PROFILES_TEMPLATE_RESOURCE).read_text("utf-8"))
     write_private_bytes(cfg_path, canonical_json_bytes(template))
     return True
 
