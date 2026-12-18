@@ -920,6 +920,13 @@ class BucketAndExportTests(unittest.TestCase):
         self.assertEqual(after_events[-1]["receipt_id"], jr3.receipt["receipt_id"])
         self.assertEqual(after_events[-1]["previous_receipt_id"], jr2.receipt["receipt_id"])
 
+    def test_private_config_file_loads_through_parent_relative_path(self) -> None:
+        env_file = self.root / "cfg" / "atlassian.env"
+        write_private_env_file(env_file, {"COLLECTOR_ATLASSIAN_EMAIL": "bot@example.org"})
+        (self.root / "other").mkdir()
+        relative = self.root / "other" / ".." / "cfg" / "atlassian.env"
+        self.assertEqual(parse_env_file(relative)["COLLECTOR_ATLASSIAN_EMAIL"], "bot@example.org")
+
     def test_config_helpers_accept_str_and_path_inputs(self) -> None:
         env_file_str = str(self.root / "atlassian-str.env")
         write_private_env_file(

@@ -160,14 +160,12 @@ def read_regular_file_bytes(
     """Read a regular non-symlink file once, refusing '..'/symlinks and concurrent mutation.
 
     `require_private_mode` also refuses a file readable by group or others. `check_ancestors=False`
-    skips the symlinked-ancestor check; the file itself must still be a non-symlink.
+    skips the '..' and symlinked-ancestor checks; the file itself must still be a non-symlink.
     """
     if check_ancestors:
         safe_path = assert_safe_storage_path(path, error_cls=error_cls)
     else:
         safe_path = Path(path).expanduser()
-        if ".." in safe_path.parts:
-            raise error_cls(f"Storage path must not contain '..' traversal components: {path}")
     try:
         before = safe_path.stat(follow_symlinks=False)
     except FileNotFoundError as exc:
