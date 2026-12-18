@@ -126,7 +126,17 @@ class CollectContextTests(unittest.TestCase):
             with self.subTest(connector=connector):
                 synced = self._call(["sync", "--connector", connector], method, builder)
                 leafed = self._call(leaf, method, builder)
-                keys = ["explicit_cui", "explicit_markings", "source_scope", "profile", *([allow] if allow else [])]
+                keys = [
+                    "explicit_cui",
+                    "explicit_markings",
+                    "source_scope",
+                    "include_attachments",
+                    "incremental",
+                    "full_rescan",
+                    "overlap_seconds",
+                    "profile",
+                    *([allow] if allow else []),
+                ]
                 for key in keys:
                     self.assertEqual(synced[key], leafed[key], key)
                 self.assertTrue(synced["explicit_cui"])

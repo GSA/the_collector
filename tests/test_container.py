@@ -84,6 +84,17 @@ class ContainerEntrypointTests(unittest.TestCase):
         rc, _, err = self._main(["bootstrap"], env)
         self.assertEqual(rc, container.EXIT_CONFIG)
 
+    def test_bootstrap_requires_a_manifest_and_never_falls_back_from_a_missing_explicit_source(self) -> None:
+        self.source.unlink()
+        rc, _, _ = self._main(["bootstrap"])
+        self.assertEqual(rc, container.EXIT_CONFIG)
+        cfg = self.root / "config" / "profiles.local.json"
+        cfg.parent.mkdir(mode=0o700)
+        cfg.write_text('{"schema": "collector.profiles/v1", "profiles": {}}', encoding="utf-8")
+        os.chmod(cfg, 0o600)
+        rc, _, _ = self._main(["bootstrap"])
+        self.assertEqual(rc, container.EXIT_CONFIG)
+
     def test_bootstrap_rejects_group_readable_live_manifest(self) -> None:
         cfg = self.root / "config" / "profiles.local.json"
         cfg.parent.mkdir(mode=0o700)
