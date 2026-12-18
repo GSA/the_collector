@@ -315,10 +315,8 @@ def _provenance(spec: FileSpec, supersedes: str | None) -> dict[str, str]:
 
 
 def _history_ids(bucket: CollectorBucket, upstream_key: str) -> list[str]:
-    index = assert_safe_storage_path(bucket.upstream_index_dir / f"{upstream_key}.json")
-    if not index.is_file():
-        return []
-    return [h["receipt_id"] for h in json.loads(index.read_text(encoding="utf-8")).get("history", [])]
+    entry = bucket.get_upstream_index(upstream_key)
+    return [h["receipt_id"] for h in (entry or {}).get("history", [])]
 
 
 def fact_parts(description: str) -> tuple[str, str]:

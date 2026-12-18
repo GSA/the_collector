@@ -349,13 +349,8 @@ def resolve_upstream_receipts(
 ) -> list[dict[str, Any]]:
     """Return the active receipt per upstream item, using latest_material_receipt_id when material_only=True."""
     assert_safe_storage_path(bucket.root)
-    if not bucket.upstream_index_dir.exists():
-        return []
-    assert_safe_storage_path(bucket.upstream_index_dir)
     receipts: list[dict[str, Any]] = []
-    for idx_file in sorted(bucket.upstream_index_dir.glob("*.json")):
-        assert_safe_storage_path(idx_file)
-        entry = json.loads(idx_file.read_text(encoding="utf-8"))
+    for entry in bucket.iter_upstream_entries():
         origin = entry.get("origin") or {}
         if connector is not None and origin.get("connector") != connector:
             continue

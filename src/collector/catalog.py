@@ -160,15 +160,7 @@ class Catalog:
 
     def _latest_ids(self) -> set[str]:
         """Read latest receipt ids from `index/by-upstream/` without loading receipts."""
-        index_dir = assert_safe_storage_path(self.bucket.upstream_index_dir)
-        latest: set[str] = set()
-        if index_dir.is_dir():
-            for idx_file in index_dir.glob("*.json"):
-                assert_safe_storage_path(idx_file)
-                latest_id = json.loads(idx_file.read_text(encoding="utf-8")).get("latest_receipt_id")
-                if latest_id:
-                    latest.add(latest_id)
-        return latest
+        return {e["latest_receipt_id"] for e in self.bucket.iter_upstream_entries() if e.get("latest_receipt_id")}
 
     # -- connection helpers ---------------------------------------------------
 

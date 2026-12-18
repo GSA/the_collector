@@ -914,11 +914,18 @@ class BucketAndExportTests(unittest.TestCase):
         changes_lines = self.bucket.changes_path.read_text(encoding="utf-8").splitlines(keepends=True)
         self.bucket.changes_path.write_text("".join(changes_lines[:-1]), encoding="utf-8")
         before_count = len(list_changes(self.bucket))
-        self.bucket._update_upstream_index(jr3.receipt)
+        self.bucket.sync_upstream_index(jr3.receipt)
         after_events = list_changes(self.bucket)
         self.assertEqual(len(after_events), before_count + 1)
         self.assertEqual(after_events[-1]["receipt_id"], jr3.receipt["receipt_id"])
         self.assertEqual(after_events[-1]["previous_receipt_id"], jr2.receipt["receipt_id"])
+
+    def test_private_config_file_loads_through_parent_relative_path(self) -> None:
+        env_file = self.root / "cfg" / "atlassian.env"
+        write_private_env_file(env_file, {"COLLECTOR_ATLASSIAN_EMAIL": "bot@example.org"})
+        (self.root / "other").mkdir()
+        relative = self.root / "other" / ".." / "cfg" / "atlassian.env"
+        self.assertEqual(parse_env_file(relative)["COLLECTOR_ATLASSIAN_EMAIL"], "bot@example.org")
 
     def test_config_helpers_accept_str_and_path_inputs(self) -> None:
         env_file_str = str(self.root / "atlassian-str.env")

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
 from collections.abc import Callable
@@ -545,10 +544,9 @@ def export_jira_ticket(
     if receipt_id is not None:
         receipt = bucket.get_receipt(receipt_id)
         upstream_key = receipt_upstream_key(receipt)
-        idx_path = bucket.upstream_index_dir / f"{upstream_key}.json"
+        entry = bucket.get_upstream_index(upstream_key)
         previous_receipt_id: str | None = None
-        if idx_path.is_file():
-            entry = json.loads(idx_path.read_text(encoding="utf-8"))
+        if entry is not None:
             history = list(entry.get("history") or ())
             previous_receipt_id = _predecessor_from_history(history, receipt["receipt_id"])
             if material_only:
