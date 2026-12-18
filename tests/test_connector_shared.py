@@ -11,21 +11,22 @@ import urllib.request
 from email.message import Message
 from pathlib import Path
 
-from collector.bucket import paths_overlap
+from collector.bucket import CollectorBucket, paths_overlap
 from collector.config import ConfigError, token_provider
 from collector.connectors import (
     ConnectorError,
     dedupe_nonempty_ids,
     default_http_response_opener,
-    finalize_scan_result,
     http_get_bytes,
     iter_local_source_files,
+    record_remote_receipt,
     select_unretained,
 )
 from collector.connectors.atlassian import AtlassianError
 from collector.connectors.email import EmailConnectorError
 from collector.connectors.gdrive import DriveError
 from collector.connectors.servicenow import ServiceNowError
+from collector.handling import HandlingFloor
 
 
 class ConnectorErrorStatusTests(unittest.TestCase):
@@ -196,15 +197,36 @@ class SharedIntakeHelpersTests(unittest.TestCase):
             with self.assertRaisesRegex(EmailConnectorError, "Refusing symlink"):
                 iter_local_source_files(link, glob_pattern="*.eml", recursive=True, error_cls=EmailConnectorError)
 
-    def test_finalize_scan_result_sets_completeness_attachments_and_errors(self) -> None:
-        self.assertEqual(
-            finalize_scan_result({"source": "jira"}),
-            ("complete", {"source": "jira"}),
-        )
-        self.assertEqual(
-            finalize_scan_result({"source": "jira"}, include_attachments=False, errors=["att-1 failed"]),
-            ("partial", {"source": "jira", "attachments_skipped": True, "errors": ["att-1 failed"]}),
-        )
+    def test_record_remote_receipt_reports_partial_and_skipped_attachments(self) -> None:
+        def record(tmp: str, **kwargs):
+            return record_remote_receipt(
+                CollectorBucket(Path(tmp) / "bucket"),
+                connector="jira",
+                system="jira",
+                instance="https://jira.example.test",
+                upstream_id="DEMO-1",
+                upstream_version="v1",
+                locator="https://jira.example.test/browse/DEMO-1",
+                artifact_bytes=b"{}",
+                artifact_filename="DEMO-1.json",
+                markdown_bytes=b"# DEMO-1\n",
+                floor=HandlingFloor(source_scope="restricted", cui=True, markings=("CUI",)),
+                base_metadata={"issue_key": "DEMO-1"},
+                **kwargs,
+            ).receipt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            complete = record(tmp)
+            self.assertEqual(complete["scan_completeness"], "complete")
+            self.assertEqual(complete["metadata"], {"issue_key": "DEMO-1"})
+            self.assertTrue(complete["handling"]["cui"])
+        with tempfile.TemporaryDirectory() as tmp:
+            partial = record(tmp, include_attachments=False, errors=["att-1 failed"])
+            self.assertEqual(partial["scan_completeness"], "partial")
+            self.assertEqual(
+                partial["metadata"],
+                {"issue_key": "DEMO-1", "attachments_skipped": True, "errors": ["att-1 failed"]},
+            )
 
 
 if __name__ == "__main__":
