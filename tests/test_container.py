@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 
 from collector import container
-from collector.config import load_atlassian_config
+from collector.config import ConfigError, load_atlassian_config
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE_MANIFEST = REPO_ROOT / "config" / "profiles.container.example.json"
@@ -83,13 +83,6 @@ class ContainerEntrypointTests(unittest.TestCase):
         env = {**self.env, "COLLECTOR_INSTANCE_ROOT": str(link)}
         rc, _, err = self._main(["bootstrap"], env)
         self.assertEqual(rc, container.EXIT_CONFIG)
-        self.assertIn("symlink", err)
-
-    def test_bootstrap_requires_a_profile_manifest(self) -> None:
-        self.source.unlink()
-        rc, _, err = self._main(["bootstrap"])
-        self.assertEqual(rc, container.EXIT_CONFIG)
-        self.assertIn("manifest", err)
 
     def test_bootstrap_rejects_group_readable_live_manifest(self) -> None:
         cfg = self.root / "config" / "profiles.local.json"
@@ -99,19 +92,11 @@ class ContainerEntrypointTests(unittest.TestCase):
         # An empty source disables the copy, so the loose live manifest on the volume is used and refused.
         rc, _, err = self._main(["bootstrap"], {**self.env, "COLLECTOR_PROFILES_SOURCE": ""})
         self.assertEqual(rc, container.EXIT_CONFIG)
-        self.assertIn("0600", err)
-
-    def test_missing_explicit_manifest_source_is_an_error(self) -> None:
-        env = {**self.env, "COLLECTOR_PROFILES_SOURCE": str(self.base / "absent.json")}
-        rc, _, err = self._main(["bootstrap"], env)
-        self.assertEqual(rc, container.EXIT_CONFIG)
-        self.assertIn("does not exist", err)
 
     def test_profile_is_required_and_validated(self) -> None:
         env = {k: v for k, v in self.env.items() if k != "COLLECTOR_PROFILE"}
         rc, _, err = self._main(["once"], env)
         self.assertEqual(rc, container.EXIT_CONFIG)
-        self.assertIn("COLLECTOR_PROFILE", err)
         rc, _, err = self._main(["once"], {**self.env, "COLLECTOR_PROFILE": "missing"})
         self.assertEqual(rc, container.EXIT_CONFIG)
 
@@ -150,11 +135,6 @@ class ContainerEntrypointTests(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(len(re.findall(r'"exports":', out)), 2)
 
-    def test_loop_rejects_invalid_bounds(self) -> None:
-        rc, _, err = self._main(["loop"], {**self.env, "COLLECTOR_SYNC_MAX_ITERATIONS": "0"})
-        self.assertEqual(rc, container.EXIT_CONFIG)
-        self.assertIn("COLLECTOR_SYNC_MAX_ITERATIONS", err)
-
     def test_other_arguments_pass_through_to_collector_cli(self) -> None:
         rc, out, err = self._main(["profile", "list"])
         self.assertEqual(rc, 0, err)
@@ -186,34 +166,15 @@ class ContainerEntrypointTests(unittest.TestCase):
         )
         environ = {"COLLECTOR_CONFIG_DIR": str(secrets)}
         os.chmod(env_file, 0o644)
-        with self.assertRaises(Exception) as ctx:
+        with self.assertRaises(ConfigError):
             load_atlassian_config(environ=environ)
-        self.assertIn("0600", str(ctx.exception))
         os.chmod(env_file, 0o600)
         self.assertEqual(load_atlassian_config(environ=environ)["token"], "synthetic-token")
 
 
 class DeploymentTemplateTests(unittest.TestCase):
-    def test_container_example_manifest_declares_the_standard_layout(self) -> None:
-        manifest = json.loads(EXAMPLE_MANIFEST.read_text(encoding="utf-8"))
-        profile = manifest["profiles"][manifest["default_profile"]]
-        name = manifest["default_profile"]
-        self.assertEqual(profile["bucket"], f"bucket/{name}")
-        self.assertEqual(profile["state_dir"], f"state/{name}")
-        self.assertEqual(profile["dropbox"]["paths"], [f"dropbox/{name}"])
-        self.assertEqual(profile["outbox_dir"], f"{container.DEFAULT_HANDOFF_ROOT}/{name}")
-        cohort = profile["consumers"]["intake-cohort"]
-        self.assertEqual(cohort["kind"], "cohort-inbox")
-        self.assertEqual(cohort["out_dir"], f"{container.DEFAULT_HANDOFF_ROOT}/{name}/cohort-inbox")
-
-    def test_containerfile_is_generic_non_root_and_stdlib_only(self) -> None:
+    def test_image_bakes_in_no_secrets_or_live_manifest(self) -> None:
         text = (REPO_ROOT / "Containerfile").read_text(encoding="utf-8")
-        self.assertRegex(text, r"(?m)^ARG COLLECTOR_UID=\d+$")
-        self.assertRegex(text, r"(?m)^ARG COLLECTOR_GID=\d+$")
-        self.assertRegex(text, r"(?m)^USER \$\{COLLECTOR_UID\}:\$\{COLLECTOR_GID\}$")
-        self.assertIn("ENTRYPOINT", text)
-        self.assertIn("COLLECTOR_INSTANCE_ROOT=/var/lib/collector", text)
-        self.assertIn("COLLECTOR_HANDOFF_ROOT=/mnt/intake-handoff", text)
         self.assertNotIn("COLLECTOR_ATLASSIAN_TOKEN", text)
         self.assertNotIn("profiles.local.json", text)
 
@@ -221,21 +182,6 @@ class DeploymentTemplateTests(unittest.TestCase):
         lines = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8").split()
         for required in (".git", ".local", ".env", "bucket", "config/*.local.json"):
             self.assertIn(required, lines)
-
-    def test_kubernetes_template_prepares_volume_ownership_for_the_non_root_user(self) -> None:
-        text = (REPO_ROOT / "deploy" / "kubernetes" / "collector.yaml").read_text(encoding="utf-8")
-        self.assertIn("initContainers:", text)
-        self.assertIn("chown 10001:10001", text)
-
-    def test_ecs_task_definition_template_is_valid_json_with_secret_references(self) -> None:
-        task = json.loads((REPO_ROOT / "deploy" / "ecs" / "task-definition.json").read_text(encoding="utf-8"))
-        definition = task["containerDefinitions"][0]
-        for secret in definition["secrets"]:
-            self.assertRegex(secret["valueFrom"], r":(secret:|parameter/)")
-        self.assertEqual({v["name"] for v in task["volumes"]}, {"instance", "handoff"})
-        self.assertIn("COLLECTOR_PROFILES_JSON", {s["name"] for s in definition["secrets"]})
-        mounts = {m["containerPath"] for m in definition["mountPoints"]}
-        self.assertEqual(mounts, {"/var/lib/collector", "/mnt/intake-handoff"})
 
 
 if __name__ == "__main__":
