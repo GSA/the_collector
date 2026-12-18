@@ -276,6 +276,65 @@ class HistoryScenarios:
         self.assertEqual(self.facts(b), [])
         self.assertEqual(self.head_hash(node), __import__("hashlib").sha256(b"someone else's edit\n").hexdigest())
 
+    def test_an_operator_replacing_the_head_without_provenance_is_a_gap(self) -> None:
+        a = self.doc("SYN-1", "1", b"body A\n")
+        self.history()
+        node = self.node_of(a)
+        current = self.client().get_node(node)
+        assert current is not None
+        edit = b"operator edit with no provenance\n"
+        self.client().request(
+            "PUT",
+            f"/nodes/{node}/content",
+            headers={
+                "If-Match": f'"{current.revision}"',
+                "Content-Type": "text/markdown",
+                "X-Docbank-Blob-Hash": __import__("hashlib").sha256(edit).hexdigest(),
+                "X-Docbank-Blob-Size": str(len(edit)),
+            },
+            body=edit,
+        )
+        edited = self.client().get_node(node)
+        assert edited is not None
+        b = self.doc("SYN-1", "2", b"body B\n")
+        client = self.client()
+        result = self.history(client)
+        self.assertEqual(self.content_writes(client), [])
+        self.assertEqual((result["history_gaps"], len(result["blocked"])), (1, 1))
+        self.assertNotIn("acked_seq", result)
+        self.assertEqual(self.facts(b), [])
+        self.assertEqual(self.head_hash(node), edited.blob_hash)
+        replay = self.history(self.client(), from_seq=1, to_seq=1)  # replaying A alone must not adopt a foreign head
+        self.assertEqual(replay["history_gaps"], 1)
+
+    def test_a_write_error_on_one_revision_stops_that_item_but_not_others(self) -> None:
+        from collector.docbank_client import DocbankError
+
+        a = self.doc("SYN-1", "1", b"body A\n")
+        self.doc("SYN-1", "2", b"body B\n")
+        c = self.doc("SYN-1", "3", b"body C\n")
+        other = self.doc("SYN-2", "1", b"other A\n")
+        other2 = self.doc("SYN-2", "2", b"other B\n")
+        client = self.client()
+        puts: list[str] = []
+
+        def fail_first_put_of_item_one(method: str, path: str) -> None:
+            if method == "PUT":
+                puts.append(path)
+                if len(puts) == 1:
+                    raise DocbankError(422, "validation", "synthetic rejection")
+
+        client.on_write = fail_first_put_of_item_one
+        result = self.history(client)
+        self.assertEqual(len(result["blocked"]), 1)
+        self.assertNotIn("acked_seq", result)
+        self.assertEqual(self.facts(c), [])
+        self.assertEqual(self.node_chain(self.node_of(a)), [a.receipt["receipt_id"]])
+        self.assertEqual(
+            self.node_chain(self.node_of(other)), [other.receipt["receipt_id"], other2.receipt["receipt_id"]]
+        )
+        self.assertEqual(len(puts), 2)  # item one's second PUT was never attempted past its blocked revision
+
     def test_switching_history_mode_on_existing_state_is_refused_before_any_write(self) -> None:
         self.doc("SYN-1", "1", b"body A\n")
         self.publish()

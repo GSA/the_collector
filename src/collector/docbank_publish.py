@@ -671,12 +671,17 @@ class _Publisher:
             return
         chain: list[dict[str, Any]] = []
         if isinstance(node_id, int):
-            if self.client.get_node(node_id) is None:
+            node = self.client.get_node(node_id)
+            if node is None:
                 self.report.skipped_trashed += 1
                 return
             found = self._chain(node_id, spec.tag)
             if found is None:
                 self._gap(spec, f"the version chain of node {node_id} is not one linear history")
+                return
+            if found and found[-1].get("content_version_id") != node.current_version_id:
+                # Another writer replaced the content without superseding our head: never extend or adopt it.
+                self._gap(spec, f"node {node_id} holds content that its collector version chain does not end at")
                 return
             chain = found
         have = [fact_parts(f["source_description"])[0] for f in chain] + self._virtual.get(
@@ -1287,6 +1292,8 @@ def _publish_locked(
                     if exc.status in (401, 403):
                         raise PublishError(str(exc)) from exc
                     publisher._block(spec, str(exc))
+                    if history:
+                        publisher._stopped.add(spec.upstream_key)  # later revisions of this item must not overtake
     finally:
         publisher.checkpoint()
 

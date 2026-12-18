@@ -47,7 +47,7 @@ Before every write the publisher reads the node's version chain from the vault (
 | Is a prefix of the item's history up to the one before this event | publish this event as the next version |
 | Already holds this event's version (a rerun, a replay, a second consumer, lost state) | write nothing; the head is adopted into state |
 | Holds a newer head than this event | write nothing (no rollback) |
-| Misses earlier revisions, diverges from the item's history, has another writer's version, has several nodes, or is not one linear chain | **history gap**: nothing is written, the file is `blocked` with a `history gap:` reason, `history_gaps` counts it, the window is **not** acknowledged, and later revisions of the item wait |
+| Misses earlier revisions, diverges from the item's history, has another writer's version or content, has several nodes, or is not one linear chain | **history gap**: nothing is written, the file is `blocked` with a `history gap:` reason, `history_gaps` counts it, the window is **not** acknowledged, and later revisions of the item wait |
 | Holds the same fact with other bytes, or a foreign file sits at the path | `blocked` as in the default mode |
 
 A history gap cannot be repaired in place: docbank versions are append-only, so inserting an older version under a

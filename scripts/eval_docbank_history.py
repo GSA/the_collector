@@ -165,7 +165,8 @@ def scenario(name: str, mode: str) -> dict[str, Any]:
             report = step(first, **kwargs)
         replay = case.client()
         again = step(replay, **kwargs)
-        again_window = step(case.client(), from_seq=1, to_seq=len(stored), **kwargs)
+        replay_window = case.client()
+        again_window = step(replay_window, from_seq=1, to_seq=len(stored), **kwargs)
         view = vault_view(case, stored)
         if name == "rename":
             node = case.client().get_node(
@@ -178,7 +179,7 @@ def scenario(name: str, mode: str) -> dict[str, Any]:
             **view,
             **mid,
             "run_writes": writes(first),
-            "replay_content_writes": writes(replay) + writes(case.client()),
+            "replay_content_writes": writes(replay) + writes(replay_window),
             "replay_published": again["published"],
             "replay_window_blocked": len(again_window["blocked"]),
             "history_gaps": report.get("history_gaps", 0),
