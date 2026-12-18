@@ -173,6 +173,95 @@ class CollectContextTests(unittest.TestCase):
             self.assertIn(domain, summary)
 
 
+class ParserPositionTests(unittest.TestCase):
+    """Shared instance flags parse identically before and after the subcommand."""
+
+    LEAVES = (
+        ["init-instance"],
+        ["profile", "list"],
+        ["profile", "show"],
+        ["profile", "validate"],
+        ["sync"],
+        ["manifest"],
+        ["peers", "list"],
+        ["locate", "q"],
+        ["resolve", "rcpt-x"],
+        ["inventory", "list"],
+        ["bucket", "list"],
+        ["bucket", "status"],
+        ["status"],
+        ["dropbox", "scan", "d"],
+        ["gdrive", "collect"],
+        ["email", "whoami"],
+        ["email", "collect"],
+        ["jira", "whoami"],
+        ["jira", "collect"],
+        ["confluence", "spaces"],
+        ["servicenow", "search", "incident"],
+        ["changes", "list"],
+        ["export", "docbank", "--consumer", "c", "--target-source-scope", "internal"],
+    )
+    SHARED = (("--root", "root"), ("--profiles-config", "profiles_config"), ("--profile", "profile"))
+
+    def _flags(self, argv: list[str], flag: str) -> bool:
+        return not (argv[0] in ("init-instance", "profile") and flag == "--profile")
+
+    def test_flags_parse_before_between_and_after_subcommand(self) -> None:
+        parser = build_parser()
+        for leaf in self.LEAVES:
+            for flag, dest in self.SHARED:
+                if not self._flags(leaf, flag):
+                    continue
+                with self.subTest(leaf=leaf, flag=flag):
+                    first = parser.parse_args([flag, "top", *leaf])
+                    last = parser.parse_args([*leaf, flag, "leaf"])
+                    self.assertEqual(getattr(first, dest), "top")
+                    self.assertEqual(getattr(last, dest), "leaf")
+                    both = parser.parse_args([flag, "top", *leaf, flag, "leaf"])
+                    self.assertEqual(getattr(both, dest), "leaf")
+                    unset = parser.parse_args(leaf)
+                    self.assertIsNone(getattr(unset, dest))
+
+    def test_domain_level_flag_survives_leaf_defaults(self) -> None:
+        args = build_parser().parse_args(["jira", "--profile", "ops", "search", "project = SYN"])
+        self.assertEqual(args.profile, "ops")
+        args = build_parser().parse_args(["bucket", "--profile", "ops", "status"])
+        self.assertEqual(args.profile, "ops")
+
+    def test_email_rclone_remote_parses_at_domain_and_leaf(self) -> None:
+        parser = build_parser()
+        self.assertEqual(parser.parse_args(["email", "--rclone-remote", "a", "whoami"]).rclone_remote, "a")
+        self.assertEqual(parser.parse_args(["email", "whoami", "--rclone-remote", "b"]).rclone_remote, "b")
+        self.assertEqual(
+            parser.parse_args(["email", "--rclone-remote", "a", "collect", "--rclone-remote", "b"]).rclone_remote, "b"
+        )
+        self.assertIsNone(parser.parse_args(["email", "whoami"]).rclone_remote)
+
+    def test_max_flag_uses_limit_dest_everywhere(self) -> None:
+        parser = build_parser()
+        for argv, default in (
+            (["email", "search", "q"], 25),
+            (["email", "collect"], 25),
+            (["email", "eml-list", "d"], 50),
+            (["jira", "search", "q"], 50),
+            (["confluence", "spaces"], 50),
+            (["sync"], 50),
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(parser.parse_args(argv).limit, default)
+                self.assertEqual(parser.parse_args([*argv, "--max", "7"]).limit, 7)
+
+    def test_status_and_bucket_status_share_flags(self) -> None:
+        parser = build_parser()
+        argv = ["--bucket", "b", "--profile", "p", "--connector", "jira", "--cursor-state", "c.json"]
+        for head in (["status"], ["bucket", "status"]):
+            with self.subTest(head=head):
+                args = parser.parse_args([*head, *argv])
+                self.assertEqual(
+                    (args.bucket, args.profile, args.connector, args.cursor_state), ("b", "p", "jira", "c.json")
+                )
+
+
 class CliTests(unittest.TestCase):
     def _run_json(self, argv: list[str]) -> object:
         out = io.StringIO()
@@ -303,7 +392,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(bucket_status["scopes"][0]["connector"], "jira")
 
             # Verify parser accepts --incremental, --full-rescan, --overlap-seconds, --profile, --cursor-state
-            from collector.cli import _effective_profile_name, build_parser
+            from collector.cli import build_parser
 
             parser = build_parser()
             jira_args = parser.parse_args(
@@ -324,7 +413,7 @@ class CliTests(unittest.TestCase):
             self.assertTrue(jira_args.incremental)
             self.assertFalse(jira_args.full_rescan)
             self.assertEqual(jira_args.overlap_seconds, 180)
-            self.assertEqual(_effective_profile_name(jira_args), "ops")
+            self.assertEqual(jira_args.profile, "ops")
 
             conf_args = parser.parse_args(
                 [

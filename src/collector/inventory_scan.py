@@ -12,11 +12,11 @@ from collector.constants import (
     GDRIVE_COLLECTION_DRIVE,
     GDRIVE_COLLECTION_USER,
     GDRIVE_COLLECTIONS,
-    GDRIVE_ID_RE,
     GDRIVE_INSTANCE,
     INVENTORY_CURSOR_PREFIX,
 )
 from collector.cursors import CursorStore, ScopeCursor, build_scope_key
+from collector.drive_scope import validate_drive_scope
 from collector.inventory import InventoryError, InventoryStore, ScanSession, make_item
 
 MAX_PATH_DEPTH = 64
@@ -145,24 +145,17 @@ def validate_gdrive_request(
     collections: Iterable[str], drive_ids: Iterable[str], *, allow_drives: Sequence[str] | None
 ) -> tuple[list[str], list[str]]:
     """Check requested collections and shared-drive IDs; a profile allowlist is enforced fail-closed."""
-    cols = list(dict.fromkeys(collections))
-    for col in cols:
-        if col not in GDRIVE_COLLECTIONS:
-            raise InventoryError(f"Unsupported Drive collection {col!r}; choose from {list(GDRIVE_COLLECTIONS)}")
-    drives = list(dict.fromkeys(d.strip() for d in drive_ids))
-    for drive_id in drives:
-        if not GDRIVE_ID_RE.fullmatch(drive_id):
-            raise InventoryError(f"Invalid shared-drive ID: {drive_id!r}")
-    if allow_drives is not None:
-        if not drives:
-            drives = list(allow_drives)
-        blocked = sorted(set(drives) - set(allow_drives))
-        if blocked:
-            raise InventoryError(f"Shared drive(s) not allowed by this profile: {', '.join(blocked)}")
-    if "shared-drive" in cols and not drives:
-        raise InventoryError("Shared drives need explicit IDs (--drive-id) or a profile gdrive.allow_drives list")
-    if drives and "shared-drive" not in cols:
-        cols.append("shared-drive")
+
+    def error(kind: str, detail: Any) -> InventoryError:
+        if kind == "collection":
+            return InventoryError(f"Unsupported Drive collection {detail!r}; choose from {list(GDRIVE_COLLECTIONS)}")
+        if kind == "drive":
+            return InventoryError(f"Invalid shared-drive ID: {detail!r}")
+        if kind == "blocked":
+            return InventoryError(f"Shared drive(s) not allowed by this profile: {', '.join(detail)}")
+        return InventoryError("Shared drives need explicit IDs (--drive-id) or a profile gdrive.allow_drives list")
+
+    cols, drives = validate_drive_scope(collections, drive_ids, allow_drives=allow_drives, error=error)
     if not cols:
         raise InventoryError("No Drive collection requested; use --collection or a profile gdrive.collections list")
     return cols, drives

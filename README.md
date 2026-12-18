@@ -64,7 +64,7 @@ python3 -m venv .venv
 ```
 
 Edit `config/profiles.local.json` (seeded from
-[`config/profiles.example.json`](config/profiles.example.json)) to set each
+[`profiles.example.json`](src/collector/data/profiles.example.json)) to set each
 profile's `audience`, `handling` floor (`source_scope`, `cui`, `markings`),
 allowlisted `jira.allow_projects` and `confluence.allow_spaces`, and target
 consumer outboxes. Validate and sync:
