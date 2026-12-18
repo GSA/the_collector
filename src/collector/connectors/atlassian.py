@@ -22,10 +22,10 @@ from collector.connectors import (
     ConnectorError,
     HttpOpener,
     dedupe_nonempty_ids,
-    finalize_scan_result,
     http_get_bytes,
     http_get_json,
     iter_local_source_files,
+    record_remote_receipt,
     select_unretained,
 )
 from collector.constants import CONFLUENCE_CONNECTOR, DEFAULT_OVERLAP_SECONDS, JIRA_CONNECTOR, JIRA_KEY_RE
@@ -590,23 +590,9 @@ class AtlassianClient:
         attachments, errors = (
             self._collect_jira_attachments(fields.get("attachment") or []) if include_attachments else ([], [])
         )
-        handling = detect_handling(
-            md_bytes,
-            mime="text/markdown",
-            floor=floor,
-        )
-        completeness, metadata = finalize_scan_result(
-            {
-                "issue_id": str(issue.get("id") or ""),
-                "issue_key": key,
-                "status": str((fields.get("status") or {}).get("name") or ""),
-            },
-            include_attachments=include_attachments,
-            errors=errors,
-        )
-        return bucket.record(
+        return record_remote_receipt(
+            bucket,
             connector=JIRA_CONNECTOR,
-            origin_kind="declared-remote",
             system="jira",
             instance=self.base_url,
             upstream_id=key,
@@ -614,12 +600,17 @@ class AtlassianClient:
             locator=f"{self.base_url}/browse/{key}",
             artifact_bytes=raw_json,
             artifact_filename=f"{key}.json",
-            artifact_mime="application/json",
+            markdown_bytes=md_bytes,
+            floor=floor,
+            base_metadata={
+                "issue_id": str(issue.get("id") or ""),
+                "issue_key": key,
+                "status": str((fields.get("status") or {}).get("name") or ""),
+            },
             renditions=renditions,
             attachments=attachments,
-            handling=handling,
-            metadata=metadata,
-            scan_completeness=completeness,
+            include_attachments=include_attachments,
+            errors=errors,
         )
 
     def collect_jira_issues(
@@ -1029,23 +1020,9 @@ class AtlassianClient:
             if include_attachments
             else ([], [])
         )
-        handling = detect_handling(
-            md_bytes,
-            mime="text/markdown",
-            floor=floor,
-        )
-        completeness, metadata = finalize_scan_result(
-            {
-                "page_id": canonical_id,
-                "title": str(page.get("title") or ""),
-                "space_key": str((page.get("space") or {}).get("key") or ""),
-            },
-            include_attachments=include_attachments,
-            errors=errors,
-        )
-        return bucket.record(
+        return record_remote_receipt(
+            bucket,
             connector=CONFLUENCE_CONNECTOR,
-            origin_kind="declared-remote",
             system="confluence",
             instance=self.confluence_base,
             upstream_id=canonical_id,
@@ -1053,12 +1030,17 @@ class AtlassianClient:
             locator=f"{self.confluence_base}/{webui}",
             artifact_bytes=raw_json,
             artifact_filename=f"confluence-{canonical_id}.json",
-            artifact_mime="application/json",
+            markdown_bytes=md_bytes,
+            floor=floor,
+            base_metadata={
+                "page_id": canonical_id,
+                "title": str(page.get("title") or ""),
+                "space_key": str((page.get("space") or {}).get("key") or ""),
+            },
             renditions=renditions,
             attachments=attachments,
-            handling=handling,
-            metadata=metadata,
-            scan_completeness=completeness,
+            include_attachments=include_attachments,
+            errors=errors,
         )
 
     def collect_confluence(
