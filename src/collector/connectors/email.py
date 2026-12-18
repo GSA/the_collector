@@ -25,9 +25,9 @@ from collector.connectors import (
     ConnectorError,
     HttpOpener,
     dedupe_nonempty_ids,
-    finalize_scan_result,
     http_get_json,
     iter_local_source_files,
+    record_remote_receipt,
     select_unretained,
 )
 from collector.constants import (
@@ -403,24 +403,10 @@ class GmailWebAppClient:
             if include_attachments
             else ([], [])
         )
-        handling = detect_handling(
-            md_bytes,
-            mime="text/markdown",
-            floor=floor,
-        )
-        completeness, metadata = finalize_scan_result(
-            {
-                "message_id": mid,
-                "thread_id": str(msg.get("thread") or ""),
-                "subject": str(msg.get("subject") or ""),
-            },
-            include_attachments=include_attachments,
-            errors=errors,
-        )
         safe_mid = sanitize_filename(mid)
-        return bucket.record(
+        return record_remote_receipt(
+            bucket,
             connector=GMAIL_CONNECTOR,
-            origin_kind="declared-remote",
             system="gmail",
             instance=instance,
             upstream_id=mid,
@@ -428,7 +414,13 @@ class GmailWebAppClient:
             locator=f"https://mail.google.com/mail/u/0/#inbox/{mid}",
             artifact_bytes=raw_json,
             artifact_filename=f"gmail-{safe_mid}.json",
-            artifact_mime="application/json",
+            markdown_bytes=md_bytes,
+            floor=floor,
+            base_metadata={
+                "message_id": mid,
+                "thread_id": str(msg.get("thread") or ""),
+                "subject": str(msg.get("subject") or ""),
+            },
             renditions=[
                 RenditionInput(
                     role="markdown",
@@ -438,9 +430,8 @@ class GmailWebAppClient:
                 )
             ],
             attachments=attachments,
-            handling=handling,
-            metadata=metadata,
-            scan_completeness=completeness,
+            include_attachments=include_attachments,
+            errors=errors,
         )
 
     def collect_messages(

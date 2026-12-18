@@ -11,7 +11,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from collector.bucket import assert_safe_storage_path
+from collector.bucket import (
+    AttachmentInput,
+    CollectorBucket,
+    RenditionInput,
+    StoredReceipt,
+    assert_safe_storage_path,
+)
+from collector.handling import HandlingFloor, detect_handling
 
 HttpOpener = Callable[[urllib.request.Request, int], bytes]
 
@@ -154,19 +161,48 @@ def dedupe_nonempty_ids(values: Iterable[Any]) -> list[str]:
     return list(dict.fromkeys(cleaned for raw in values if (cleaned := str(raw).strip())))
 
 
-def finalize_scan_result(
-    base_metadata: Mapping[str, Any],
+def record_remote_receipt(
+    bucket: CollectorBucket,
     *,
+    connector: str,
+    system: str,
+    instance: str | None,
+    upstream_id: str,
+    upstream_version: str | None,
+    locator: str,
+    artifact_bytes: bytes,
+    artifact_filename: str,
+    markdown_bytes: bytes,
+    floor: HandlingFloor,
+    base_metadata: Mapping[str, Any],
+    renditions: list[RenditionInput] | None = None,
+    attachments: list[AttachmentInput] | None = None,
     include_attachments: bool = True,
     errors: Sequence[str] = (),
-) -> tuple[str, dict[str, Any]]:
-    """Compute `(scan_completeness, metadata)` with standard attachment-skip and error fields."""
+) -> StoredReceipt:
+    """Record a JSON-artifact remote receipt; attachment errors make it `partial`, skipped attachments are flagged."""
     metadata = dict(base_metadata)
     if not include_attachments:
         metadata["attachments_skipped"] = True
     if errors:
         metadata["errors"] = list(errors)
-    return ("partial" if errors else "complete"), metadata
+    return bucket.record(
+        connector=connector,
+        origin_kind="declared-remote",
+        system=system,
+        instance=instance,
+        upstream_id=upstream_id,
+        upstream_version=upstream_version,
+        locator=locator,
+        artifact_bytes=artifact_bytes,
+        artifact_filename=artifact_filename,
+        artifact_mime="application/json",
+        renditions=renditions,
+        attachments=attachments,
+        handling=detect_handling(markdown_bytes, mime="text/markdown", floor=floor),
+        metadata=metadata,
+        scan_completeness="partial" if errors else "complete",
+    )
 
 
 def iter_local_source_files(
