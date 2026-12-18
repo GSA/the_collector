@@ -77,35 +77,41 @@ class DriveClient:
             error_cls=DriveError,
         )
 
-    def _pages(self, path: str, params: dict[str, Any], key: str) -> Iterator[dict[str, Any]]:
+    def _pages(self, path: str, params: dict[str, Any]) -> Iterator[dict[str, Any]]:
         token: str | None = None
         seen: set[str] = set()
         while True:
             page = self._get(path, {**params, "pageToken": token})
             yield page
-            token = page.get(key)
+            token = page.get("nextPageToken")
             if not token or token in seen:
                 return
             seen.add(token)
 
     # -- files ------------------------------------------------------------------
 
-    def list_files(
-        self, *, query: str | None = None, corpora: str = "user", drive_id: str | None = None, page_size: int = 500
+    def _iter_files(
+        self, query: str | None, corpora: str, drive_id: str | None, include_all: bool, page_size: int
     ) -> Iterator[dict[str, Any]]:
+        """Every file of a listing; the one place that pages `/files` and refuses an incomplete search."""
         params: dict[str, Any] = {
             "q": query,
             "corpora": corpora,
             "driveId": drive_id,
             "supportsAllDrives": "true",
-            "includeItemsFromAllDrives": "true" if drive_id else "false",
+            "includeItemsFromAllDrives": "true" if include_all else "false",
             "pageSize": max(1, min(page_size, MAX_PAGE_SIZE)),
             "fields": f"nextPageToken,incompleteSearch,files({FILE_FIELDS})",
         }
-        for page in self._pages("/files", params, "nextPageToken"):
+        for page in self._pages("/files", params):
             if page.get("incompleteSearch"):
                 raise DriveError("Drive reported an incomplete search; the listing is not trustworthy")
             yield from page.get("files") or []
+
+    def list_files(
+        self, *, query: str | None = None, corpora: str = "user", drive_id: str | None = None, page_size: int = 500
+    ) -> Iterator[dict[str, Any]]:
+        return self._iter_files(query, corpora, drive_id, bool(drive_id), page_size)
 
     def list_children(
         self, folder_id: str, *, include_trashed: bool = False, page_size: int = 500
@@ -114,20 +120,7 @@ class DriveClient:
         query = f"'{folder_id}' in parents"
         if not include_trashed:
             query += " and trashed = false"
-        params: dict[str, Any] = {
-            "q": query,
-            "corpora": "allDrives",
-            "supportsAllDrives": "true",
-            "includeItemsFromAllDrives": "true",
-            "pageSize": max(1, min(page_size, MAX_PAGE_SIZE)),
-            "fields": f"nextPageToken,incompleteSearch,files({FILE_FIELDS})",
-        }
-        rows: list[dict[str, Any]] = []
-        for page in self._pages("/files", params, "nextPageToken"):
-            if page.get("incompleteSearch"):
-                raise DriveError("Drive reported an incomplete search; the listing is not trustworthy")
-            rows.extend(page.get("files") or [])
-        return rows
+        return list(self._iter_files(query, "allDrives", None, True, page_size))
 
     def get_file(self, file_id: str, *, fields: str = "id,name,parents,driveId") -> dict[str, Any]:
         return self._get(f"/files/{file_id}", {"fields": fields, "supportsAllDrives": "true"})
@@ -149,7 +142,7 @@ class DriveClient:
     def list_drives(self, *, page_size: int = 100) -> list[dict[str, Any]]:
         params = {"pageSize": max(1, min(page_size, 100)), "fields": "nextPageToken,drives(id,name)"}
         drives: list[dict[str, Any]] = []
-        for page in self._pages("/drives", params, "nextPageToken"):
+        for page in self._pages("/drives", params):
             drives.extend(page.get("drives") or [])
         return drives
 

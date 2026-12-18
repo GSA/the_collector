@@ -187,31 +187,16 @@ def scan_gdrive(
     cursors = cursor_store or CursorStore(bucket)
     results: list[dict[str, Any]] = []
     for col in cols:
-        if col == "shared-drive":
-            for drive_id in drives:
-                results.append(
-                    _scan_scope(
-                        store,
-                        cursors,
-                        client,
-                        kind=GDRIVE_COLLECTION_DRIVE,
-                        collection=col,
-                        drive_id=drive_id,
-                        handling=handling,
-                        profile=profile,
-                        full_rescan=full_rescan,
-                        overlap_seconds=overlap_seconds,
-                    )
-                )
-        else:
+        # A shared-drive collection scans once per drive; every other collection is one scope without a drive.
+        for drive_id in drives if col == "shared-drive" else (None,):
             results.append(
                 _scan_scope(
                     store,
                     cursors,
                     client,
-                    kind=col,
+                    kind=GDRIVE_COLLECTION_DRIVE if col == "shared-drive" else col,
                     collection=col,
-                    drive_id=None,
+                    drive_id=drive_id,
                     handling=handling,
                     profile=profile,
                     full_rescan=full_rescan,
