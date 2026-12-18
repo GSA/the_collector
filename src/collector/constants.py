@@ -131,8 +131,8 @@ DOCBANK_HOLD_REASONS = frozenset(
 # SQLite file with one `published` row per file the old publisher placed in the vault.
 DOCBANK_LEGACY_TABLE = "published"
 DOCBANK_LEGACY_COLUMNS = ("target_uid", "receipt_id", "origin", "sha256", "node_id", "version_id", "fact_id")
-DOCBANK_LEGACY_ADOPTION_SCHEMA = "collector.docbank-legacy-adoption/v1"
-DOCBANK_LEGACY_ADOPTION_DIRNAME = "docbank-legacy"
+DOCBANK_LEGACY_SCHEMA = "collector.docbank-legacy/v1"
+DOCBANK_LEGACY_DIRNAME = "docbank-legacy"
 DOCBANK_API_PREFIX = "/api/v1"
 DOCBANK_PROVENANCE_HEADER = "X-Docbank-Provenance"
 DOCBANK_BLOB_HASH_HEADER = "X-Docbank-Blob-Hash"

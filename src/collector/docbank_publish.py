@@ -44,6 +44,8 @@ from collector.constants import (
     DOCBANK_HOLD_REASONS,
     DOCBANK_HOLDS_DIRNAME,
     DOCBANK_HOLDS_SCHEMA,
+    DOCBANK_LEGACY_DIRNAME,
+    DOCBANK_LEGACY_SCHEMA,
     DOCBANK_MAX_PROVENANCE_BYTES,
     DOCBANK_PARENT_PATH_RE,
     DOCBANK_POLICY_MODES,
@@ -216,6 +218,36 @@ def bind_history_mode(state: dict[str, Any], consumer: str, history_mode: str, *
         state["history_mode"] = history_mode
 
 
+def _legacy_marker_path(bucket: CollectorBucket, consumer: str) -> Path:
+    directory = assert_safe_storage_path(bucket.root / "state" / DOCBANK_LEGACY_DIRNAME)
+    return assert_safe_storage_path(directory / f"{validate_consumer_name(consumer)}.json")
+
+
+def load_legacy_marker(bucket: CollectorBucket, consumer: str) -> dict[str, Any] | None:
+    """The record that this consumer adopted a legacy checkpoint (None when it did not); fails closed if invalid."""
+    path = _legacy_marker_path(bucket, consumer)
+    if not os.path.lexists(path):
+        return None
+    if path.is_symlink() or not path.is_file():
+        raise PublishError(f"Refusing non-regular legacy adoption record: {path}")
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise PublishError(f"Corrupt legacy adoption record {path}: {exc}") from exc
+    if (
+        not isinstance(loaded, dict)
+        or loaded.get("schema") != DOCBANK_LEGACY_SCHEMA
+        or loaded.get("consumer") != consumer
+        or not isinstance(loaded.get("vault_id"), str)
+    ):
+        raise PublishError(f"Unsupported legacy adoption record in {path}")
+    return loaded
+
+
+def save_legacy_marker(bucket: CollectorBucket, consumer: str, marker: Mapping[str, Any]) -> None:
+    write_private_bytes(_legacy_marker_path(bucket, consumer), canonical_json_bytes(dict(marker)))
+
+
 def save_publish_state(bucket: CollectorBucket, consumer: str, state: Mapping[str, Any]) -> None:
     write_private_bytes(_state_path(bucket, consumer), canonical_json_bytes(dict(state)))
 
@@ -367,10 +399,14 @@ def _history_ids(bucket: CollectorBucket, upstream_key: str) -> list[str]:
     return [h["receipt_id"] for h in (entry or {}).get("history", [])]
 
 
-def fact_parts(description: str) -> tuple[str, str]:
-    """Split `<receipt_id>#<tag>` at the first `#` (a receipt id never contains one), so tags may contain `#`."""
-    receipt_id, _, tag = description.partition("#")
-    return receipt_id, tag
+def fact_parts(description: str, *, legacy: bool = False) -> tuple[str, str]:
+    """Split `<receipt_id>#<tag>` at the first `#` (a receipt id never contains one), so tags may contain `#`.
+
+    With `legacy` (a consumer that adopted a legacy checkpoint, docs/docbank-legacy-adoption.md) a bare `<receipt_id>`
+    is the legacy publisher's primary file: tag `primary`. Without it a bare description belongs to no file.
+    """
+    receipt_id, sep, tag = description.partition("#")
+    return receipt_id, tag if sep or not legacy else "primary"
 
 
 def linear_chain(mine: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
@@ -407,8 +443,10 @@ class _Publisher:
         item_events: Mapping[str, list[tuple[int, str]]] | None = None,
         primary_mode: str = DOCBANK_DEFAULT_PRIMARY_MODE,
         history: bool = False,
+        legacy: bool = False,
     ) -> None:
         self.history = history
+        self.legacy = legacy  # bare `<receipt_id>` facts are primaries of an adopted legacy checkpoint
         self._stopped: set[str] = set()  # items whose later events wait behind a block or a gap
         self._nodes: dict[tuple[str, str], int] = {}  # lineage -> node discovered in the vault this run
         self._virtual: dict[tuple[str, str], list[str]] = {}  # dry run: receipts that would have been published
@@ -466,8 +504,24 @@ class _Publisher:
         self.report.blocked.append({"receipt_id": spec.receipt_id, "tag": spec.tag, "reason": reason})
 
     # -- vault reads -------------------------------------------------------------------------------------------
+    def _file_versions(self, receipt_id: str, tag: str) -> list[dict[str, Any]]:
+        """Every version bound to this receipt's file: its tagged fact, else (primary only) a legacy bare fact."""
+        found = self.client.find_versions(DOCBANK_SOURCE_KIND, f"{receipt_id}#{tag}")
+        if tag == "primary" and self.legacy:
+            bare = self.client.find_versions(DOCBANK_SOURCE_KIND, receipt_id)
+            if found and bare and {v["node_id"] for v in found} != {v["node_id"] for v in bare}:
+                raise DocbankError(409, "dual_facts", f"{receipt_id} holds a bare and a tagged primary on two nodes")
+            found = [*found, *bare]
+        return found
+
+    def _parts(self, description: str) -> tuple[str, str]:
+        return fact_parts(description, legacy=self.legacy)
+
+    def _is_file(self, fact: Mapping[str, Any], spec: FileSpec) -> bool:
+        return self._parts(fact["source_description"]) == (spec.receipt_id, spec.tag)
+
     def _existing_fact(self, spec: FileSpec) -> dict[str, Any] | None:
-        found = self.client.find_versions(DOCBANK_SOURCE_KIND, spec.description)
+        found = self._file_versions(spec.receipt_id, spec.tag)
         return _pick(found) if found else None
 
     def _active_fact(self, node_id: int, tag: str) -> dict[str, Any] | None:
@@ -482,7 +536,7 @@ class _Publisher:
             if (
                 fact["source_kind"] == DOCBANK_SOURCE_KIND
                 and fact["active"]
-                and fact_parts(fact["source_description"])[1] == tag
+                and self._parts(fact["source_description"])[1] == tag
             ):
                 return fact
         return None
@@ -494,7 +548,7 @@ class _Publisher:
         than this one, so publishing would roll the vault back. `newer`: this event follows the active fact, which
         includes a genuine reobservation of earlier content (the same receipt reused after a different one).
         """
-        published = fact_parts(active["source_description"])[0]
+        published = self._parts(active["source_description"])[0]
         if published == spec.receipt_id:
             return "same"
         return "older" if self.last_seq.get(published, 0) > spec.seq else "newer"
@@ -512,7 +566,7 @@ class _Publisher:
         for other in reversed(_history_ids(self.bucket, spec.upstream_key)):
             if other == spec.receipt_id:
                 continue
-            hit = self.client.find_versions(DOCBANK_SOURCE_KIND, f"{other}#{spec.tag}")
+            hit = self._file_versions(other, spec.tag)
             if hit:
                 node_id = _pick(hit)["node_id"]
                 if node_id not in node_ids:
@@ -540,7 +594,7 @@ class _Publisher:
             if not receipt_is_retained(later) or later["scan_completeness"] != "complete":
                 continue
             for other in plan_files(later, "/", seq, self.primary_mode):
-                if self.client.find_versions(DOCBANK_SOURCE_KIND, other.description):
+                if self._file_versions(other.receipt_id, other.tag):
                     return True
         return False
 
@@ -554,13 +608,13 @@ class _Publisher:
         active = self._active_fact(node_id, spec.tag)
         if active is None:
             return None
-        receipt_id = fact_parts(active["source_description"])[0]
+        receipt_id = self._parts(active["source_description"])[0]
         try:
             earlier = self.bucket.get_receipt(receipt_id)
         except BucketError:
             return None  # another writer's fact: nothing to compare against
         expected = next((f for f in plan_files(earlier, "/", 0, self.primary_mode) if f.tag == spec.tag), None)
-        held = [v for v in self.client.find_versions(DOCBANK_SOURCE_KIND, active["source_description"])]
+        held = self.client.find_versions(DOCBANK_SOURCE_KIND, active["source_description"])
         held = [v for v in held if v["node_id"] == node_id and v["active"]]
         if not held or (expected is not None and all(v["blob_hash"] == expected.ref["sha256"] for v in held)):
             return None  # no active fact to compare, or the node holds exactly what this mode selects for it
@@ -574,11 +628,11 @@ class _Publisher:
                 self._block(spec, _IDENTITY_CONFLICT + " (recorded state holds other bytes for this file)")
                 return
             active = self._active_fact(recorded["node_id"], spec.tag)
-            if active is not None and active["source_description"] == spec.description:
+            if active is not None and self._is_file(active, spec):
                 self._settle(spec, recorded)
                 return
             # Recorded state is only a hint: another writer or an earlier failed run changed the vault since.
-        found = self.client.find_versions(DOCBANK_SOURCE_KIND, spec.description)
+        found = self._file_versions(spec.receipt_id, spec.tag)
         if any(v["blob_hash"] != spec.ref["sha256"] for v in found):
             self._block(spec, _IDENTITY_CONFLICT + " (the vault holds this fact with other bytes)")
             return
@@ -619,7 +673,7 @@ class _Publisher:
         mine = [
             f
             for f in facts
-            if f["source_kind"] == DOCBANK_SOURCE_KIND and fact_parts(f["source_description"])[1] == tag
+            if f["source_kind"] == DOCBANK_SOURCE_KIND and self._parts(f["source_description"])[1] == tag
         ]
         return linear_chain(mine)
 
@@ -635,7 +689,7 @@ class _Publisher:
         nodes: set[int] = set()
         for receipt_id in dict.fromkeys(rid for _, rid in lineage):
             nodes.update(
-                v["node_id"] for v in self.client.find_versions(DOCBANK_SOURCE_KIND, f"{receipt_id}#{spec.tag}")
+                v["node_id"] for v in self._file_versions(receipt_id, spec.tag)
             )
         if len(nodes) > 1:
             return "several"
@@ -689,7 +743,7 @@ class _Publisher:
                 self._gap(spec, f"node {node_id} holds content that its collector version chain does not end at")
                 return
             chain = found
-        have = [fact_parts(f["source_description"])[0] for f in chain] + self._virtual.get(
+        have = [self._parts(f["source_description"])[0] for f in chain] + self._virtual.get(
             (spec.upstream_key, spec.tag), []
         )
         if len(have) > index:
@@ -704,7 +758,7 @@ class _Publisher:
             else:
                 self._gap(spec, "the vault's versions do not match this item's earlier revisions")
             return
-        found_bytes = self.client.find_versions(DOCBANK_SOURCE_KIND, spec.description)
+        found_bytes = self._file_versions(spec.receipt_id, spec.tag)
         if any(v["blob_hash"] != spec.ref["sha256"] for v in found_bytes):
             self._block(spec, _IDENTITY_CONFLICT + " (the vault holds this fact with other bytes)")
             return
@@ -731,7 +785,7 @@ class _Publisher:
         fact = chain[index]
         rows = [
             v
-            for v in self.client.find_versions(DOCBANK_SOURCE_KIND, spec.description)
+            for v in self._file_versions(spec.receipt_id, spec.tag)
             if v["provenance_identity"] == fact["identity"]
         ]
         if not rows or any(v["blob_hash"] != spec.ref["sha256"] for v in rows):
@@ -839,7 +893,7 @@ class _Publisher:
     def _landed(self, spec: FileSpec, node_id: int) -> bool:
         """True when the node's active fact is this receipt's: the write committed (also when the receipt is reused)."""
         active = self._active_fact(node_id, spec.tag)
-        return active is not None and active["source_description"] == spec.description
+        return active is not None and self._is_file(active, spec)
 
     def _revise(self, spec: FileSpec, node_id: int, supersedes: str) -> None:
         node = self.client.get_node(node_id)
@@ -881,8 +935,8 @@ class _Publisher:
                     self.report.skipped_trashed += 1
                     return
                 active = self._active_fact(node_id, spec.tag)
-                if active is not None and active["source_description"] == spec.description:
-                    found = [v for v in self.client.find_versions(DOCBANK_SOURCE_KIND, spec.description)]
+                if active is not None and self._is_file(active, spec):
+                    found = self._file_versions(spec.receipt_id, spec.tag)
                     self._adopt(spec, _pick([v for v in found if v["node_id"] == node_id]))
                     return
                 if active is not None and self.history:
@@ -1142,14 +1196,22 @@ def _publish_locked(
     primary_mode: str = DOCBANK_DEFAULT_PRIMARY_MODE,
     policy_mode: str,
     history: bool = False,
+    state_seed: dict[str, Any] | None = None,
+    legacy: bool | None = None,
 ) -> dict[str, Any]:
-    """The body of one publish run. The caller holds the consumer's run lock from here to the acknowledgment."""
+    """The body of one publish run. The caller holds the consumer's run lock from here to the acknowledgment.
+
+    `state_seed` replaces the loaded publish state and `legacy` the recorded legacy marker, for a read-only
+    preflight of a legacy adoption (docs/docbank-legacy-adoption.md); a real run passes neither.
+    """
     shared = load_consumer_state(bucket, consumer)
     if shared["items"]:
         raise PublishError(f"Consumer {consumer!r} already tracks another export; use a dedicated --consumer")
 
-    state = load_publish_state(bucket, consumer)
+    state = state_seed if state_seed is not None else load_publish_state(bucket, consumer)
     existed = _state_path(bucket, consumer).exists()
+    marker = load_legacy_marker(bucket, consumer)
+    legacy = legacy if legacy is not None else marker is not None
     bind_primary_mode(state, consumer, primary_mode, existed=existed)
     bind_history_mode(state, consumer, "all" if history else DOCBANK_DEFAULT_HISTORY_MODE, existed=existed)
 
@@ -1268,6 +1330,8 @@ def _publish_locked(
             f"Publish state for consumer {consumer!r} belongs to vault {state['vault_id']}, not {vault_id}; "
             "use a new --consumer for another vault"
         )
+    if marker is not None and marker["vault_id"] != vault_id:
+        raise PublishError(f"Legacy adoption for consumer {consumer!r} belongs to another vault than {vault_id}")
     state["vault_id"] = vault_id
     publisher = _Publisher(
         bucket,
@@ -1279,6 +1343,7 @@ def _publish_locked(
         item_events=item_events,
         primary_mode=primary_mode,
         history=history,
+        legacy=legacy,
     )
     durable = not dry_run and not replay  # only a default-window run changes or acknowledges hold records
     if durable and kept != holds:

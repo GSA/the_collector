@@ -444,6 +444,7 @@ stronger than the profile floor. Details: the architecture document, "Structured
   and `upstream_version` rules are in the architecture document)
 - Diff and materiality schema: [`schemas/collector-diff-v1.schema.json`](schemas/collector-diff-v1.schema.json)
 - Evidence batch schema: [`schemas/collector-batch-v1.schema.json`](schemas/collector-batch-v1.schema.json)
+- Adopting a legacy publisher checkpoint for docbank: [`docs/docbank-legacy-adoption.md`](docs/docbank-legacy-adoption.md)
 - Policy holds for docbank publishing: [`docs/docbank-policy-holds.md`](docs/docbank-policy-holds.md)
 - Publishing original artifact bytes to a docbank vault: [`docs/docbank-primary-mode.md`](docs/docbank-primary-mode.md)
 - Publishing to a docbank vault: [`docs/docbank-publish.md`](docs/docbank-publish.md)
