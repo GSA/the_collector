@@ -38,6 +38,7 @@ from collector.constants import (
     INVENTORY_STATES,
     SOURCE_SCOPES,
 )
+from collector.sqlite_cache import build_private_cache, open_readonly, schema_usable
 
 if TYPE_CHECKING:
     from collector.bucket import CollectorBucket
@@ -358,35 +359,12 @@ class InventoryStore:
         return self._safe_path().exists()
 
     def _create(self, target: Path) -> None:
-        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(target.parent, 0o700)
-        tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
-        tmp.unlink(missing_ok=True)
-        os.close(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600))
-        try:
-            with contextlib.closing(sqlite3.connect(tmp)) as conn, conn:
-                conn.executescript(_DDL)
-                conn.executemany(
-                    "INSERT INTO meta (key, value) VALUES (?, ?)",
-                    [("schema", INVENTORY_SCHEMA), ("created_at", utc_now_iso())],
-                )
-            os.chmod(tmp, 0o600)
-            if target.is_symlink():
-                raise BucketError(f"Refusing to overwrite symlinked inventory path: {target}")
-            os.replace(tmp, target)
-        finally:
-            tmp.unlink(missing_ok=True)
+        build_private_cache(
+            target, _DDL, [("schema", INVENTORY_SCHEMA), ("created_at", utc_now_iso())], label="inventory"
+        )
 
     def _usable(self, target: Path) -> bool:
-        try:
-            with contextlib.closing(sqlite3.connect(f"{target.as_uri()}?mode=ro", uri=True)) as conn:
-                meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
-                conn.execute("SELECT 1 FROM items LIMIT 1").fetchall()
-                conn.execute("SELECT 1 FROM memberships LIMIT 1").fetchall()
-                conn.execute("SELECT 1 FROM scans LIMIT 1").fetchall()
-        except sqlite3.Error:
-            return False
-        return meta.get("schema") == INVENTORY_SCHEMA
+        return schema_usable(target, INVENTORY_SCHEMA, ("items", "memberships", "scans"))
 
     def ensure(self) -> Path:
         """Create the inventory if it is missing or unusable (it is derived data, so a rescan rebuilds it)."""
@@ -455,7 +433,7 @@ class InventoryStore:
         target = self._safe_path()
         if not target.exists() or not self._usable(target):
             return []
-        with contextlib.closing(sqlite3.connect(f"{target.as_uri()}?mode=ro", uri=True)) as conn:
+        with contextlib.closing(open_readonly(target)) as conn:
             rows = conn.execute(
                 "SELECT DISTINCT scope FROM scans WHERE platform = ? AND mode = 'full' "
                 "AND scan_completeness = 'complete' AND substr(scope, 1, ?) = ? ORDER BY scope",
@@ -501,7 +479,7 @@ class InventoryStore:
         target = self._safe_path()
         if not target.exists() or not self._usable(target):
             return False
-        with contextlib.closing(sqlite3.connect(f"{target.as_uri()}?mode=ro", uri=True)) as conn:
+        with contextlib.closing(open_readonly(target)) as conn:
             row = conn.execute(
                 "SELECT 1 FROM scans WHERE scope = ? AND mode = 'full' AND scan_completeness = 'complete' LIMIT 1",
                 (scope,),
@@ -535,8 +513,7 @@ def _open_for_query(bucket: CollectorBucket) -> Iterator[sqlite3.Connection]:
     if catalog.status()["state"] != "current":
         catalog.reindex()
     catalog_path = assert_safe_storage_path(bucket.root / CATALOG_RELATIVE)
-    conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
+    conn = open_readonly(path, row_factory=True)
     try:
         conn.execute("ATTACH DATABASE ? AS cat", (f"{catalog_path.as_uri()}?mode=ro",))
         yield conn
