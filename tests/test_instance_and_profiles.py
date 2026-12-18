@@ -48,7 +48,7 @@ class InstanceAndProfilesTests(unittest.TestCase):
         shutil.copy2(REPO_ROOT / ".gitignore", clone / ".gitignore")
         (clone / "config").mkdir()
         shutil.copy2(
-            REPO_ROOT / "config" / "profiles.example.json",
+            REPO_ROOT / "src" / "collector" / "data" / "profiles.example.json",
             clone / "config" / "profiles.example.json",
         )
         subprocess.run(["git", "-C", str(clone), "add", ".gitignore", "config/profiles.example.json"], check=True)
@@ -108,6 +108,39 @@ class InstanceAndProfilesTests(unittest.TestCase):
             check=True,
         )
         self.assertEqual(status_proc.stdout.strip(), "")
+
+    def test_init_instance_falls_back_to_the_packaged_template_without_a_repo_example(self) -> None:
+        clone = self.root / "bare-instance"
+        clone.mkdir()
+        res = init_instance(instance_root=clone)
+        self.assertEqual(set(res["profiles"]), {"alpha-program", "service-desk"})
+        packaged = (REPO_ROOT / "src" / "collector" / "data" / "profiles.example.json").read_bytes()
+        self.assertEqual(json.loads((clone / "config" / "profiles.local.json").read_bytes()), json.loads(packaged))
+
+    def test_gdrive_profile_errors_keep_their_messages_and_precedence(self) -> None:
+        def parse(gdrive: dict) -> object:
+            handling = {"source_scope": "internal", "cui": False, "markings": []}
+            payload = {
+                "schema": "collector.profiles/v1",
+                "profiles": {"p": {"audience": "a", "handling": handling, "gdrive": gdrive}},
+            }
+            return validate_profiles_payload(payload, instance_root=self.root, enforce_private=False).profiles["p"]
+
+        cases = [
+            ({"collections": ["everything"]}, r"Profile 'p' gdrive.collections must be a list of \['my-drive'"),
+            ({"collections": "my-drive"}, "gdrive.collections must be a list of"),
+            ({"allow_drives": ["bad id!"]}, "Profile 'p' gdrive.allow_drives must be a list of shared-drive IDs"),
+            ({"allow_drives": "x"}, "gdrive.allow_drives must be a list of shared-drive IDs"),
+            ({"collect_roots": [3]}, "Profile 'p' gdrive.collect_roots must be a list of Drive folder or shared-drive"),
+            ({"collections": ["shared-drive"]}, "lists shared-drive but allow_drives is empty"),
+            ({"collections": ["shared-drive"], "collect_roots": ["bad id!"]}, "gdrive.collect_roots must be a list"),
+        ]
+        for gdrive, pattern in cases:
+            with self.subTest(gdrive=gdrive), self.assertRaisesRegex(ConfigError, pattern):
+                parse(gdrive)
+        prof = parse({"collections": ["my-drive", "my-drive"], "allow_drives": [" drive-aaaa1 ", "drive-aaaa1"]})
+        self.assertEqual(prof.gdrive_collections, ("my-drive", "shared-drive"))
+        self.assertEqual(prof.gdrive_allow_drives, ("drive-aaaa1",))
 
     def test_profiles_validation_fails_closed_on_missing_audience_handling_or_overlapping_paths(self) -> None:
         clone = self._init_git_instance_clone()

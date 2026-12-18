@@ -322,29 +322,52 @@ def _read_bucket_objects(bucket: CollectorBucket) -> tuple[list[tuple[str, bytes
     return files, receipts, blobs
 
 
+def _check_references(
+    ids: set[str],
+    index_entries: Mapping[str, Mapping[str, Any]],
+    event_receipt_ids: Sequence[str],
+    cursor_profiles: Mapping[str, Any],
+    profile: str | None,
+) -> int:
+    """Refuse dangling index/change-feed receipt references and cursors of other profiles.
+
+    One validator serves pre-publish (on captured bytes) and post-restore (on the restored tree), so both
+    refuse the same broken inputs. Returns the number of index history entries.
+    """
+    history_entries = 0
+    for name, entry in index_entries.items():
+        history = entry.get("history", [])
+        referenced = [h["receipt_id"] for h in history]
+        if entry.get("latest_receipt_id"):
+            referenced.append(entry["latest_receipt_id"])
+        missing = sorted({r for r in referenced if r not in ids})
+        if missing:
+            raise BackupError(f"Index {name} references missing receipts {missing}; refusing a broken snapshot")
+        history_entries += len(history)
+    if any(r not in ids for r in event_receipt_ids):
+        raise BackupError("Change feed references a missing receipt; refusing a broken snapshot")
+    if profile is not None:
+        foreign = sorted(k for k, owner in cursor_profiles.items() if owner != profile)
+        if foreign:
+            raise BackupError(f"Cursors belong to other profiles than {profile!r}: {foreign}")
+    return history_entries
+
+
 def _check_captured_references(
     files: list[tuple[str, bytes]], receipts: Mapping[str, bytes], profile: str | None
 ) -> None:
     """Check index, change-feed and cursor invariants on the captured bytes (what restore will enforce)."""
-    ids = set(receipts)
+    entries: dict[str, Mapping[str, Any]] = {}
+    event_ids: list[str] = []
+    cursor_profiles: dict[str, Any] = {}
     for rel, data in files:
         if rel.startswith("index/by-upstream/"):
-            entry = json.loads(data)
-            referenced = [h["receipt_id"] for h in entry.get("history", [])]
-            if entry.get("latest_receipt_id"):
-                referenced.append(entry["latest_receipt_id"])
-            missing = sorted({r for r in referenced if r not in ids})
-            if missing:
-                raise BackupError(f"Local {rel} references missing receipts {missing}; refusing to publish a snapshot")
+            entries[rel] = json.loads(data)
         elif rel == "index/changes.jsonl":
-            for line in data.decode("utf-8").splitlines():
-                if line.strip() and json.loads(line)["receipt_id"] not in ids:
-                    raise BackupError("Local change feed references a missing receipt; refusing to publish a snapshot")
-        elif rel == f"state/{CURSOR_STATE_FILENAME}" and profile is not None:
-            scopes = json.loads(data).get("scopes", {})
-            foreign = sorted(k for k, v in scopes.items() if v.get("profile") != profile)
-            if foreign:
-                raise BackupError(f"Local cursors belong to other profiles than {profile!r}: {foreign}")
+            event_ids = [json.loads(line)["receipt_id"] for line in data.decode("utf-8").splitlines() if line.strip()]
+        elif rel == f"state/{CURSOR_STATE_FILENAME}":
+            cursor_profiles = {k: v.get("profile") for k, v in json.loads(data).get("scopes", {}).items()}
+    _check_references(set(receipts), entries, event_ids, cursor_profiles, profile)
 
 
 def _marker_bytes(profile: str | None) -> bytes:
@@ -522,26 +545,19 @@ def _check_integrity(bucket: CollectorBucket, manifest: Mapping[str, Any]) -> di
     if len(receipts) != len(manifest["receipts"]):
         raise BackupError("Restored receipt count differs from the snapshot manifest")
     verified = bucket.verify()
-    history_entries = 0
-    for idx in sorted(bucket.upstream_index_dir.glob("*.json")):
-        entry = json.loads(read_regular_file_bytes(idx, error_cls=BackupError))
-        referenced = [h["receipt_id"] for h in entry.get("history", [])]
-        if entry.get("latest_receipt_id"):
-            referenced.append(entry["latest_receipt_id"])
-        missing = [r for r in referenced if r not in ids]
-        if missing:
-            raise BackupError(f"Index {idx.name} references missing receipts: {missing}")
-        history_entries += len(entry.get("history", []))
+    entries = {
+        idx.name: json.loads(read_regular_file_bytes(idx, error_cls=BackupError))
+        for idx in sorted(bucket.upstream_index_dir.glob("*.json"))
+    }
     events = read_all_changes(bucket)
-    missing_events = [e["receipt_id"] for e in events if e["receipt_id"] not in ids]
-    if missing_events:
-        raise BackupError(f"Change feed references missing receipts: {missing_events}")
     cursors = CursorStore(bucket).load()
-    profile = manifest["profile"]
-    if profile is not None:
-        foreign = sorted(c.composite_key for c in cursors.values() if c.profile != profile)
-        if foreign:
-            raise BackupError(f"Snapshot for profile {profile!r} contains cursors for other profiles: {foreign}")
+    history_entries = _check_references(
+        ids,
+        entries,
+        [e["receipt_id"] for e in events],
+        {c.composite_key: c.profile for c in cursors.values()},
+        manifest["profile"],
+    )
     return {
         **verified,
         "history_entries": history_entries,
