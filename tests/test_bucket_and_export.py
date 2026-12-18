@@ -30,7 +30,7 @@ from collector.config import (
 )
 from collector.connectors.email import save_mail_setup
 from collector.export import export_cohort_inbox, export_jira_ticket, export_librarian_drop
-from collector.handling import detect_handling, guess_mime
+from collector.handling import HandlingFloor, detect_handling, guess_mime
 
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schemas" / "collector-receipt-v1.schema.json"
 
@@ -263,8 +263,7 @@ class BucketAndExportTests(unittest.TestCase):
             handling=detect_handling(
                 b"unchanged bytes\n",
                 mime="text/markdown",
-                explicit_cui=True,
-                explicit_markings=["CUI//SP-PRVCY"],
+                floor=HandlingFloor("restricted", True, ("CUI//SP-PRVCY",)),
             ),
         )
         self.assertTrue(second.created)

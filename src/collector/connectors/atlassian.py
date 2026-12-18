@@ -37,6 +37,8 @@ from collector.cursors import (
     preflight_upstream_version,
 )
 from collector.handling import (
+    DEFAULT_FLOOR,
+    HandlingFloor,
     adf_to_text,
     detect_handling,
     guess_mime,
@@ -437,9 +439,7 @@ class AtlassianClient:
         *,
         limit: int,
         include_attachments: bool,
-        explicit_cui: bool,
-        explicit_markings: list[str],
-        source_scope: str,
+        floor: HandlingFloor,
         seen_keys: set[str],
         allow_projects: Sequence[str] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, StoredReceipt]]:
@@ -490,9 +490,7 @@ class AtlassianClient:
                 expected_attachment_ids=exp_atts,
                 expected_comment_ids=exp_comms,
                 require_attachments_collected=include_attachments,
-                explicit_cui=explicit_cui,
-                explicit_markings=explicit_markings,
-                source_scope=source_scope,
+                floor=floor,
             )
 
         return select_unretained(
@@ -515,9 +513,7 @@ class AtlassianClient:
         watermark_updated_at: str | None,
         overlap_seconds: int,
         include_attachments: bool,
-        explicit_cui: bool,
-        markings_list: list[str],
-        source_scope: str,
+        floor: HandlingFloor,
         allow_projects: Sequence[str] | None,
     ) -> tuple[list[str], set[str], dict[str, str | None], dict[str, StoredReceipt]]:
         target_keys = list(base_keys)
@@ -533,9 +529,7 @@ class AtlassianClient:
                 effective_jql,
                 limit=limit,
                 include_attachments=include_attachments,
-                explicit_cui=explicit_cui,
-                explicit_markings=markings_list,
-                source_scope=source_scope,
+                floor=floor,
                 seen_keys=set(target_keys),
                 allow_projects=allow_projects,
             )
@@ -583,9 +577,7 @@ class AtlassianClient:
         issue: dict[str, Any],
         updated: str | None,
         include_attachments: bool,
-        explicit_cui: bool,
-        markings_list: list[str],
-        source_scope: str,
+        floor: HandlingFloor,
     ) -> StoredReceipt:
         fields = issue.get("fields") or {}
         raw_json = canonical_json_bytes(issue)
@@ -601,9 +593,7 @@ class AtlassianClient:
         handling = detect_handling(
             md_bytes,
             mime="text/markdown",
-            explicit_cui=explicit_cui,
-            explicit_markings=markings_list,
-            source_scope=source_scope,
+            floor=floor,
         )
         completeness, metadata = finalize_scan_result(
             {
@@ -640,9 +630,7 @@ class AtlassianClient:
         jql: str | None = None,
         limit: int = 50,
         include_attachments: bool = True,
-        explicit_cui: bool = False,
-        explicit_markings: Iterable[str] = (),
-        source_scope: str = "restricted",
+        floor: HandlingFloor = DEFAULT_FLOOR,
         allow_projects: Sequence[str] | None = None,
         incremental: bool = False,
         full_rescan: bool = False,
@@ -654,7 +642,6 @@ class AtlassianClient:
         if allow_projects is not None:
             for key in key_list:
                 assert_jira_key_allowed(key, allow_projects, error_cls=AtlassianError)
-        markings_list = list(explicit_markings)
         use_incremental = bool(incremental and not full_rescan)
         use_preflight = not full_rescan
         store = cursor_store or CursorStore(bucket)
@@ -675,9 +662,7 @@ class AtlassianClient:
             watermark_updated_at=prior_cursor.watermark_updated_at if prior_cursor else None,
             overlap_seconds=overlap_seconds,
             include_attachments=include_attachments,
-            explicit_cui=explicit_cui,
-            markings_list=markings_list,
-            source_scope=source_scope,
+            floor=floor,
             allow_projects=allow_projects,
         )
 
@@ -719,9 +704,7 @@ class AtlassianClient:
                     expected_attachment_ids=exp_atts,
                     expected_comment_ids=exp_comms,
                     require_attachments_collected=include_attachments,
-                    explicit_cui=explicit_cui,
-                    explicit_markings=markings_list,
-                    source_scope=source_scope,
+                    floor=floor,
                 )
                 if hit is not None:
                     stored.append(hit)
@@ -735,9 +718,7 @@ class AtlassianClient:
                     issue=issue,
                     updated=updated,
                     include_attachments=include_attachments,
-                    explicit_cui=explicit_cui,
-                    markings_list=markings_list,
-                    source_scope=source_scope,
+                    floor=floor,
                 )
             )
 
@@ -867,9 +848,7 @@ class AtlassianClient:
         *,
         limit: int,
         include_attachments: bool,
-        explicit_cui: bool,
-        explicit_markings: list[str],
-        source_scope: str,
+        floor: HandlingFloor,
         seen_ids: set[str],
         allow_spaces: Sequence[str] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, StoredReceipt]]:
@@ -903,9 +882,7 @@ class AtlassianClient:
                 upstream_id=str(item["id"]),
                 upstream_version=str(ver_num),
                 require_attachments_collected=include_attachments,
-                explicit_cui=explicit_cui,
-                explicit_markings=explicit_markings,
-                source_scope=source_scope,
+                floor=floor,
             )
 
         return select_unretained(
@@ -942,9 +919,7 @@ class AtlassianClient:
         watermark_updated_at: str | None,
         overlap_seconds: int,
         include_attachments: bool,
-        explicit_cui: bool,
-        markings_list: list[str],
-        source_scope: str,
+        floor: HandlingFloor,
         allow_spaces: Sequence[str] | None,
     ) -> tuple[list[str], set[str], dict[str, str | None], dict[str, StoredReceipt]]:
         target_ids = list(base_ids)
@@ -960,9 +935,7 @@ class AtlassianClient:
                 effective_cql,
                 limit=limit,
                 include_attachments=include_attachments,
-                explicit_cui=explicit_cui,
-                explicit_markings=markings_list,
-                source_scope=source_scope,
+                floor=floor,
                 seen_ids=set(target_ids),
                 allow_spaces=allow_spaces,
             )
@@ -1027,9 +1000,7 @@ class AtlassianClient:
         upstream_version: str | None,
         include_attachments: bool,
         attachment_page_limit: int,
-        explicit_cui: bool,
-        markings_list: list[str],
-        source_scope: str,
+        floor: HandlingFloor,
     ) -> StoredReceipt:
         webui = ((page.get("_links") or {}).get("webui") or f"/pages/{canonical_id}").lstrip("/")
         raw_json = canonical_json_bytes(page)
@@ -1061,9 +1032,7 @@ class AtlassianClient:
         handling = detect_handling(
             md_bytes,
             mime="text/markdown",
-            explicit_cui=explicit_cui,
-            explicit_markings=markings_list,
-            source_scope=source_scope,
+            floor=floor,
         )
         completeness, metadata = finalize_scan_result(
             {
@@ -1102,9 +1071,7 @@ class AtlassianClient:
         limit: int = 50,
         include_attachments: bool = True,
         attachment_page_limit: int = 100,
-        explicit_cui: bool = False,
-        explicit_markings: Iterable[str] = (),
-        source_scope: str = "restricted",
+        floor: HandlingFloor = DEFAULT_FLOOR,
         allow_spaces: Sequence[str] | None = None,
         incremental: bool = False,
         full_rescan: bool = False,
@@ -1115,7 +1082,6 @@ class AtlassianClient:
         if allow_spaces is not None and not tuple(s.strip() for s in allow_spaces if s.strip()):
             raise AtlassianError("Profile does not allow any Confluence spaces (fail-closed)")
         pid_list = dedupe_nonempty_ids(page_ids)
-        markings_list = list(explicit_markings)
         use_incremental = bool(incremental and not full_rescan)
         use_preflight = not full_rescan
         store = cursor_store or CursorStore(bucket)
@@ -1138,9 +1104,7 @@ class AtlassianClient:
             watermark_updated_at=prior_cursor.watermark_updated_at if prior_cursor else None,
             overlap_seconds=overlap_seconds,
             include_attachments=include_attachments,
-            explicit_cui=explicit_cui,
-            markings_list=markings_list,
-            source_scope=source_scope,
+            floor=floor,
             allow_spaces=allow_spaces,
         )
 
@@ -1173,9 +1137,7 @@ class AtlassianClient:
                     upstream_id=canonical_id,
                     upstream_version=upstream_version,
                     require_attachments_collected=include_attachments,
-                    explicit_cui=explicit_cui,
-                    explicit_markings=markings_list,
-                    source_scope=source_scope,
+                    floor=floor,
                 )
                 if hit is not None:
                     stored.append(hit)
@@ -1190,9 +1152,7 @@ class AtlassianClient:
                     upstream_version=upstream_version,
                     include_attachments=include_attachments,
                     attachment_page_limit=attachment_page_limit,
-                    explicit_cui=explicit_cui,
-                    markings_list=markings_list,
-                    source_scope=source_scope,
+                    floor=floor,
                 )
             )
 
@@ -1213,9 +1173,7 @@ def collect_jira_xml(
     bucket: CollectorBucket,
     source_path: Path | str,
     *,
-    explicit_cui: bool = False,
-    explicit_markings: Iterable[str] = (),
-    source_scope: str = "restricted",
+    floor: HandlingFloor = DEFAULT_FLOOR,
     allow_projects: Sequence[str] | None = None,
 ) -> list[StoredReceipt]:
     """Ingest a local Jira RSS/XML file or directory of .xml files into the bucket."""
@@ -1237,9 +1195,7 @@ def collect_jira_xml(
         handling = detect_handling(
             raw_bytes,
             mime="application/xml",
-            explicit_cui=explicit_cui,
-            explicit_markings=explicit_markings,
-            source_scope=source_scope,
+            floor=floor,
         )
         site = parsed.get("site") or None
         locator = parsed.get("url") or xml_file.name

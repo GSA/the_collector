@@ -13,6 +13,7 @@ from pathlib import Path
 from collector.bucket import StoredReceipt
 from collector.cli import run
 from collector.cursors import CursorStore, ScopeCursor
+from collector.handling import HandlingFloor
 
 
 def _stored(completeness: str) -> list[StoredReceipt]:
@@ -127,9 +128,7 @@ class CollectContextTests(unittest.TestCase):
                 synced = self._call(["sync", "--connector", connector], method, builder)
                 leafed = self._call(leaf, method, builder)
                 keys = [
-                    "explicit_cui",
-                    "explicit_markings",
-                    "source_scope",
+                    "floor",
                     "include_attachments",
                     "incremental",
                     "full_rescan",
@@ -139,9 +138,7 @@ class CollectContextTests(unittest.TestCase):
                 ]
                 for key in keys:
                     self.assertEqual(synced[key], leafed[key], key)
-                self.assertTrue(synced["explicit_cui"])
-                self.assertEqual(synced["explicit_markings"], ["SYN//FLOOR"])
-                self.assertEqual(synced["source_scope"], "internal")
+                self.assertEqual(synced["floor"], HandlingFloor("internal", True, ("SYN//FLOOR",)))
                 self.assertEqual(synced["bucket"].root, leafed["bucket"].root)
                 self.assertEqual(synced["cursor_store"].state_path, leafed["cursor_store"].state_path)
                 self.assertEqual(synced["profile"], "alpha")
@@ -152,9 +149,7 @@ class CollectContextTests(unittest.TestCase):
             "collect_jira_issues",
             "_build_atlassian_client",
         )
-        self.assertTrue(got["explicit_cui"])
-        self.assertEqual(got["explicit_markings"], ["SYN//FLOOR", "SYN//EXTRA"])
-        self.assertEqual(got["source_scope"], "internal")
+        self.assertEqual(got["floor"], HandlingFloor("internal", True, ("SYN//FLOOR", "SYN//EXTRA")))
 
 
 class CliTests(unittest.TestCase):
