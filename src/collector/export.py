@@ -192,6 +192,45 @@ def select_export_receipts(
     return retained, len(candidates) - len(retained)
 
 
+class _ConsumerSession:
+    """Consumer-cursor state for one export: snapshot the feed high-water mark, track items, ack on commit.
+
+    `ack` False keeps the cursor where it was (items are still tracked). `commit` runs only after a successful
+    export, so a failed export never advances the consumer.
+    """
+
+    def __init__(self, bucket: CollectorBucket, name: str, *, ack: bool = True) -> None:
+        self.bucket = bucket
+        self.name = name
+        self.ack = ack
+        self.state = load_consumer_state(bucket, name)
+        self.items: dict[str, Any] = dict(self.state.get("items") or {})
+        self.max_seq: int = self.state["acked_seq"]
+
+    def snapshot(self, events: list[dict[str, Any]] | None = None) -> None:
+        """Capture the feed high-water mark before selecting receipts so concurrent arrivals stay pending."""
+        events = read_all_changes(self.bucket) if events is None else events
+        if events:
+            self.max_seq = events[-1]["seq"]
+
+    def track(self, upstream_key: str, receipt: dict[str, Any], **extra: Any) -> None:
+        prev = self.items.get(upstream_key)
+        merged = dict(prev) if isinstance(prev, dict) else {}
+        merged.update(
+            {"receipt_id": receipt["receipt_id"], "upstream_version": receipt["origin"]["upstream_version"], **extra}
+        )
+        self.items[upstream_key] = merged
+
+    def commit(self, result: dict[str, Any]) -> None:
+        if self.ack and self.max_seq > self.state["acked_seq"]:
+            self.state["acked_seq"] = self.max_seq
+        self.state["items"] = self.items
+        save_consumer_state(self.bucket, self.name, self.state)
+        if self.ack:
+            result["consumer"] = self.name
+            result["acked_seq"] = self.state["acked_seq"]
+
+
 def export_librarian_drop(
     bucket: CollectorBucket,
     out_dir: Path | str,
@@ -214,13 +253,8 @@ def export_librarian_drop(
     dest = _prepare_export_dir(out_dir, enforce_private=enforce_private)
     write_private_bytes(dest / LIBRARIAN_DROP_MARKER, b"")
 
-    state_consumer = consumer or "librarian-drop"
-    state = load_consumer_state(bucket, state_consumer)
-    tracked_items: dict[str, Any] = dict(state.get("items") or {})
-
-    # Capture feed high-water mark before selecting receipts so concurrent arrivals stay pending.
-    snapshot_events = read_all_changes(bucket)
-    snapshot_max_seq = snapshot_events[-1]["seq"] if snapshot_events else state["acked_seq"]
+    session = _ConsumerSession(bucket, consumer or "librarian-drop", ack=consumer is not None)
+    session.snapshot()
 
     exported = 0
     updated = 0
@@ -253,7 +287,7 @@ def export_librarian_drop(
             continue
 
         upstream_key = receipt_upstream_key(receipt)
-        prev_item_entry = tracked_items.get(upstream_key) if isinstance(tracked_items.get(upstream_key), dict) else {}
+        prev_item_entry = session.items.get(upstream_key) if isinstance(session.items.get(upstream_key), dict) else {}
         prev_subs: dict[str, Any] = {}
         if isinstance(prev_item_entry.get("submissions"), dict):
             prev_subs = dict(prev_item_entry["submissions"])
@@ -335,20 +369,7 @@ def export_librarian_drop(
             exported += 1
             updated += 1
 
-        merged_entry = dict(prev_item_entry)
-        merged_entry.update(
-            {
-                "receipt_id": receipt["receipt_id"],
-                "upstream_version": receipt["origin"]["upstream_version"],
-                "submissions": next_subs,
-            }
-        )
-        tracked_items[upstream_key] = merged_entry
-
-    if consumer is not None and snapshot_max_seq > state["acked_seq"]:
-        state["acked_seq"] = snapshot_max_seq
-    state["items"] = tracked_items
-    save_consumer_state(bucket, state_consumer, state)
+        session.track(upstream_key, receipt, submissions=next_subs)
 
     result: dict[str, Any] = {
         "drop_dir": str(dest),
@@ -358,9 +379,7 @@ def export_librarian_drop(
         "skipped_unchanged": skipped_unchanged,
         "skipped_unresolved_references": unresolved,
     }
-    if consumer is not None:
-        result["consumer"] = consumer
-        result["acked_seq"] = state["acked_seq"]
+    session.commit(result)
     return result
 
 
@@ -397,9 +416,9 @@ def export_cohort_inbox(
             att_name = sanitize_filename(f"att-{idx:02d}-{att['filename']}")
             _stage_file(target_dir / att_name, att)
 
-    state = load_consumer_state(bucket, consumer) if consumer is not None else None
-    snapshot_events = read_all_changes(bucket) if consumer is not None else []
-    snapshot_max_seq = snapshot_events[-1]["seq"] if snapshot_events else (state["acked_seq"] if state else 0)
+    session = _ConsumerSession(bucket, consumer) if consumer is not None else None
+    if session is not None:
+        session.snapshot()
 
     receipts, unresolved = select_export_receipts(
         bucket,
@@ -459,25 +478,10 @@ def export_cohort_inbox(
         "files_written": files_written,
         "skipped_unresolved_references": unresolved,
     }
-    if consumer is not None and state is not None:
-        tracked = dict(state.get("items") or {})
+    if session is not None:
         for receipt in receipts:
-            ukey = receipt_upstream_key(receipt)
-            prev_entry = tracked.get(ukey) if isinstance(tracked.get(ukey), dict) else {}
-            merged = dict(prev_entry)
-            merged.update(
-                {
-                    "receipt_id": receipt["receipt_id"],
-                    "upstream_version": receipt["origin"]["upstream_version"],
-                }
-            )
-            tracked[ukey] = merged
-        if snapshot_max_seq > state["acked_seq"]:
-            state["acked_seq"] = snapshot_max_seq
-        state["items"] = tracked
-        save_consumer_state(bucket, consumer, state)
-        result["consumer"] = consumer
-        result["acked_seq"] = state["acked_seq"]
+            session.track(receipt_upstream_key(receipt), receipt)
+        session.commit(result)
     return result
 
 
@@ -574,8 +578,8 @@ def export_jira_ticket(
     if consumer is None and since_seq is None:
         raise BucketError("Specify --receipt <id>, --consumer <name>, or --since-seq <n> for jira-ticket export")
 
-    state = load_consumer_state(bucket, consumer) if consumer is not None else None
-    tracked = dict(state.get("items") or {}) if state is not None else {}
+    session = _ConsumerSession(bucket, consumer) if consumer is not None else None
+    tracked = session.items if session is not None else {}
 
     all_events = list_changes(
         bucket,
@@ -583,7 +587,8 @@ def export_jira_ticket(
         consumer=consumer,
         material_only=False,
     )
-    snapshot_max_seq = all_events[-1]["seq"] if all_events else (state["acked_seq"] if state else 0)
+    if session is not None:
+        session.snapshot(all_events)
     events = (
         [ev for ev in all_events if is_material_classification(ev["classification"])]
         if material_only
@@ -620,20 +625,8 @@ def export_jira_ticket(
             previous_receipt_id=prev_receipt_id,
         )
         exported_bundles.append(bundle)
-        merged_tracked = dict(prev_tracked or {})
-        merged_tracked.update(
-            {
-                "receipt_id": candidate["receipt_id"],
-                "upstream_version": candidate["origin"]["upstream_version"],
-            }
-        )
-        tracked[ukey] = merged_tracked
-
-    if consumer is not None and state is not None:
-        if snapshot_max_seq > state["acked_seq"]:
-            state["acked_seq"] = snapshot_max_seq
-        state["items"] = tracked
-        save_consumer_state(bucket, consumer, state)
+        if session is not None:
+            session.track(ukey, candidate)
 
     result: dict[str, Any] = {
         "tickets_dir": str(dest),
@@ -641,7 +634,6 @@ def export_jira_ticket(
         "skipped_unresolved_references": unresolved,
         "tickets": exported_bundles,
     }
-    if consumer is not None and state is not None:
-        result["consumer"] = consumer
-        result["acked_seq"] = state["acked_seq"]
+    if session is not None:
+        session.commit(result)
     return result
