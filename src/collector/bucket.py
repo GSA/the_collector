@@ -533,6 +533,26 @@ class CollectorBucket:
             self._lock_depth = 0
             os.close(fd)
 
+    def load_observed_state(self, filename: str) -> dict[str, Any]:
+        """Read a rebuildable observed-state file under `state/`; missing, symlinked or corrupt state is `{}`.
+
+        Callers hold `lock()`. Each connector keeps its own membership and unobserved policy; only the file
+        I/O is shared.
+        """
+        path = self.root / "state" / filename
+        if path.is_file() and not path.is_symlink():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return {}  # unreadable state is rebuilt by the next complete run
+            if isinstance(loaded, dict):
+                return loaded
+        return {}
+
+    def save_observed_state(self, filename: str, doc: Mapping[str, Any]) -> None:
+        """Write an observed-state file canonically with private modes; callers hold `lock()`."""
+        write_private_bytes(self.root / "state" / filename, canonical_json_bytes(doc))
+
     def initialize(self) -> Path:
         assert_safe_storage_path(self.root)
         if self.enforce_private:

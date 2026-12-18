@@ -25,10 +25,8 @@ from collector.bucket import (
     RenditionInput,
     StoredReceipt,
     canonical_json_bytes,
-    write_private_bytes,
 )
 from collector.connectors import (
-    ConnectorError,
     HttpResponse,
     ResponseOpener,
     dedupe_nonempty_ids,
@@ -44,15 +42,12 @@ from collector.constants import (
     SERVICENOW_DEFAULT_PAGE_SIZE,
     SERVICENOW_MAX_ATTACHMENT_BYTES,
     SERVICENOW_MAX_BACKOFF_SECONDS,
-    SERVICENOW_MAX_CMDB_CLASSES,
-    SERVICENOW_MAX_QUERY_LENGTH,
     SERVICENOW_MAX_RETRIES,
     SERVICENOW_MIN_PAGE_SIZE,
     SERVICENOW_OBSERVED_FILENAME,
     SERVICENOW_OBSERVED_SCHEMA,
     SERVICENOW_PUBLISHED_STATE,
     SERVICENOW_SYS_ID_RE,
-    SERVICENOW_TABLE_RE,
     SERVICENOW_TABLES,
     SERVICENOW_TICKET_TABLES,
 )
@@ -72,11 +67,14 @@ from collector.handling import (
     sanitize_filename,
 )
 from collector.instance import assert_servicenow_table_allowed
+from collector.servicenow_scope import ServiceNowError, validate_cmdb_classes, validate_encoded_query
 from collector.versions import VersionError, servicenow_upstream_version
 
+_HEAD_FIELDS = ("number", "short_description")
+_TICKET_OWNER_FIELDS = ("assigned_to", "assignment_group", "cmdb_ci", "business_service")
+_STAMP_FIELDS = ("sys_created_on", "sys_updated_on", "sys_mod_count")
 INCIDENT_FIELDS = (
-    "number",
-    "short_description",
+    *_HEAD_FIELDS,
     "description",
     "state",
     "priority",
@@ -92,17 +90,11 @@ INCIDENT_FIELDS = (
     "close_notes",
     "caller_id",
     "opened_by",
-    "assigned_to",
-    "assignment_group",
-    "cmdb_ci",
-    "business_service",
-    "sys_created_on",
-    "sys_updated_on",
-    "sys_mod_count",
+    *_TICKET_OWNER_FIELDS,
+    *_STAMP_FIELDS,
 )
 KB_FIELDS = (
-    "number",
-    "short_description",
+    *_HEAD_FIELDS,
     "workflow_state",
     "kb_knowledge_base",
     "kb_category",
@@ -110,13 +102,10 @@ KB_FIELDS = (
     "valid_to",
     "published",
     "author",
-    "sys_created_on",
-    "sys_updated_on",
-    "sys_mod_count",
+    *_STAMP_FIELDS,
 )
 PROBLEM_FIELDS = (
-    "number",
-    "short_description",
+    *_HEAD_FIELDS,
     "description",
     "state",
     "priority",
@@ -130,17 +119,11 @@ PROBLEM_FIELDS = (
     "cause_notes",
     "fix_notes",
     "known_error",
-    "assigned_to",
-    "assignment_group",
-    "cmdb_ci",
-    "business_service",
-    "sys_created_on",
-    "sys_updated_on",
-    "sys_mod_count",
+    *_TICKET_OWNER_FIELDS,
+    *_STAMP_FIELDS,
 )
 CHANGE_FIELDS = (
-    "number",
-    "short_description",
+    *_HEAD_FIELDS,
     "description",
     "state",
     "type",
@@ -155,13 +138,8 @@ CHANGE_FIELDS = (
     "approval",
     "start_date",
     "end_date",
-    "assigned_to",
-    "assignment_group",
-    "cmdb_ci",
-    "business_service",
-    "sys_created_on",
-    "sys_updated_on",
-    "sys_mod_count",
+    *_TICKET_OWNER_FIELDS,
+    *_STAMP_FIELDS,
 )
 CI_FIELDS = (
     "name",
@@ -172,11 +150,9 @@ CI_FIELDS = (
     "owned_by",
     "managed_by",
     "support_group",
-    "sys_created_on",
-    "sys_updated_on",
-    "sys_mod_count",
+    *_STAMP_FIELDS,
 )
-REL_FIELDS = ("parent", "child", "type", "sys_created_on", "sys_updated_on", "sys_mod_count")
+REL_FIELDS = ("parent", "child", "type", *_STAMP_FIELDS)
 TABLE_FIELDS: dict[str, tuple[str, ...]] = {
     "incident": INCIDENT_FIELDS,
     "problem": PROBLEM_FIELDS,
@@ -193,32 +169,6 @@ ATTACHMENT_FIELDS = ("sys_id", "file_name", "content_type", "size_bytes", "sys_c
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _RETRY_AFTER_RE = re.compile(r"^[0-9]{1,4}$")
 _TIMESTAMP_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}$")
-
-
-class ServiceNowError(ConnectorError):
-    """Raised for ServiceNow connector failures. `status` is the HTTP status for HTTP errors."""
-
-
-def validate_encoded_query(query: str | None, *, error_cls: type[Exception] = ServiceNowError) -> str:
-    """Return a stripped encoded query, refusing clauses that could widen or reorder the collector's scope.
-
-    Clauses are AND-joined with the collector's own scope (allowed state, keyset conditions) and ordering, so
-    the query may not contain `^OR...` (which would bind looser than the AND), `^NQ` (a second query),
-    `^EQ`, `ORDERBY...`, `GROUPBY...`, empty clauses (`^^`), control characters, or exceed the length limit.
-    """
-    cleaned = (query or "").strip()
-    if len(cleaned) > SERVICENOW_MAX_QUERY_LENGTH:
-        raise error_cls(f"Encoded query exceeds {SERVICENOW_MAX_QUERY_LENGTH} characters")
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
-        raise error_cls("Encoded query contains control characters")
-    if not cleaned:
-        return ""
-    for segment in cleaned.split("^"):
-        if not segment.strip():
-            raise error_cls("Encoded query contains an empty clause")
-        if segment.startswith(("OR", "NQ", "EQ", "GROUPBY")):
-            raise error_cls(f"Encoded query clause {segment[:12]!r} is not allowed (only AND-ed conditions)")
-    return cleaned
 
 
 def _scalar(value: Any) -> str:
@@ -296,17 +246,6 @@ class CollectReport:
 
     stored: list[StoredReceipt]
     unobserved: list[dict[str, str]]
-
-
-def validate_cmdb_classes(classes: Iterable[str]) -> tuple[str, ...]:
-    """Return a deduplicated CMDB class allowlist; names are table-name tokens, never query fragments."""
-    cleaned = tuple(dict.fromkeys(str(c).strip() for c in classes if str(c).strip()))
-    for name in cleaned:
-        if not SERVICENOW_TABLE_RE.fullmatch(name):
-            raise ServiceNowError(f"Invalid CMDB class name: {name!r}")
-    if len(cleaned) > SERVICENOW_MAX_CMDB_CLASSES:
-        raise ServiceNowError(f"At most {SERVICENOW_MAX_CMDB_CLASSES} CMDB classes may be allowlisted")
-    return cleaned
 
 
 class _ScanState:
@@ -809,10 +748,6 @@ class ServiceNowClient:
 
     # -- collection -------------------------------------------------------------
 
-    def collect_table(self, bucket: CollectorBucket, table: str, **kwargs: Any) -> list[StoredReceipt]:
-        """Collect one table into the bucket; see `collect_table_report` for the arguments."""
-        return self.collect_table_report(bucket, table, **kwargs).stored
-
     def _load_report_rows(
         self,
         *,
@@ -988,32 +923,27 @@ class ServiceNowClient:
         """
         if not record:
             return []
-        seen = {str(s.receipt["origin"]["upstream_id"]): s.receipt["receipt_id"] for s in stored}
-        path = bucket.root / "state" / SERVICENOW_OBSERVED_FILENAME
+        seen = {str(s.receipt["origin"]["upstream_id"]) for s in stored}
         with bucket.lock():
-            doc: dict[str, Any] = {"schema": SERVICENOW_OBSERVED_SCHEMA, "scopes": {}}
-            if path.is_file() and not path.is_symlink():
-                try:
-                    loaded = json.loads(path.read_text(encoding="utf-8"))
-                    if isinstance(loaded.get("scopes"), dict):
-                        doc["scopes"] = loaded["scopes"]
-                except (OSError, ValueError, AttributeError):
-                    doc["scopes"] = {}  # unreadable state is rebuilt by the next complete run
-            entry = doc["scopes"].get(scope_key) or {}
-            observed = {str(i) for i in entry.get("observed", [])} | set(seen)
-            unobserved = {str(i) for i in entry.get("unobserved", [])} - set(seen)
+            doc = bucket.load_observed_state(SERVICENOW_OBSERVED_FILENAME)
+            scopes = doc["scopes"] if isinstance(doc.get("scopes"), dict) else {}  # unreadable: rebuilt next run
+            entry = scopes.get(scope_key) or {}
+            observed = {str(i) for i in entry.get("observed", [])} | seen
+            unobserved = {str(i) for i in entry.get("unobserved", [])} - seen
             if complete:
-                unobserved |= {i for i in observed if i not in seen}
-                observed = set(seen)
-            doc["scopes"][scope_key] = {"observed": sorted(observed), "unobserved": sorted(unobserved)}
-            write_private_bytes(path, canonical_json_bytes(doc))
+                unobserved |= observed - seen
+                observed = seen
+            scopes[scope_key] = {"observed": sorted(observed), "unobserved": sorted(unobserved)}
+            bucket.save_observed_state(
+                SERVICENOW_OBSERVED_FILENAME, {"schema": SERVICENOW_OBSERVED_SCHEMA, "scopes": scopes}
+            )
+            if not unobserved:
+                return []
             latest = {
                 str(r["origin"]["upstream_id"]): r["receipt_id"]
                 for r in bucket.iter_receipts(connector=SERVICENOW_CONNECTOR, latest_only=True)
             }
-        return [
-            {"upstream_id": i, "receipt_id": latest[i]} for i in sorted(unobserved) if i in latest
-        ]
+        return [{"upstream_id": i, "receipt_id": latest[i]} for i in sorted(unobserved) if i in latest]
 
     def _build_row_renditions_and_handling(
         self,
@@ -1038,19 +968,15 @@ class ServiceNowClient:
             renditions.append(
                 RenditionInput(role="markdown", data=markdown, filename=f"{stem}.md", mime="text/markdown")
             )
-            handling = detect_handling(
-                markdown,
-                mime="text/markdown",
-                floor=floor,
-            )
-            return renditions, handling
-
-        prose = f"{normalized['fields'].get('short_description', '')}\n\n{_scalar(row.get('description'))}\n"
-        if journal_text:
-            prose += f"{journal_text}\n"
+            text, mime = markdown, "text/markdown"
+        else:
+            prose = f"{normalized['fields'].get('short_description', '')}\n\n{_scalar(row.get('description'))}\n"
+            if journal_text:
+                prose += f"{journal_text}\n"
+            text, mime = prose.encode("utf-8"), "text/plain"
         handling = detect_handling(
-            prose.encode("utf-8"),
-            mime="text/plain",
+            text,
+            mime=mime,
             floor=floor,
         )
         return renditions, handling

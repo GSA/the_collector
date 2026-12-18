@@ -49,6 +49,7 @@ from collector.constants import (
 from collector.drive_scope import normalize_drive_ids, validate_drive_scope
 from collector.handling import HandlingFloor
 from collector.orderby import mask_quoted_literals, split_order_by
+from collector.servicenow_scope import ServiceNowError, validate_cmdb_classes, validate_encoded_query
 
 _ORDER_BY_SPLIT_RE = re.compile(r"\bORDER\s+BY\b", re.IGNORECASE)
 _JIRA_EQ_PROJECT_RE = re.compile(
@@ -271,10 +272,8 @@ def assert_jira_key_allowed(
 
 def _validate_servicenow_query(query: str) -> str:
     """Validate a profile encoded query (no new-query, ordering, grouping, or control characters)."""
-    from collector.connectors.servicenow import ServiceNowError, validate_encoded_query
-
     try:
-        return validate_encoded_query(query, error_cls=ServiceNowError)
+        return validate_encoded_query(query)
     except ServiceNowError as exc:
         raise ConfigError(str(exc)) from exc
 
@@ -684,8 +683,6 @@ def _parse_servicenow_section(
         raise ConfigError(f"Profile {raw_name!r} servicenow.include_drafts must be a boolean")
 
     raw_classes = _str_list(raw_snow.get("cmdb_classes", []), f"Profile {raw_name!r} servicenow.cmdb_classes")
-    from collector.connectors.servicenow import ServiceNowError, validate_cmdb_classes
-
     try:
         snow_classes = validate_cmdb_classes(raw_classes)
     except ServiceNowError as exc:

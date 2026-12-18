@@ -10,13 +10,12 @@ are fetched, and nothing here ever writes to, moves, or deletes anything in Driv
 from __future__ import annotations
 
 import hashlib
-import json
 import mimetypes
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import PurePosixPath
 from typing import Any
 
-from collector.bucket import CollectorBucket, RenditionInput, StoredReceipt, canonical_json_bytes, write_private_bytes
+from collector.bucket import CollectorBucket, RenditionInput, StoredReceipt
 from collector.connectors.gdrive import DriveClient, DriveError, is_folder, is_shortcut
 from collector.constants import (
     GDRIVE_CONNECTOR,
@@ -368,15 +367,12 @@ def _reconcile(
     removed and access-revoked files alike, so this reports "not observed", never "deleted". Receipts and blobs
     stay untouched. A partial run only adds observations, so it can never cause a false report.
     """
-    path = bucket.root / "state" / GDRIVE_OBSERVED_FILENAME
     with bucket.lock():
-        previous: dict[str, set[str]] = {}
-        if path.is_file() and not path.is_symlink():
-            try:
-                raw = json.loads(path.read_text(encoding="utf-8")).get("roots", {})
-                previous = {str(r): {str(i) for i in ids} for r, ids in raw.items()}
-            except OSError, ValueError, AttributeError:
-                previous = {}  # unreadable state is rebuilt by the next complete run
+        try:
+            raw = bucket.load_observed_state(GDRIVE_OBSERVED_FILENAME).get("roots", {})
+            previous = {str(r): {str(i) for i in ids} for r, ids in raw.items()}
+        except AttributeError:
+            previous = {}  # unreadable state is rebuilt by the next complete run
         current = {root: set(ids) for root, ids in previous.items()}
         moved_in = set().union(*seen_by_root.values()) if seen_by_root else set()
         for root, ids in seen_by_root.items():
@@ -398,7 +394,7 @@ def _reconcile(
                         name = str(receipt["metadata"].get("name", ""))
                         missing.append({"file_id": file_id, "receipt_id": receipt["receipt_id"], "name": name})
         payload = {"schema": GDRIVE_OBSERVED_SCHEMA, "roots": {r: sorted(ids) for r, ids in sorted(current.items())}}
-        write_private_bytes(path, canonical_json_bytes(payload))
+        bucket.save_observed_state(GDRIVE_OBSERVED_FILENAME, payload)
     return sorted(missing, key=lambda m: m["file_id"])
 
 
