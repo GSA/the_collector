@@ -21,6 +21,7 @@ from collector.constants import DIFF_CLASSIFICATIONS, DIFF_SCHEMA
 from collector.diff import (
     DiffError,
     DiffPolicy,
+    _field_delta,
     classify_receipt_diff,
     is_material_diff,
     normalize_markdown_sections,
@@ -181,6 +182,18 @@ class DiffSchemaAndNormalizationTests(unittest.TestCase):
         req_v1 = "# Release Requirements\n\n- Version: 1\n- Target: Production\n"
         req_v2 = "# Release Requirements\n\n- Version: 2\n- Target: Production\n"
         self.assertNotEqual(normalize_markdown_sections(req_v1), normalize_markdown_sections(req_v2))
+
+
+class FieldDeltaTests(unittest.TestCase):
+    def test_reports_sorted_added_removed_modified_and_change_flag(self) -> None:
+        delta, changed = _field_delta({"a": 1, "b": 2, "c": 3}, {"b": 2, "c": 4, "d": 5, "e": 6})
+        self.assertEqual(delta, {"added": ["d", "e"], "removed": ["a"], "modified": ["c"]})
+        self.assertTrue(changed)
+
+    def test_equal_maps_report_no_change(self) -> None:
+        delta, changed = _field_delta({"a": ("x", "y")}, {"a": ("x", "y")})
+        self.assertEqual(delta, {"added": [], "removed": [], "modified": []})
+        self.assertFalse(changed)
 
 
 class SourceAwareDiffClassificationTests(unittest.TestCase):
