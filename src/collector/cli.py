@@ -77,6 +77,7 @@ from collector.constants import (
 )
 from collector.cursors import CursorStore
 from collector.docbank_client import DocbankClient, DocbankError, DocbankTransportError
+from collector.docbank_legacy import adopt_legacy_checkpoint
 from collector.docbank_publish import PublishError, publish_to_docbank
 from collector.evidence_batch import export_evidence_batch
 from collector.export import export_cohort_inbox, export_jira_ticket, export_librarian_drop
@@ -1084,6 +1085,33 @@ def build_parser() -> argparse.ArgumentParser:
     )
     x_docbank.add_argument("--dry-run", action="store_true", help="Reconcile with the vault and report; write nothing")
 
+    x_adopt = x_sub.add_parser(
+        "docbank-adopt",
+        help="Verify a legacy publisher checkpoint against the vault and adopt it as native docbank state "
+        "(preflight by default; never writes to the vault)",
+        parents=[_P_BUCKET, _P_PROFILE],
+    )
+    x_adopt.add_argument("--consumer", required=True, help="New native publisher name that adopts the checkpoint")
+    x_adopt.add_argument("--checkpoint", required=True, help="Legacy SQLite checkpoint (opened read-only)")
+    x_adopt.add_argument("--url", help=f"Vault API base URL (or {ENV_DOCBANK_URL[0]})")
+    x_adopt.add_argument(
+        "--api-key-file", help=f"0600 file holding the vault API key (or {ENV_DOCBANK_API_KEY_FILE[0]})"
+    )
+    x_adopt.add_argument("--parent-path", default=DOCBANK_DEFAULT_PARENT_PATH, help="Vault folder to publish under")
+    x_adopt.add_argument(
+        "--target-source-scope",
+        choices=sorted(SOURCE_SCOPES, key=SOURCE_SCOPE_RANK.__getitem__),
+        required=True,
+        help="Declared handling floor of the target vault (used to plan the first native run)",
+    )
+    x_adopt.add_argument("--target-cui", action="store_true", help="The target vault may hold CUI")
+    x_adopt.add_argument("--target-marking", action="append", default=[], help="Marking the vault may hold")
+    x_adopt.add_argument("--on-policy-violation", choices=DOCBANK_POLICY_MODES, default=DOCBANK_DEFAULT_POLICY_MODE)
+    x_adopt.add_argument("--primary-mode", choices=DOCBANK_PRIMARY_MODES, default=DOCBANK_DEFAULT_PRIMARY_MODE)
+    x_adopt.add_argument(
+        "--apply", action="store_true", help="Record the verified checkpoint as native state (default: preflight)"
+    )
+
     x_ticket = x_sub.add_parser(
         "jira-ticket",
         help="Export normalized Jira ticket JSON + receipt for The Engineer",
@@ -1140,6 +1168,34 @@ def _run_docbank_export(args: argparse.Namespace, profile: ProfileConfig | None)
             primary_mode=args.primary_mode,
             on_policy_violation=args.on_policy_violation,
             history=args.history,
+        )
+    except (DocbankError, DocbankTransportError) as exc:
+        raise PublishError(str(exc)) from exc
+
+
+def _run_docbank_adopt(args: argparse.Namespace, profile: ProfileConfig | None) -> dict[str, Any]:
+    if profile is None:
+        raise ConfigError("export docbank-adopt requires --profile NAME (or COLLECTOR_PROFILE)")
+    url = (args.url or _first_env(ENV_DOCBANK_URL) or "").strip()
+    key_file = args.api_key_file or _first_env(ENV_DOCBANK_API_KEY_FILE)
+    if not url or not key_file:
+        raise ConfigError(
+            f"export docbank-adopt requires --url and --api-key-file (or {ENV_DOCBANK_URL[0]} and "
+            f"{ENV_DOCBANK_API_KEY_FILE[0]})"
+        )
+    target = HandlingFloor(args.target_source_scope, bool(args.target_cui), tuple(sorted(set(args.target_marking))))
+    try:
+        return adopt_legacy_checkpoint(
+            _resolve_bucket(args.bucket, profile=profile),
+            DocbankClient(url, load_docbank_api_key(key_file)),
+            profile=profile,
+            consumer=args.consumer,
+            checkpoint=args.checkpoint,
+            target_floor=target,
+            parent_path=args.parent_path,
+            primary_mode=args.primary_mode,
+            on_policy_violation=args.on_policy_violation,
+            apply=args.apply,
         )
     except (DocbankError, DocbankTransportError) as exc:
         raise PublishError(str(exc)) from exc
@@ -1823,6 +1879,11 @@ def run(argv: list[str] | None = None) -> int:
         if args.domain == "inventory":
             _run_inventory(args, active_profile)
             return 0
+
+        if args.domain == "export" and args.action == "docbank-adopt":
+            adopted = _run_docbank_adopt(args, active_profile)
+            _print_json(adopted)
+            return 1 if adopted["mismatches"] else 0
 
         if args.domain == "export" and args.action == "docbank":
             published = _run_docbank_export(args, active_profile)
