@@ -29,10 +29,18 @@ from collector.bucket import (
     utc_now_iso,
     write_private_bytes,
 )
-from collector.changes import ack_consumer, load_consumer_state, read_all_changes, validate_consumer_name
+from collector.changes import (
+    ack_consumer,
+    is_material_classification,
+    load_consumer_state,
+    read_all_changes,
+    validate_consumer_name,
+)
 from collector.constants import (
+    DOCBANK_DEFAULT_HISTORY_MODE,
     DOCBANK_DEFAULT_POLICY_MODE,
     DOCBANK_DEFAULT_PRIMARY_MODE,
+    DOCBANK_HISTORY_MODES,
     DOCBANK_HOLD_REASONS,
     DOCBANK_HOLDS_DIRNAME,
     DOCBANK_HOLDS_SCHEMA,
@@ -60,6 +68,14 @@ _IDENTITY_CONFLICT = (
 
 class PublishError(BucketError):
     """Raised when a publish run must stop (fails closed; completed files stay recorded)."""
+
+
+class _Reevaluate(Exception):
+    """The vault changed under a history write: decide again from the node's version chain."""
+
+
+# Report fields that only exist in `--history all` runs (the default report is unchanged).
+_HISTORY_REPORT_FIELDS = frozenset({"skipped_nonmaterial", "history_gaps", "held_behind"})
 
 
 @dataclass(frozen=True)
@@ -90,6 +106,9 @@ class Report:
     skipped_no_files: int = 0
     skipped_trashed: int = 0
     skipped_older: int = 0
+    skipped_nonmaterial: int = 0
+    history_gaps: int = 0
+    held_behind: int = 0
     held: int = 0
     held_reasons: dict[str, int] = field(default_factory=dict)
     holds_released: int = 0
@@ -166,6 +185,35 @@ def bind_primary_mode(state: dict[str, Any], consumer: str, primary_mode: str, *
         state.pop("primary_mode", None)
     else:
         state["primary_mode"] = primary_mode
+
+
+def recorded_history_mode(state: Mapping[str, Any]) -> str:
+    """The history mode a consumer's publish state was written under (`latest` when none is recorded)."""
+    return state.get("history_mode", DOCBANK_DEFAULT_HISTORY_MODE)
+
+
+def validate_history_mode(mode: str) -> str:
+    if mode not in DOCBANK_HISTORY_MODES:
+        raise PublishError(f"--history must be one of {', '.join(DOCBANK_HISTORY_MODES)}")
+    return mode
+
+
+def bind_history_mode(state: dict[str, Any], consumer: str, history_mode: str, *, existed: bool) -> None:
+    """Pin the consumer's state to one history mode; refuse to reuse state recorded under another.
+
+    A `latest` consumer's cursor has already passed events it never published, so it can never become a complete
+    history; an `all` consumer must not fall back to latest-per-item. Default state files carry no `history_mode`.
+    """
+    recorded = recorded_history_mode(state)
+    if existed and recorded != history_mode:
+        raise PublishError(
+            f"Publish state for consumer {consumer!r} was written with --history {recorded}, not {history_mode}; "
+            "use a new --consumer and an empty target to change the history mode"
+        )
+    if history_mode == DOCBANK_DEFAULT_HISTORY_MODE:
+        state.pop("history_mode", None)
+    else:
+        state["history_mode"] = history_mode
 
 
 def save_publish_state(bucket: CollectorBucket, consumer: str, state: Mapping[str, Any]) -> None:
@@ -341,7 +389,12 @@ class _Publisher:
         last_seq: Mapping[str, int] | None = None,
         item_events: Mapping[str, list[tuple[int, str]]] | None = None,
         primary_mode: str = DOCBANK_DEFAULT_PRIMARY_MODE,
+        history: bool = False,
     ) -> None:
+        self.history = history
+        self._stopped: set[str] = set()  # items whose later events wait behind a block or a gap
+        self._nodes: dict[tuple[str, str], int] = {}  # lineage -> node discovered in the vault this run
+        self._virtual: dict[tuple[str, str], list[str]] = {}  # dry run: receipts that would have been published
         self.primary_mode = primary_mode
         self.last_seq = last_seq or {}
         self.item_events = item_events or {}
@@ -361,6 +414,7 @@ class _Publisher:
         if self.dry_run:
             return
         files = self.state["items"].setdefault(spec.upstream_key, {"files": {}})["files"]
+        self._nodes[(spec.upstream_key, spec.tag)] = node_id
         files[spec.tag] = {
             "receipt_id": spec.receipt_id,
             "node_id": node_id,
@@ -387,6 +441,8 @@ class _Publisher:
     def _note(self, spec: FileSpec, action: str) -> None:
         if self.dry_run:
             row = {"receipt_id": spec.receipt_id, "tag": spec.tag, "action": action, "path": spec.path}
+            if self.history:
+                row["seq"] = str(spec.seq)
             self.report.actions.append(row)
 
     def _block(self, spec: FileSpec, reason: str) -> None:
@@ -528,6 +584,167 @@ class _Publisher:
             return
         self._create(spec)
 
+    # -- history replay (docs/docbank-history.md) ---------------------------------------------------------------
+    def _gap(self, spec: FileSpec, reason: str) -> None:
+        """A history gap that cannot be repaired in place: report it, write nothing, stop this file's lineage."""
+        self.report.history_gaps += 1
+        self._block(spec, f"history gap: {reason}")
+        self._stopped.add(spec.upstream_key)
+
+    def _chain(self, node_id: int, tag: str) -> list[dict[str, Any]] | None:
+        """The node's collector facts for `tag`, oldest first, by the supersession links; None if not one chain."""
+        try:
+            facts = self.client.node_facts(node_id)
+        except DocbankError as exc:
+            if exc.status == 404:
+                return []
+            raise
+        mine = [
+            f
+            for f in facts
+            if f["source_kind"] == DOCBANK_SOURCE_KIND and fact_parts(f["source_description"])[1] == tag
+        ]
+        by_identity = {f["identity"]: f for f in mine}
+        roots = [f for f in mine if f.get("supersedes") not in by_identity]
+        successors: dict[str, list[dict[str, Any]]] = {}
+        for fact in mine:
+            successors.setdefault(fact.get("supersedes") or "", []).append(fact)
+        if not mine:
+            return []
+        if len(roots) != 1 or any(len(v) > 1 for v in successors.values()):
+            return None
+        chain = [roots[0]]
+        while (following := successors.get(chain[-1]["identity"])) is not None:
+            chain.append(following[0])
+        return chain if len(chain) == len(mine) else None
+
+    def _lineage_node(self, spec: FileSpec, lineage: list[tuple[int, str]]) -> int | None | str:
+        """The node holding this file's versions: recorded, found by any of its receipts' facts, or None if absent."""
+        lk = (spec.upstream_key, spec.tag)
+        if lk in self._nodes:
+            return self._nodes[lk]
+        recorded = self._file_state(spec)
+        if recorded is not None and self._chain(recorded["node_id"], spec.tag):
+            self._nodes[lk] = recorded["node_id"]
+            return recorded["node_id"]
+        nodes: set[int] = set()
+        for receipt_id in dict.fromkeys(rid for _, rid in lineage):
+            nodes.update(
+                v["node_id"] for v in self.client.find_versions(DOCBANK_SOURCE_KIND, f"{receipt_id}#{spec.tag}")
+            )
+        if len(nodes) > 1:
+            return "several"
+        if not nodes:
+            return None
+        self._nodes[lk] = next(iter(nodes))
+        return self._nodes[lk]
+
+    def publish_history(self, spec: FileSpec, lineage: list[tuple[int, str]]) -> None:
+        """Publish this file at its event, in change-feed order, as one more version of the file's node.
+
+        `lineage` is the file's eligible events over the whole feed. The vault's version chain on the node decides
+        what exists: it must hold exactly the lineage's earlier receipts, in order. A chain that already holds this
+        event's version is left alone (no duplicate, no rollback of a newer head); a chain that lacks earlier
+        revisions or diverges cannot be repaired in place and is reported, never overwritten.
+        """
+        if spec.upstream_key in self._stopped:
+            return  # a block or gap on an earlier revision: later ones must not overtake it
+        blocked_before = len(self.report.blocked)
+        for _ in range(_WRITE_RETRIES):
+            try:
+                self._publish_at(spec, lineage)
+                break
+            except _Reevaluate:
+                continue
+        else:
+            raise PublishError(f"{spec.description}: node kept changing; stopping")
+        if len(self.report.blocked) > blocked_before:
+            self._stopped.add(spec.upstream_key)
+
+    def _publish_at(self, spec: FileSpec, lineage: list[tuple[int, str]]) -> None:
+        blocked_before = len(self.report.blocked)
+        wanted = [rid for _, rid in lineage]
+        index = next(i for i, (seq, _) in enumerate(lineage) if seq == spec.seq)
+        node_id = self._lineage_node(spec, lineage)
+        if node_id == "several":
+            self._gap(spec, "versions of this file sit on more than one node")
+            return
+        chain: list[dict[str, Any]] = []
+        if isinstance(node_id, int):
+            node = self.client.get_node(node_id)
+            if node is None:
+                self.report.skipped_trashed += 1
+                return
+            found = self._chain(node_id, spec.tag)
+            if found is None:
+                self._gap(spec, f"the version chain of node {node_id} is not one linear history")
+                return
+            if found and found[-1].get("content_version_id") != node.current_version_id:
+                # Another writer replaced the content without superseding our head: never extend or adopt it.
+                self._gap(spec, f"node {node_id} holds content that its collector version chain does not end at")
+                return
+            chain = found
+        have = [fact_parts(f["source_description"])[0] for f in chain] + self._virtual.get(
+            (spec.upstream_key, spec.tag), []
+        )
+        if len(have) > index:
+            if have[: index + 1] != wanted[: index + 1]:
+                self._gap(spec, f"the vault's versions diverge from the item's history at revision {index + 1}")
+            else:
+                self._already_published(spec, chain, index, head=len(have) == index + 1, last=index == len(wanted) - 1)
+            return
+        if have != wanted[:index]:
+            if have == wanted[: len(have)]:
+                self._gap(spec, f"{index - len(have)} earlier revision(s) of this file are not in the vault")
+            else:
+                self._gap(spec, "the vault's versions do not match this item's earlier revisions")
+            return
+        found_bytes = self.client.find_versions(DOCBANK_SOURCE_KIND, spec.description)
+        if any(v["blob_hash"] != spec.ref["sha256"] for v in found_bytes):
+            self._block(spec, _IDENTITY_CONFLICT + " (the vault holds this fact with other bytes)")
+            return
+        if not chain and not have:
+            if self._newer_event_published(spec):  # never resurrect a file a later event of the item no longer has
+                self.report.skipped_older += 1
+                return
+            self._create(spec)
+        elif chain:
+            self._revise(spec, chain[-1]["node_id"], chain[-1]["identity"])
+        else:  # dry run: an earlier revision of this lineage is only planned
+            self._note(spec, "revise")
+            self.report.revised += 1
+        if self.dry_run and len(self.report.blocked) == blocked_before:
+            self._virtual.setdefault((spec.upstream_key, spec.tag), []).append(spec.receipt_id)
+
+    def _already_published(
+        self, spec: FileSpec, chain: list[dict[str, Any]], index: int, *, head: bool, last: bool
+    ) -> None:
+        """This event's version is in the vault: nothing is written; the head may refresh state or follow a move."""
+        if index >= len(chain):  # only planned by this dry run
+            self.report.unchanged += 1
+            return
+        fact = chain[index]
+        rows = [
+            v
+            for v in self.client.find_versions(DOCBANK_SOURCE_KIND, spec.description)
+            if v["provenance_identity"] == fact["identity"]
+        ]
+        if not rows or any(v["blob_hash"] != spec.ref["sha256"] for v in rows):
+            self._block(spec, _IDENTITY_CONFLICT + " (the vault holds this version with other bytes)")
+            return
+        if not (head and last):  # an older version, or a head that a later event of this item will move
+            self.report.unchanged += 1
+            return
+        recorded = self._file_state(spec)
+        if (
+            recorded is not None
+            and recorded["fact_identity"] == fact["identity"]
+            and recorded["receipt_id"] == spec.receipt_id
+        ):
+            self._settle(spec, recorded)
+        else:
+            self._adopt(spec, rows[0])
+
     def _settle(self, spec: FileSpec, recorded: dict[str, Any]) -> None:
         """The file is already published at this receipt: only a changed destination path needs a move."""
         if recorded["path"] != spec.path:
@@ -579,6 +796,9 @@ class _Publisher:
                 self._block(spec, f"a directory occupies {spec.path}")
                 return
             latest = self._active_fact(occupant.id, spec.tag)
+            if latest is not None and self.history:
+                self._gap(spec, f"{spec.path} already holds collector versions that are not in this item's history")
+                return
             if latest is not None:
                 if self._order(spec, latest) != "newer":
                     self.report.skipped_older += 1
@@ -660,6 +880,11 @@ class _Publisher:
                     found = [v for v in self.client.find_versions(DOCBANK_SOURCE_KIND, spec.description)]
                     self._adopt(spec, _pick([v for v in found if v["node_id"] == node_id]))
                     return
+                if active is not None and self.history:
+                    if active["identity"] != supersedes:
+                        raise _Reevaluate from exc  # another writer moved the chain: decide again
+                    node = fresh  # only the node revision moved: retry against it
+                    continue
                 if active is not None:
                     if self._order(spec, active) != "newer":
                         self.report.skipped_older += 1
@@ -734,6 +959,119 @@ class _Publisher:
         return spec.path
 
 
+def _plan_history(
+    events: list[dict[str, Any]],
+    item_events: Mapping[str, list[tuple[int, str]]],
+    *,
+    holds: Mapping[str, Any],
+    replay: bool,
+    start: int,
+    end: int,
+    policy_mode: str,
+    profile: ProfileConfig,
+    target_floor: HandlingFloor,
+    report: Report,
+    planned: list[tuple[Mapping[str, Any], list[FileSpec]]],
+    lineages: dict[tuple[str, str], list[tuple[int, str]]],
+    classify: Any,
+    refused: list[str],
+    kept: dict[str, Any],
+    cleared: dict[str, tuple[frozenset[str], str, dict[str, Any] | None]],
+) -> int:
+    """Plan `--history all`: every eligible material event of each item, in change-feed order (docs/docbank-history.md).
+
+    An item's events are taken from the window, plus (on a default run) from its recorded hold to the end of the
+    feed, so a released hold publishes the held revision and the revisions that waited behind it. A revision above a
+    floor holds (or refuses) as in the default mode, and no later revision of that item is planned past it.
+    `lineages` receives, per file tag, every eligible event of the item over the whole feed: the sequence of versions
+    the vault's chain must hold.
+    """
+    by_seq = {event["seq"]: event for event in events}
+    selected: dict[str, list[dict[str, Any]]] = {}
+    for event in events:
+        if start <= event["seq"] <= end:
+            selected.setdefault(event["upstream_key"], []).append(event)
+    if not replay:
+        for key, record in holds.items():
+            behind = [by_seq[seq] for seq, _ in item_events[key] if seq >= record["seq"]]
+            merged = {e["seq"]: e for e in [*selected.get(key, []), *behind]}
+            selected[key] = [merged[seq] for seq in sorted(merged)]
+
+    def eligible(event: Mapping[str, Any]) -> tuple[Mapping[str, Any], list[FileSpec]] | None:
+        outcome = classify(event)
+        if isinstance(outcome, str) or not is_material_classification(event["classification"]):
+            return None
+        return outcome
+
+    for key in selected:
+        for seq, receipt_id in item_events[key]:
+            if (outcome := eligible(by_seq[seq])) is not None:
+                for spec in outcome[1]:
+                    lineages.setdefault((key, spec.tag), []).append((seq, receipt_id))
+
+    for key, item in selected.items():
+        record = holds.get(key) if not replay else None
+        waiting: list[str] | None = None  # reason codes of the revision this item is held behind
+        released = False
+        published_ids: set[str] = set()
+        for event in item:
+            outcome = classify(event)
+            if isinstance(outcome, str):
+                setattr(report, outcome, getattr(report, outcome) + 1)
+                continue
+            if not is_material_classification(event["classification"]):
+                report.skipped_nonmaterial += 1
+                continue
+            receipt, specs = outcome
+            if policy_mode == "hold":
+                reasons = sorted(
+                    {
+                        code
+                        for owner, floor in (("profile", profile.handling), ("target", target_floor))
+                        for code in policy_reasons(owner, floor, receipt["handling"])
+                    }
+                )
+                if waiting is not None:
+                    report.held_behind += 1  # never overtakes the earlier held revision of this item
+                    continue
+                if reasons:
+                    waiting = reasons
+                    _count_held(report, reasons)
+                    if record is None or record["seq"] == event["seq"]:
+                        same = record is not None
+                        kept[key] = {
+                            "seq": event["seq"],
+                            "receipt_id": event["receipt_id"],
+                            "reasons": reasons,
+                            "held_at": record["held_at"] if same else utc_now_iso(),
+                        }
+                    else:  # a later revision is now the first one held: replace the record once the earlier ones land
+                        replacement = {
+                            "seq": event["seq"],
+                            "receipt_id": event["receipt_id"],
+                            "reasons": reasons,
+                            "held_at": utc_now_iso(),
+                        }
+                        cleared[key] = (frozenset(), "holds_released", replacement)
+                    continue
+            else:
+                refused.extend(
+                    f"{receipt['receipt_id']}: {problem}"
+                    for owner, floor in (("profile", profile.handling), ("target vault", target_floor))
+                    for problem in floor_violations(floor, receipt["handling"], owner=owner)
+                )
+            if record is not None and record["seq"] == event["seq"]:
+                released = True
+            published_ids.add(event["receipt_id"])
+            planned.append((receipt, specs))
+        if record is not None and waiting is None and (released or item):
+            # The held revision (and all behind it) is permitted now, or the record points at nothing publishable.
+            cleared[key] = (frozenset(published_ids), "holds_released" if released else "holds_superseded", None)
+        elif key in cleared and record is not None:
+            cleared[key] = (frozenset(published_ids), cleared[key][1], cleared[key][2])
+    return sum(len(item) for item in selected.values())
+
+
 def publish_to_docbank(
     bucket: CollectorBucket,
     client: DocbankClient,
@@ -747,6 +1085,7 @@ def publish_to_docbank(
     dry_run: bool = False,
     primary_mode: str = DOCBANK_DEFAULT_PRIMARY_MODE,
     on_policy_violation: str = DOCBANK_DEFAULT_POLICY_MODE,
+    history: str = DOCBANK_DEFAULT_HISTORY_MODE,
 ) -> dict[str, Any]:
     """Publish the retained files of one change-feed window into a docbank vault, then acknowledge the window.
 
@@ -755,7 +1094,11 @@ def publish_to_docbank(
     (docs/docbank-policy-holds.md), the rest publish, and every run reconsiders the recorded holds. The window
     is acknowledged for `consumer` only after every selected file is durable in the vault and in local state, and
     only for the default window (explicit `from_seq`/`to_seq` replays never move the cursor).
+
+    `history="all"` (docs/docbank-history.md) replays every eligible material revision of each item in change-feed
+    order instead of only the latest one per item; the default `"latest"` is unchanged.
     """
+    validate_history_mode(history)
     if on_policy_violation not in DOCBANK_POLICY_MODES:
         raise PublishError(f"--on-policy-violation must be one of {', '.join(DOCBANK_POLICY_MODES)}")
     consumer = validate_consumer_name(consumer)
@@ -776,6 +1119,7 @@ def publish_to_docbank(
             dry_run=dry_run,
             primary_mode=primary_mode,
             policy_mode=on_policy_violation,
+            history=history == "all",
         )
 
 
@@ -792,6 +1136,7 @@ def _publish_locked(
     dry_run: bool,
     primary_mode: str = DOCBANK_DEFAULT_PRIMARY_MODE,
     policy_mode: str,
+    history: bool = False,
 ) -> dict[str, Any]:
     """The body of one publish run. The caller holds the consumer's run lock from here to the acknowledgment."""
     shared = load_consumer_state(bucket, consumer)
@@ -799,7 +1144,9 @@ def _publish_locked(
         raise PublishError(f"Consumer {consumer!r} already tracks another export; use a dedicated --consumer")
 
     state = load_publish_state(bucket, consumer)
-    bind_primary_mode(state, consumer, primary_mode, existed=_state_path(bucket, consumer).exists())
+    existed = _state_path(bucket, consumer).exists()
+    bind_primary_mode(state, consumer, primary_mode, existed=existed)
+    bind_history_mode(state, consumer, "all" if history else DOCBANK_DEFAULT_HISTORY_MODE, existed=existed)
 
     events = read_all_changes(bucket)
     holds = load_holds(bucket, consumer, events)  # invalid hold state fails closed before anything else
@@ -818,8 +1165,8 @@ def _publish_locked(
         item_events.setdefault(event["upstream_key"], []).append((event["seq"], event["receipt_id"]))
         if start <= event["seq"] <= end:
             latest[event["upstream_key"]] = event
-    candidates = dict(latest)
-    if not replay:  # held items are reconsidered on every run, with or without new events
+    candidates = {} if history else dict(latest)
+    if not replay and not history:  # held items are reconsidered on every run, with or without new events
         by_seq = {event["seq"]: event for event in events}
         for key in holds:
             # The item's newest event, so an older held receipt is never published once a later revision was observed.
@@ -828,7 +1175,8 @@ def _publish_locked(
     planned: list[tuple[Mapping[str, Any], list[FileSpec]]] = []
     refused: list[str] = []
     kept = dict(holds)  # the hold records after this run's decisions
-    cleared: dict[str, tuple[str, str]] = {}  # upstream key -> (receipt id, report field) once its files are durable
+    # upstream key -> (receipt ids that must be durable, report field, replacement record or None) for a hold that ends
+    cleared: dict[str, tuple[frozenset[str], str, dict[str, Any] | None]] = {}
 
     def classify(event: Mapping[str, Any]) -> tuple[Mapping[str, Any], list[FileSpec]] | str:
         receipt = bucket.get_receipt(event["receipt_id"])
@@ -849,7 +1197,11 @@ def _publish_locked(
         if isinstance(outcome, str):  # this event publishes nothing (partial, unretained, no files)
             setattr(report, outcome, getattr(report, outcome) + 1)
             if record is not None and record["seq"] < event["seq"]:
-                cleared[key] = ("", "holds_superseded")  # a newer revision was observed: the held one is obsolete
+                cleared[key] = (
+                    frozenset(),
+                    "holds_superseded",
+                    None,
+                )  # a newer revision was observed: the held one is obsolete
             continue
         receipt, specs = outcome
         if policy_mode == "hold":
@@ -878,8 +1230,30 @@ def _publish_locked(
             )
         if record is not None:
             released = record["seq"] == event["seq"]
-            cleared[key] = (event["receipt_id"], "holds_released" if released else "holds_superseded")
+            field_name = "holds_released" if released else "holds_superseded"
+            cleared[key] = (frozenset({event["receipt_id"]}), field_name, None)
         planned.append((receipt, specs))
+    lineages: dict[tuple[str, str], list[tuple[int, str]]] = {}
+    n_events = len(candidates)
+    if history:
+        n_events = _plan_history(
+            events,
+            item_events,
+            holds=holds,
+            replay=replay,
+            start=start,
+            end=end,
+            policy_mode=policy_mode,
+            profile=profile,
+            target_floor=target_floor,
+            report=report,
+            planned=planned,
+            lineages=lineages,
+            classify=classify,
+            refused=refused,
+            kept=kept,
+            cleared=cleared,
+        )
     if refused:
         raise PublishError("Refusing to publish (nothing written): " + "; ".join(refused))
 
@@ -899,6 +1273,7 @@ def _publish_locked(
         last_seq=last_seq,
         item_events=item_events,
         primary_mode=primary_mode,
+        history=history,
     )
     durable = not dry_run and not replay  # only a default-window run changes or acknowledges hold records
     if durable and kept != holds:
@@ -906,22 +1281,34 @@ def _publish_locked(
         holds = dict(kept)
     publisher.report = report
     try:
-        for _receipt, specs in planned:
+        for _receipt, specs in sorted(planned, key=lambda step: step[1][0].seq) if history else planned:
             for spec in specs:
                 try:
-                    publisher.publish(spec)
+                    if history:
+                        publisher.publish_history(spec, lineages[(spec.upstream_key, spec.tag)])
+                    else:
+                        publisher.publish(spec)
                 except DocbankError as exc:
                     if exc.status in (401, 403):
                         raise PublishError(str(exc)) from exc
                     publisher._block(spec, str(exc))
+                    if history:
+                        publisher._stopped.add(spec.upstream_key)  # later revisions of this item must not overtake
     finally:
         publisher.checkpoint()
 
     blocked_receipts = {row["receipt_id"] for row in report.blocked}
-    done = {key: field_name for key, (rid, field_name) in cleared.items() if rid not in blocked_receipts}
+    done = {
+        key: (field_name, replacement)
+        for key, (ids, field_name, replacement) in cleared.items()
+        if not ids & blocked_receipts
+    }
     if durable and done:  # a hold ends only after its item is durable in the vault and in local state
-        for key, field_name in done.items():
-            kept.pop(key, None)
+        for key, (field_name, replacement) in done.items():
+            if replacement is None:
+                kept.pop(key, None)
+            else:
+                kept[key] = replacement
             setattr(report, field_name, getattr(report, field_name) + 1)
         save_holds(bucket, consumer, kept)
     report.holds_outstanding = len(kept)
@@ -935,9 +1322,11 @@ def _publish_locked(
         "published": complete and not dry_run,
         "dry_run": dry_run,
         "vault_id": vault_id,
-        "events": len(candidates),
-        **{k: v for k, v in vars(report).items() if k != "actions"},
+        "events": n_events,
+        **{k: v for k, v in vars(report).items() if k != "actions" and (history or k not in _HISTORY_REPORT_FIELDS)},
     }
+    if history:
+        result["history"] = "all"
     if primary_mode != DOCBANK_DEFAULT_PRIMARY_MODE:
         result["primary_mode"] = primary_mode
     if dry_run:

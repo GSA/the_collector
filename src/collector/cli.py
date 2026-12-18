@@ -52,9 +52,11 @@ from collector.connectors.servicenow import ServiceNowClient, ServiceNowError, r
 from collector.constants import (
     APP_VERSION,
     DEFAULT_OVERLAP_SECONDS,
+    DOCBANK_DEFAULT_HISTORY_MODE,
     DOCBANK_DEFAULT_PARENT_PATH,
     DOCBANK_DEFAULT_POLICY_MODE,
     DOCBANK_DEFAULT_PRIMARY_MODE,
+    DOCBANK_HISTORY_MODES,
     DOCBANK_POLICY_MODES,
     DOCBANK_PRIMARY_MODES,
     ENV_DEFAULT_BUCKET,
@@ -1073,6 +1075,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=DOCBANK_DEFAULT_PRIMARY_MODE,
         help="prose (default): the Markdown/prose file; original: the retained original artifact bytes",
     )
+    x_docbank.add_argument(
+        "--history",
+        choices=DOCBANK_HISTORY_MODES,
+        default=DOCBANK_DEFAULT_HISTORY_MODE,
+        help="latest (default): the newest event per item in the window; all: replay every eligible material "
+        "revision in change-feed order (one mode per consumer)",
+    )
     x_docbank.add_argument("--dry-run", action="store_true", help="Reconcile with the vault and report; write nothing")
 
     x_ticket = x_sub.add_parser(
@@ -1130,6 +1139,7 @@ def _run_docbank_export(args: argparse.Namespace, profile: ProfileConfig | None)
             dry_run=args.dry_run,
             primary_mode=args.primary_mode,
             on_policy_violation=args.on_policy_violation,
+            history=args.history,
         )
     except (DocbankError, DocbankTransportError) as exc:
         raise PublishError(str(exc)) from exc
