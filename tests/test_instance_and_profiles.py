@@ -19,6 +19,7 @@ from collector.bucket import CollectorBucket
 from collector.cli import run
 from collector.config import ConfigError
 from collector.connectors.atlassian import AtlassianClient, AtlassianError, collect_jira_xml
+from collector.handling import HandlingFloor
 from collector.instance import (
     assert_confluence_space_allowed,
     assert_jira_key_allowed,
@@ -248,20 +249,15 @@ class InstanceAndProfilesTests(unittest.TestCase):
         # Handling floor inherits profile's source_scope ("internal") when no CLI override is supplied,
         # and upgrades to stricter scope when an explicit CLI source_scope override is passed.
         sd = resolve_profile("service-desk", instance_root=clone)
-        sd_cui, sd_markings, sd_scope = merge_handling_floor(sd)
-        self.assertFalse(sd_cui)
-        self.assertEqual(sd_markings, [])
-        self.assertEqual(sd_scope, "internal")
+        self.assertEqual(merge_handling_floor(sd), HandlingFloor("internal", False, ()))
 
-        cui, markings, scope = merge_handling_floor(
+        merged = merge_handling_floor(
             alpha,
             explicit_cui=False,
             explicit_markings=["CUI//SP-PRVCY"],
             source_scope="public",
         )
-        self.assertTrue(cui)
-        self.assertEqual(markings, ["CUI//SP-CTI", "CUI//SP-PRVCY"])
-        self.assertEqual(scope, "restricted")
+        self.assertEqual(merged, HandlingFloor("restricted", True, ("CUI//SP-CTI", "CUI//SP-PRVCY")))
 
     def test_atlassian_connectors_enforce_allowlists_and_handling_floor(self) -> None:
         bucket = CollectorBucket(self.root / "bucket")
@@ -328,9 +324,7 @@ class InstanceAndProfilesTests(unittest.TestCase):
             bucket,
             keys=["ALPHA-1"],
             allow_projects=["ALPHA"],
-            explicit_cui=True,
-            explicit_markings=["CUI//SP-CTI"],
-            source_scope="restricted",
+            floor=HandlingFloor("restricted", True, ("CUI//SP-CTI",)),
         )
         self.assertEqual(len(stored_jira), 1)
         self.assertTrue(stored_jira[0].receipt["handling"]["cui"])
@@ -345,8 +339,7 @@ class InstanceAndProfilesTests(unittest.TestCase):
             bucket,
             page_ids=["100"],
             allow_spaces=["ALPHA"],
-            explicit_cui=False,
-            source_scope="internal",
+            floor=HandlingFloor("internal", False, ()),
         )
         self.assertEqual(len(stored_conf), 1)
         self.assertEqual(stored_conf[0].receipt["handling"]["source_scope"], "internal")

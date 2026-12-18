@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +19,7 @@ from collector.connectors.atlassian import (
     parse_jira_xml_export,
 )
 from collector.constants import DROPBOX_CONNECTOR, IGNORED_EXACT_NAMES, IGNORED_SUFFIXES
-from collector.handling import detect_handling, guess_mime, sanitize_filename
+from collector.handling import DEFAULT_FLOOR, HandlingFloor, detect_handling, guess_mime, sanitize_filename
 
 
 class DropboxError(RuntimeError):
@@ -55,9 +54,7 @@ def scan_dropbox(
     dropbox_dir: Path | str,
     *,
     system: str = "human-dropbox",
-    explicit_cui: bool = False,
-    explicit_markings: Iterable[str] = (),
-    source_scope: str = "restricted",
+    floor: HandlingFloor = DEFAULT_FLOOR,
 ) -> dict[str, Any]:
     """Scan a local dropbox directory without following symlinks and record receipts."""
     root = assert_safe_storage_path(dropbox_dir, error_cls=DropboxError)
@@ -93,9 +90,7 @@ def scan_dropbox(
             handling = detect_handling(
                 raw_bytes,
                 mime=mime,
-                explicit_cui=explicit_cui,
-                explicit_markings=explicit_markings,
-                source_scope=source_scope,
+                floor=floor,
             )
             renditions, extra_meta = _maybe_jira_xml_renditions(entry.name, raw_bytes)
             stored: StoredReceipt = bucket.record(

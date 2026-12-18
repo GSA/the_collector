@@ -48,7 +48,8 @@ from collector.constants import (
     SOURCE_SCOPES,
 )
 from collector.cursors import CursorStore, ScopeCursor
-from collector.instance import HandlingFloor, ProfileConfig, read_private_json_file, resolve_profile_path
+from collector.handling import HandlingFloor
+from collector.instance import ProfileConfig, read_private_json_file, resolve_profile_path
 
 
 class FederationError(ConfigError):
@@ -265,15 +266,14 @@ def read_published_manifest(bucket: CollectorBucket) -> dict[str, Any]:
 
 def assert_handling_not_downgraded(parent: HandlingFloor, child: Mapping[str, Any], *, label: str) -> None:
     """Fail closed unless the parent's handling floor is at least as strict as the child's."""
-    if SOURCE_SCOPE_RANK[parent.source_scope] < SOURCE_SCOPE_RANK[child["source_scope"]]:
-        raise FederationError(
-            f"{label}: source_scope {child['source_scope']!r} exceeds this profile's {parent.source_scope!r}"
-        )
-    if child["cui"] and not parent.cui:
-        raise FederationError(f"{label}: CUI handling exceeds this profile's non-CUI declaration")
-    missing = sorted(set(child["markings"]) - set(parent.markings))
-    if missing:
-        raise FederationError(f"{label}: markings not covered by this profile: {', '.join(missing)}")
+    for v in parent.violations(child)[:1]:
+        if v.kind == "source_scope":
+            detail = f"source_scope {v.detail!r} exceeds this profile's {parent.source_scope!r}"
+        elif v.kind == "cui":
+            detail = "CUI handling exceeds this profile's non-CUI declaration"
+        else:
+            detail = f"markings not covered by this profile: {', '.join(v.detail)}"
+        raise FederationError(f"{label}: {detail}")
 
 
 def merge_item_handling(floor: HandlingFloor, item: Mapping[str, Any]) -> dict[str, Any]:

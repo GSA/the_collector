@@ -17,6 +17,7 @@ from collector.constants import (
 )
 from collector.cursors import CursorStore, ScopeCursor, build_scope_key
 from collector.drive_scope import validate_drive_scope
+from collector.handling import HandlingFloor
 from collector.inventory import InventoryError, InventoryStore, ScanSession, make_item
 
 MAX_PATH_DEPTH = 64
@@ -94,7 +95,7 @@ def _drive_item(
     *,
     collection: str,
     resolver: PathResolver,
-    handling: Mapping[str, Any],
+    floor: HandlingFloor,
     profile: str | None,
     drive_name: str | None,
 ) -> dict[str, Any]:
@@ -124,9 +125,9 @@ def _drive_item(
         trashed=bool(meta.get("trashed")),
         shortcut_target=str(shortcut["targetId"]) if is_shortcut(meta) and shortcut.get("targetId") else None,
         profile=profile,
-        cui=bool(handling["cui"]),
-        markings=handling["markings"],
-        source_scope=handling["source_scope"],
+        cui=floor.cui,
+        markings=floor.markings,
+        source_scope=floor.source_scope,
         join_system="gdrive",
         join_id=str(meta["id"]),
     )
@@ -168,7 +169,7 @@ def scan_gdrive(
     collections: Iterable[str],
     drive_ids: Iterable[str] = (),
     allow_drives: Sequence[str] | None = None,
-    handling: Mapping[str, Any],
+    floor: HandlingFloor,
     profile: str | None = None,
     full_rescan: bool = False,
     overlap_seconds: int = DEFAULT_OVERLAP_SECONDS,
@@ -190,7 +191,7 @@ def scan_gdrive(
                     kind=GDRIVE_COLLECTION_DRIVE if col == "shared-drive" else col,
                     collection=col,
                     drive_id=drive_id,
-                    handling=handling,
+                    floor=floor,
                     profile=profile,
                     full_rescan=full_rescan,
                     overlap_seconds=overlap_seconds,
@@ -211,7 +212,7 @@ def _scan_scope(
     kind: str,
     collection: str,
     drive_id: str | None,
-    handling: Mapping[str, Any],
+    floor: HandlingFloor,
     profile: str | None,
     full_rescan: bool,
     overlap_seconds: int,
@@ -250,7 +251,7 @@ def _scan_scope(
                 drive_id=drive_id,
                 scope=scope,
                 token=prior.page_token,
-                handling=handling,
+                floor=floor,
                 profile=profile,
             )
         except _NeedsFullScan:
@@ -268,7 +269,7 @@ def _scan_scope(
         collection=collection,
         drive_id=drive_id,
         scope=scope,
-        handling=handling,
+        floor=floor,
         profile=profile,
     )
     if summary["scan_completeness"] == "complete" and new_token:
@@ -298,7 +299,7 @@ def _full(
     collection: str,
     drive_id: str | None,
     scope: str,
-    handling: Mapping[str, Any],
+    floor: HandlingFloor,
     profile: str | None,
 ) -> tuple[dict[str, Any], str | None]:
     drive_name: str | None = None
@@ -336,7 +337,7 @@ def _full(
                         meta,
                         collection=collection,
                         resolver=resolver,
-                        handling=handling,
+                        floor=floor,
                         profile=profile,
                         drive_name=drive_name,
                     )
@@ -366,7 +367,7 @@ def _incremental(
     drive_id: str | None,
     scope: str,
     token: str,
-    handling: Mapping[str, Any],
+    floor: HandlingFloor,
     profile: str | None,
 ) -> tuple[dict[str, Any], str | None]:
     drive_name: str | None = None
@@ -403,7 +404,7 @@ def _incremental(
                         meta,
                         collection=collection,
                         resolver=resolver,
-                        handling=handling,
+                        floor=floor,
                         profile=profile,
                         drive_name=drive_name,
                     )

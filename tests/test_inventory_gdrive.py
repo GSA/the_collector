@@ -13,10 +13,11 @@ from collector.bucket import CollectorBucket
 from collector.connectors.gdrive import DriveClient, DriveError, drive_revision
 from collector.constants import INVENTORY_CURSOR_PREFIX
 from collector.cursors import CursorStore
+from collector.handling import HandlingFloor
 from collector.inventory import InventoryError, get_item, list_items
 from collector.inventory_scan import scan_gdrive, validate_gdrive_request
 
-HANDLING = {"cui": False, "markings": [], "source_scope": "internal"}
+HANDLING = HandlingFloor("internal", False, ())
 MD5 = "d41d8cd98f00b204e9800998ecf8427e"
 
 
@@ -67,7 +68,7 @@ class GdriveScanTests(unittest.TestCase):
         self.api.files["rootid"] = meta("rootid", "My Drive", mimeType=FOLDER)
 
     def scan(self, **kw: Any) -> list[dict[str, Any]]:
-        params: dict[str, Any] = {"collections": ["my-drive"], "handling": HANDLING, "profile": "alpha"}
+        params: dict[str, Any] = {"collections": ["my-drive"], "floor": HANDLING, "profile": "alpha"}
         params.update(kw)
         return scan_gdrive(self.bucket, self.client, **params)
 
@@ -91,7 +92,7 @@ class GdriveScanTests(unittest.TestCase):
         self.assertEqual(self.item("file-2")["revision"], "v7")  # native file: version, no export claim
         self.assertTrue(self.item("file-3")["trashed"])
         self.assertEqual(self.item("sc-1")["shortcut_target"], "file-1")
-        self.assertEqual(self.item("file-1")["handling"], HANDLING)
+        self.assertEqual(self.item("file-1")["handling"], HANDLING.to_dict())
         self.assertNotIn("shared-1", {i["item_id"] for i in list_items(self.bucket, include_cui=True)["items"]})
         self.assertTrue({m for m, _ in self.api.calls} == {"GET"})
 

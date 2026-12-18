@@ -11,7 +11,7 @@ from typing import Any
 from collector.bucket import BucketError, CollectorBucket, RenditionInput, StoredReceipt, validate_receipt
 from collector.constants import CONNECTORS, RENDITION_ROLES
 from collector.export import export_cohort_inbox, export_librarian_drop
-from collector.handling import detect_handling
+from collector.handling import HandlingFloor, detect_handling
 from collector.versions import (
     VersionError,
     gdrive_binary_upstream_version,
@@ -197,8 +197,7 @@ class NewConnectorReceiptTests(unittest.TestCase):
             handling=detect_handling(
                 b"%PDF-1.4 synthetic",
                 mime="application/pdf",
-                explicit_cui=True,
-                explicit_markings=["CUI//SP-PRVCY"],
+                floor=HandlingFloor("restricted", True, ("CUI//SP-PRVCY",)),
             )
         )
         self.assertTrue(second.created)
