@@ -6,7 +6,14 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from collector.bucket import CollectorBucket, utc_now_iso
-from collector.connectors.gdrive import DriveClient, DriveError, drive_revision, is_folder, is_shortcut
+from collector.connectors.gdrive import (
+    DriveClient,
+    DriveError,
+    PathResolver,
+    drive_revision,
+    is_folder,
+    is_shortcut,
+)
 from collector.constants import (
     DEFAULT_OVERLAP_SECONDS,
     GDRIVE_COLLECTION_DRIVE,
@@ -20,52 +27,8 @@ from collector.drive_scope import validate_drive_scope
 from collector.handling import HandlingFloor
 from collector.inventory import InventoryError, InventoryStore, ScanSession, make_item
 
-MAX_PATH_DEPTH = 64
 _LOST_STATUSES = {403, 404}
 _STALE_TOKEN_STATUSES = {400, 410}
-
-
-class PathResolver:
-    """Resolve a file's folder path from parent IDs, caching folders seen in listings and API lookups."""
-
-    def __init__(self, client: DriveClient, *, roots: Mapping[str, str] | None = None) -> None:
-        self._client = client
-        self._roots = dict(roots or {})
-        self._folders: dict[str, dict[str, Any] | None] = {}
-
-    def remember(self, meta: Mapping[str, Any]) -> None:
-        if is_folder(meta):
-            self._folders[str(meta["id"])] = dict(meta)
-
-    def _lookup(self, folder_id: str) -> dict[str, Any] | None:
-        if folder_id not in self._folders:
-            try:
-                self._folders[folder_id] = self._client.get_file(folder_id)
-            except DriveError as exc:
-                if exc.status not in _LOST_STATUSES:
-                    raise
-                self._folders[folder_id] = None
-        return self._folders[folder_id]
-
-    def resolve(self, parents: Sequence[str]) -> tuple[str | None, bool]:
-        """Return (folder path, complete). The path excludes the My Drive root and names shared drives by ID."""
-        if not parents:
-            return None, False
-        names: list[str] = []
-        current = parents[0]
-        for _ in range(MAX_PATH_DEPTH):
-            if current in self._roots:
-                names.append(self._roots[current])
-                return "/".join(reversed(names)), True
-            meta = self._lookup(current)
-            if meta is None:
-                return ("/".join(reversed(names)) or None), False
-            grand = meta.get("parents") or []
-            if not grand:  # My Drive root
-                return "/".join(reversed(names)), True
-            names.append(str(meta.get("name") or current))
-            current = grand[0]
-        return "/".join(reversed(names)), False
 
 
 def _owner(meta: Mapping[str, Any]) -> str | None:

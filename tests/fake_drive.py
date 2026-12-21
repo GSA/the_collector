@@ -42,6 +42,7 @@ class FakeDrive:
         self.exports: dict[tuple[str, str], bytes] = {}
         self.export_denied: set[str] = set()
         self.media_hook: Any = None
+        self.changes_failures: list[int] = []  # HTTP statuses returned by successive /changes calls, then success
 
     # -- mutation helpers (simulate upstream activity) --
     def put(self, m: dict[str, Any]) -> None:
@@ -146,6 +147,8 @@ class FakeDrive:
         return json.dumps(out).encode()
 
     def _changes(self, qs: dict[str, str]) -> bytes:
+        if self.changes_failures:
+            return self._http(self.changes_failures.pop(0), "transient")
         token = qs["pageToken"]
         if token in self.bad_tokens:
             return self._http(410, "token expired")

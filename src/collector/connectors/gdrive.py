@@ -7,8 +7,9 @@ calls `download` (`alt=media`) and `export` (native Docs, Sheets and Slides). Re
 
 from __future__ import annotations
 
+import time
 import urllib.parse
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 
 from collector.config import ConfigError
@@ -16,7 +17,9 @@ from collector.connectors import ConnectorError, HttpOpener, http_get_bytes, htt
 from collector.constants import (
     GDRIVE_API_BASE,
     GDRIVE_FOLDER_MIME,
+    GDRIVE_MAX_BACKOFF_SECONDS,
     GDRIVE_NATIVE_MIME_PREFIX,
+    GDRIVE_RETRY_STATUSES,
     GDRIVE_SHORTCUT_MIME,
 )
 from collector.versions import VersionError, gdrive_binary_upstream_version
@@ -42,10 +45,27 @@ class DriveClient:
         token_provider: Callable[[], str],
         api_base: str = GDRIVE_API_BASE,
         opener: HttpOpener | None = None,
+        retries: int = 0,
+        sleeper: Callable[[float], None] = time.sleep,
     ) -> None:
         self._token_provider = token_provider
         self.api_base = api_base.rstrip("/")
         self._opener = opener
+        self._retries = max(0, retries)
+        self._sleep = sleeper
+        self.api_calls = 0  # every HTTP attempt, retries included
+
+    def _attempt[T](self, call: Callable[[], T]) -> T:
+        """Run one GET; with `retries` set, rate limits (429) and 5xx responses back off and retry."""
+        for attempt in range(self._retries + 1):
+            self.api_calls += 1
+            try:
+                return call()
+            except DriveError as exc:
+                if exc.status not in GDRIVE_RETRY_STATUSES or attempt >= self._retries:
+                    raise
+                self._sleep(float(min(2**attempt, GDRIVE_MAX_BACKOFF_SECONDS)))
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def _auth(self, accept: str) -> dict[str, str]:
         """Request headers; a token-provider failure becomes a `DriveError` so reports carry it."""
@@ -56,25 +76,29 @@ class DriveClient:
         return {"Authorization": f"Bearer {token}", "Accept": accept}
 
     def _get(self, path: str, params: Mapping[str, Any]) -> Any:
-        return http_get_json(
-            f"{self.api_base}/{path.lstrip('/')}",
-            params=params,
-            headers=self._auth("application/json"),
-            opener=self._opener,
-            timeout=60,
-            error_cls=DriveError,
-            non_json_message=f"Non-JSON response from Drive {path}",
+        return self._attempt(
+            lambda: http_get_json(
+                f"{self.api_base}/{path.lstrip('/')}",
+                params=params,
+                headers=self._auth("application/json"),
+                opener=self._opener,
+                timeout=60,
+                error_cls=DriveError,
+                non_json_message=f"Non-JSON response from Drive {path}",
+            )
         )
 
     def _get_bytes(self, path: str, params: Mapping[str, Any]) -> bytes:
         clean = {k: v for k, v in params.items() if v is not None}
         url = f"{self.api_base}/{path.lstrip('/')}?{urllib.parse.urlencode(clean)}"
-        return http_get_bytes(
-            url,
-            headers=self._auth("*/*"),
-            opener=self._opener,
-            timeout=300,
-            error_cls=DriveError,
+        return self._attempt(
+            lambda: http_get_bytes(
+                url,
+                headers=self._auth("*/*"),
+                opener=self._opener,
+                timeout=300,
+                error_cls=DriveError,
+            )
         )
 
     def _pages(self, path: str, params: dict[str, Any]) -> Iterator[dict[str, Any]]:
@@ -206,3 +230,60 @@ def is_folder(meta: Mapping[str, Any]) -> bool:
 
 def is_shortcut(meta: Mapping[str, Any]) -> bool:
     return meta.get("mimeType") == GDRIVE_SHORTCUT_MIME
+
+
+MAX_PATH_DEPTH = 64
+_LOST_STATUSES = {403, 404}
+
+
+class PathResolver:
+    """Resolve a file's folder path from parent IDs, caching folders seen in listings and API lookups."""
+
+    def __init__(self, client: DriveClient, *, roots: Mapping[str, str] | None = None) -> None:
+        self._client = client
+        self._roots = dict(roots or {})
+        self._folders: dict[str, dict[str, Any] | None] = {}
+
+    def remember(self, meta: Mapping[str, Any]) -> None:
+        if is_folder(meta):
+            self._folders[str(meta["id"])] = dict(meta)
+
+    def _lookup(self, folder_id: str) -> dict[str, Any] | None:
+        if folder_id not in self._folders:
+            try:
+                self._folders[folder_id] = self._client.get_file(folder_id)
+            except DriveError as exc:
+                if exc.status not in _LOST_STATUSES:
+                    raise
+                self._folders[folder_id] = None
+        return self._folders[folder_id]
+
+    def _climb(self, parents: Sequence[str]) -> tuple[str | None, bool, str | None]:
+        """Return (folder path, complete, root ID reached). The path excludes the My Drive root."""
+        if not parents:
+            return None, False, None
+        names: list[str] = []
+        current = parents[0]
+        for _ in range(MAX_PATH_DEPTH):
+            if current in self._roots:
+                names.append(self._roots[current])
+                return "/".join(reversed(names)), True, current
+            meta = self._lookup(current)
+            if meta is None:
+                return ("/".join(reversed(names)) or None), False, None
+            grand = meta.get("parents") or []
+            if not grand:  # My Drive root
+                return "/".join(reversed(names)), True, None
+            names.append(str(meta.get("name") or current))
+            current = grand[0]
+        return "/".join(reversed(names)), False, None
+
+    def resolve(self, parents: Sequence[str]) -> tuple[str | None, bool]:
+        """Return (folder path, complete). The path excludes the My Drive root and names shared drives by ID."""
+        path, complete, _root = self._climb(parents)
+        return path, complete
+
+    def find_root(self, parents: Sequence[str]) -> tuple[str, str] | None:
+        """Return (root ID, folder path) when the parents lead into one of this resolver's roots, else `None`."""
+        path, _complete, root = self._climb(parents)
+        return (root, path or "") if root is not None else None
