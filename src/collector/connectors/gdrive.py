@@ -27,7 +27,7 @@ from collector.versions import VersionError, gdrive_binary_upstream_version
 FILE_FIELDS = (
     "id,name,mimeType,size,modifiedTime,trashed,parents,driveId,webViewLink,ownedByMe,"
     "owners(displayName,emailAddress),shortcutDetails(targetId,targetMimeType),"
-    "headRevisionId,md5Checksum,version"
+    "headRevisionId,md5Checksum,version,sharedWithMeTime"
 )
 MAX_PAGE_SIZE = 1000
 

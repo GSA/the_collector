@@ -66,7 +66,15 @@
         "collect_roots": [
           "1SyntheticFolderId",
           "0ASyntheticDriveA1"
-        ]
+        ],
+        "shared_with_me": {
+          "organizers": [
+            {
+              "id": "organizer-a",
+              "email": "organizer.a@example.test"
+            }
+          ]
+        }
       }
     },
     "service-desk": {

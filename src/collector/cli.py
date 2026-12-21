@@ -1343,7 +1343,7 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
         _sync_email_domain(args, ctx, profile, summary)
     _sync_atlassian_domains(args, ctx, profile, requested, summary)
 
-    if "gdrive" in requested and profile.gdrive_collect_roots:
+    if "gdrive" in requested and (profile.gdrive_collect_roots or profile.gdrive_shared_with_me):
         drive_client = _build_gdrive_client(args.gdrive_config, args.rclone_remote)
         summary["gdrive"].append(
             collect_gdrive(
@@ -1353,6 +1353,7 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
                 allowed_roots=_gdrive_allowed_roots(profile),
                 floor=floor,
                 limit=args.limit,
+                shared_with_me=profile.gdrive_shared_with_me,
             )
         )
     if "servicenow" in requested and profile.servicenow_allow_tables:
@@ -1658,6 +1659,7 @@ def _run_gdrive_domain(args: argparse.Namespace, active_profile: ProfileConfig |
         "allowed_roots": _gdrive_allowed_roots(active_profile),
         "floor": ctx.floor,
         "limit": args.limit,
+        "shared_with_me": active_profile.gdrive_shared_with_me if active_profile is not None else None,
     }
     client = _build_gdrive_client(args.gdrive_config, args.rclone_remote)
     if args.changes:
