@@ -28,6 +28,9 @@ among them). My Drive folders share one feed; each shared drive has its own feed
   Files already retained are recognised by their upstream version and cost no download and no new receipt, so a
   fallback leaves no gap and no duplicate.
 - The cursor is a `collector.cursors/v1` page token per feed (`page_token`, with the resolved roots in `metadata`).
+- A folder moved or renamed into an approved root is walked, because its files report no change of their own. A change
+  to an approved root itself (moved into a shared drive, renamed) resolves that root again and gives it a fresh
+  listing and token on its current feed. A folder tree deeper than 64 levels is reported as an error, never skipped.
 - Trashed, removed and access-revoked files are ignored: Drive hides them, and a change feed cannot prove absence. A
   full listing still reports `unobserved` files as `gdrive collect` does. Shortcuts are reported as skipped.
 

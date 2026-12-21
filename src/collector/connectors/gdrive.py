@@ -239,9 +239,12 @@ _LOST_STATUSES = {403, 404}
 class PathResolver:
     """Resolve a file's folder path from parent IDs, caching folders seen in listings and API lookups."""
 
-    def __init__(self, client: DriveClient, *, roots: Mapping[str, str] | None = None) -> None:
+    def __init__(
+        self, client: DriveClient, *, roots: Mapping[str, str] | None = None, max_depth: int = MAX_PATH_DEPTH
+    ) -> None:
         self._client = client
         self._roots = dict(roots or {})
+        self._max_depth = max_depth
         self._folders: dict[str, dict[str, Any] | None] = {}
 
     def remember(self, meta: Mapping[str, Any]) -> None:
@@ -258,32 +261,37 @@ class PathResolver:
                 self._folders[folder_id] = None
         return self._folders[folder_id]
 
-    def _climb(self, parents: Sequence[str]) -> tuple[str | None, bool, str | None]:
-        """Return (folder path, complete, root ID reached). The path excludes the My Drive root."""
+    def _climb(self, parents: Sequence[str]) -> tuple[str | None, bool, str | None, bool]:
+        """Return (folder path, complete, root ID reached, depth exhausted). The path excludes the My Drive root."""
         if not parents:
-            return None, False, None
+            return None, False, None, False
         names: list[str] = []
         current = parents[0]
-        for _ in range(MAX_PATH_DEPTH):
+        for _ in range(self._max_depth):
             if current in self._roots:
                 names.append(self._roots[current])
-                return "/".join(reversed(names)), True, current
+                return "/".join(reversed(names)), True, current, False
             meta = self._lookup(current)
             if meta is None:
-                return ("/".join(reversed(names)) or None), False, None
+                return ("/".join(reversed(names)) or None), False, None, False
             grand = meta.get("parents") or []
             if not grand:  # My Drive root
-                return "/".join(reversed(names)), True, None
+                return "/".join(reversed(names)), True, None, False
             names.append(str(meta.get("name") or current))
             current = grand[0]
-        return "/".join(reversed(names)), False, None
+        return "/".join(reversed(names)), False, None, True
 
     def resolve(self, parents: Sequence[str]) -> tuple[str | None, bool]:
         """Return (folder path, complete). The path excludes the My Drive root and names shared drives by ID."""
-        path, complete, _root = self._climb(parents)
+        path, complete, _root, _exhausted = self._climb(parents)
         return path, complete
 
     def find_root(self, parents: Sequence[str]) -> tuple[str, str] | None:
-        """Return (root ID, folder path) when the parents lead into one of this resolver's roots, else `None`."""
-        path, _complete, root = self._climb(parents)
+        """Return (root ID, folder path) when the parents lead into one of this resolver's roots, else `None`.
+
+        Raises `DriveError` when the ancestry is deeper than the limit: that is unresolved, not out of scope.
+        """
+        path, _complete, root, exhausted = self._climb(parents)
+        if exhausted:
+            raise DriveError(f"folder ancestry deeper than {self._max_depth} levels; scope cannot be decided")
         return (root, path or "") if root is not None else None

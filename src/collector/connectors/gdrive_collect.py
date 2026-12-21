@@ -449,8 +449,27 @@ def _known_roots(store: CursorStore, profile: str) -> dict[str, tuple[str | None
     return known
 
 
+def _release_roots(store: CursorStore, profile: str, keep_key: str, root_map: Mapping[str, str]) -> None:
+    """Drop roots from every other feed cursor, so a root that moved to another feed has one owner."""
+    for cursor in store.load().values():
+        stale = set(cursor.metadata.get("roots") or {}) & set(root_map)
+        ours = cursor.profile == profile and cursor.connector == GDRIVE_CONNECTOR and cursor.scope_key != keep_key
+        if not ours or not stale:
+            continue
+        roots = {r: n for r, n in cursor.metadata["roots"].items() if r not in stale}
+        store.save_cursor(ScopeCursor.from_dict({**cursor.to_dict(), "metadata": {**cursor.metadata, "roots": roots}}))
+
+
 class _StaleToken(Exception):
     """The saved changes token is expired or invalid; the feed needs a full listing."""
+
+
+class _RootsChanged(Exception):
+    """A change touched an approved root itself (moved, renamed, re-homed); resolve its feed and name again."""
+
+    def __init__(self, roots: set[str]) -> None:
+        super().__init__(", ".join(sorted(roots)))
+        self.roots = roots
 
 
 def _poll_feed(
@@ -460,6 +479,7 @@ def _poll_feed(
     roots: Mapping[str, str],
     seen: dict[str, set[str]],
     counts: dict[str, int],
+    resolved: set[str],
 ) -> str | None:
     """Collect the files a feed reports under `roots`; return the token to resume from, or None on a feed error."""
     try:
@@ -472,7 +492,11 @@ def _poll_feed(
     counts["changes_seen"] = len(changes)
     latest = {str(c.get("fileId") or ""): c for c in changes}  # the last change of a file is the current state
     latest.pop("", None)
-    resolver = PathResolver(state.client, roots=roots)
+    drive_changes = {str(c.get("driveId")) for c in latest.values() if c.get("changeType") == "drive"}
+    touched_roots = {root for root in roots if root not in resolved and (root in latest or root in drive_changes)}
+    if touched_roots:
+        raise _RootsChanged(touched_roots)
+    resolver = PathResolver(state.client, roots=roots, max_depth=GDRIVE_MAX_FOLDER_DEPTH + 1)
     for change in latest.values():
         if isinstance(change.get("file"), dict):
             resolver.remember(change["file"])  # folders first, so path lookups need no API call
@@ -481,23 +505,26 @@ def _poll_feed(
         if change.get("changeType") == "drive" or change.get("removed") or not meta or meta.get("trashed"):
             counts["ignored"] += 1  # removed, trashed or access lost: Drive hides these, never "deleted"
             continue
-        if is_folder(meta):
-            counts["ignored"] += 1
-            continue
         try:
             found = resolver.find_root([str(p) for p in meta.get("parents") or []])
         except DriveError as exc:
-            state.errors.append(f"{meta['id']}: path lookup failed: {exc}")
+            state.errors.append(f"{meta['id']}: {exc}")
             continue
         if found is None:
             counts["out_of_scope"] += 1
             continue
         root, path = found
-        if is_shortcut(meta):
+        name = str(meta.get("name") or meta["id"])
+        if is_folder(meta):
+            # A folder moved or renamed into scope brings descendants whose own metadata did not change.
+            state.walk(str(meta["id"]), f"{path}/{name}", root)
+        elif is_shortcut(meta):
             state.skip(meta, "shortcut")
-            continue
-        seen.setdefault(root, set()).add(str(meta["id"]))
-        state.collect_file(meta, path=path, root=root)
+        else:
+            state.seen_by_root.setdefault(root, set()).add(str(meta["id"]))
+            state.collect_file(meta, path=path, root=root)
+    for root in roots:
+        seen.setdefault(root, set()).update(state.seen_by_root.get(root, set()))
     return next_token
 
 
@@ -519,27 +546,80 @@ def collect_gdrive_changes(
     one `changes.list` call per feed. A feed without a usable token (first run, expired or invalid token, a changed
     root set, or `full_rescan`) gets one full listing of its roots; its start token is read before the listing so
     changes made meanwhile are replayed, and replays of unchanged files cost no download and write no receipt. A
-    token is saved only after every change of its feed was collected.
+    token is saved only after every change of its feed was collected. A moved or renamed folder is walked, and a
+    change to an approved root itself resolves that root again (it may now belong to another feed).
     """
     root_ids = validate_collect_roots(roots, allowed=allowed_roots)
     bucket.initialize()
     store = cursor_store or CursorStore(bucket)
     state = _Collector(bucket, client, floor=floor, limit=limit)
     calls_before = client.api_calls
-    known = _known_roots(store, profile)
-    feeds: dict[str | None, dict[str, str]] = {}
-    for root in root_ids:
-        try:
-            drive_id, name = known[root] if root in known else _swap(_resolve_root(client, root))
-        except DriveError as exc:
-            state.errors.append(f"root {root}: {exc}")
-            continue
-        feeds.setdefault(drive_id, {})[root] = name
-
     full_seen: dict[str, set[str]] = {}
     incremental_seen: dict[str, set[str]] = {}
     feed_reports: list[dict[str, Any]] = []
+    done: set[tuple[str | None, tuple[str, ...]]] = set()
+    resolved: set[str] = set()  # roots looked up through the API this run (not taken from a saved cursor)
+    refresh: set[str] = set()
+    feeds: dict[str | None, dict[str, str]] = {}
+    for _ in range(len(root_ids) + 1):
+        known = {} if full_rescan else _known_roots(store, profile)
+        feeds = {}
+        for root in root_ids:
+            try:
+                if root in known and root not in refresh:
+                    drive_id, name = known[root]
+                else:
+                    drive_id, name = _swap(_resolve_root(client, root))
+                    resolved.add(root)
+            except DriveError as exc:
+                state.errors.append(f"root {root}: {exc}")
+                continue
+            feeds.setdefault(drive_id, {})[root] = name
+        try:
+            options = (profile, full_rescan, resolved)
+            _run_feeds(state, store, client, feeds, options, done, feed_reports, full_seen, incremental_seen)
+            break
+        except _RootsChanged as exc:
+            refresh |= exc.roots
+    complete = not state.errors and not state.truncated
+    # Additions first: a file that moved between roots must not be reported as unobserved by the other root's listing.
+    if incremental_seen:
+        _reconcile(bucket, incremental_seen, complete=False)  # a change feed proves no absence
+    unobserved = _reconcile(bucket, full_seen, complete=complete) if full_seen else []
+    return {
+        "roots": [{"root": r, "name": n} for m in feeds.values() for r, n in m.items()],
+        "created_receipts": state.created,
+        "unchanged_receipts": state.unchanged,
+        "skipped": state.skipped,
+        "errors": state.errors,
+        "unobserved": unobserved,
+        "truncated": state.truncated,
+        "scan_completeness": "complete" if complete else "partial",
+        "changes": {
+            "feeds": feed_reports,
+            "seen": sum(f["changes_seen"] for f in feed_reports),
+            "collected": len(state.created),
+            "out_of_scope": sum(f["out_of_scope"] for f in feed_reports),
+            "api_calls": client.api_calls - calls_before,
+        },
+    }
+
+
+def _run_feeds(
+    state: _Collector,
+    store: CursorStore,
+    client: DriveClient,
+    feeds: Mapping[str | None, Mapping[str, str]],
+    options: tuple[str, bool, set[str]],
+    done: set[tuple[str | None, tuple[str, ...]]],
+    feed_reports: list[dict[str, Any]],
+    full_seen: dict[str, set[str]],
+    incremental_seen: dict[str, set[str]],
+) -> None:
+    profile, full_rescan, resolved = options
     for drive_id, root_map in feeds.items():
+        if (drive_id, tuple(sorted(root_map))) in done:
+            continue
         key = _feed_key(drive_id)
         prior = store.get_cursor(GDRIVE_CONNECTOR, key, profile=profile)
         counts = {"changes_seen": 0, "out_of_scope": 0, "ignored": 0}
@@ -547,11 +627,11 @@ def collect_gdrive_changes(
         resume: str | None = None
         mode, reason = "full", "full-rescan" if full_rescan else "no-token"
         if prior is not None and prior.page_token and not full_rescan:
-            if prior.metadata.get("roots") != root_map:
+            if prior.metadata.get("roots") != dict(root_map):
                 reason = "roots-changed"
             else:
                 try:
-                    resume = _poll_feed(state, drive_id, prior.page_token, root_map, incremental_seen, counts)
+                    resume = _poll_feed(state, drive_id, prior.page_token, root_map, incremental_seen, counts, resolved)
                     mode, reason = "incremental", "token"
                 except _StaleToken:
                     reason = "stale-token"
@@ -582,6 +662,8 @@ def collect_gdrive_changes(
                 ),
                 updated_at=run_ts,
             )
+            _release_roots(store, profile, key, root_map)
+        done.add((drive_id, tuple(sorted(root_map))))
         feed_reports.append(
             {
                 "feed": drive_id or "user",
@@ -596,27 +678,6 @@ def collect_gdrive_changes(
                 "cursor_saved": saved,
             }
         )
-    complete = not state.errors and not state.truncated
-    unobserved = _reconcile(bucket, full_seen, complete=complete) if full_seen else []
-    if incremental_seen:
-        _reconcile(bucket, incremental_seen, complete=False)  # additions only: a change feed proves no absence
-    return {
-        "roots": [{"root": r, "name": n} for m in feeds.values() for r, n in m.items()],
-        "created_receipts": state.created,
-        "unchanged_receipts": state.unchanged,
-        "skipped": state.skipped,
-        "errors": state.errors,
-        "unobserved": unobserved,
-        "truncated": state.truncated,
-        "scan_completeness": "complete" if complete else "partial",
-        "changes": {
-            "feeds": feed_reports,
-            "seen": sum(f["changes_seen"] for f in feed_reports),
-            "collected": len(state.created),
-            "out_of_scope": sum(f["out_of_scope"] for f in feed_reports),
-            "api_calls": client.api_calls - calls_before,
-        },
-    }
 
 
 def _swap(resolved: tuple[str, str | None]) -> tuple[str | None, str]:

@@ -39,6 +39,37 @@ class ChangesBase(CollectBase):
 
 
 class ChangesFeedTests(ChangesBase):
+    def test_populated_folder_moved_into_a_root_is_collected_without_child_changes(self) -> None:
+        self.api.put(meta("away-f", "Moved Folder", mimeType=FOLDER, parents=["other-f"]))
+        self.add_pdf("kid-1", "inside.pdf", "away-f")
+        self.poll()
+        self.api.put(meta("away-f", "Moved Folder", mimeType=FOLDER, parents=["sub-f"]))  # only the folder changes
+        report = self.poll()
+        self.assertEqual(len(report["created_receipts"]), 1)
+        self.assertEqual(self.receipt("kid-1")["metadata"]["path"], "Projects/Alpha Plans/Moved Folder")
+
+    def test_root_that_moves_into_a_shared_drive_follows_its_new_feed(self) -> None:
+        self.poll()
+        self.api.drives["0Adrive1"] = "Shared Plans"
+        self.api.put(meta("proj-f", "Projects", mimeType=FOLDER, parents=["0Adrive1"], driveId="0Adrive1"))
+        self.api.log.append({"changeType": "file", "fileId": "proj-f", "removed": True})  # what My Drive sees
+        report = self.poll()
+        self.assertEqual([(f["feed"], f["mode"]) for f in report["changes"]["feeds"]], [("0Adrive1", "full")])
+        self.api.put(meta("late-1", "later.pdf", parents=["proj-f"], driveId="0Adrive1", size="3", headRevisionId="r"))
+        self.api.contents["late-1"] = b"abc"
+        later = self.poll()
+        self.assertEqual(later["changes"]["feeds"][0]["mode"], "incremental")
+        self.assertEqual(len(later["created_receipts"]), 1)
+
+    def test_ancestry_deeper_than_the_limit_is_an_error_not_out_of_scope(self) -> None:
+        from collector.connectors.gdrive import DriveError, PathResolver
+
+        resolver = PathResolver(self.client, roots={"proj-f": "Projects"}, max_depth=1)
+        self.api.put(meta("deep-f", "Deep", mimeType=FOLDER, parents=["sub-f"]))
+        with self.assertRaises(DriveError):
+            resolver.find_root(["deep-f"])
+        self.assertEqual(resolver.find_root(["proj-f"]), ("proj-f", "Projects"))
+
     def test_new_file_under_an_approved_root_is_collected_with_a_receipt(self) -> None:
         first = self.poll()
         self.assertEqual(first["changes"]["feeds"][0]["mode"], "full")
