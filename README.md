@@ -446,6 +446,7 @@ stronger than the profile floor. Details: the architecture document, "Structured
 - Evidence batch schema: [`schemas/collector-batch-v1.schema.json`](schemas/collector-batch-v1.schema.json)
 - Adopting a legacy publisher checkpoint for docbank: [`docs/docbank-legacy-adoption.md`](docs/docbank-legacy-adoption.md)
 - Policy holds for docbank publishing: [`docs/docbank-policy-holds.md`](docs/docbank-policy-holds.md)
+- Polling Google Drive changes: [`docs/gdrive-changes.md`](docs/gdrive-changes.md)
 - Publishing original artifact bytes to a docbank vault: [`docs/docbank-primary-mode.md`](docs/docbank-primary-mode.md)
 - Publishing to a docbank vault: [`docs/docbank-publish.md`](docs/docbank-publish.md)
 - Replaying every retained revision to a docbank vault: [`docs/docbank-history.md`](docs/docbank-history.md)

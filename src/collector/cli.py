@@ -47,7 +47,7 @@ from collector.connectors.email import (
     save_mail_setup,
 )
 from collector.connectors.gdrive import DriveClient, DriveError
-from collector.connectors.gdrive_collect import collect_gdrive
+from collector.connectors.gdrive_collect import collect_gdrive, collect_gdrive_changes
 from collector.connectors.servicenow import ServiceNowClient, ServiceNowError, record_to_markdown
 from collector.constants import (
     APP_VERSION,
@@ -65,6 +65,7 @@ from collector.constants import (
     ENV_PROFILE,
     GDRIVE_COLLECTIONS,
     GDRIVE_DEFAULT_COLLECT_LIMIT,
+    GDRIVE_MAX_RETRIES,
     INVENTORY_DEFAULT_LIMIT,
     INVENTORY_PLATFORMS,
     INVENTORY_STATES,
@@ -453,7 +454,7 @@ def _build_gdrive_client(config_file: str | None, rclone_remote_override: str | 
             "or COLLECTOR_GDRIVE_BEARER_TOKEN (gdrive.env, mode 0600)."
         ),
     )
-    return DriveClient(token_provider=token_fn)
+    return DriveClient(token_provider=token_fn, retries=GDRIVE_MAX_RETRIES)
 
 
 def _gdrive_allowed_roots(profile: ProfileConfig | None) -> list[str] | None:
@@ -824,6 +825,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     g_collect.add_argument("--gdrive-config", help="Optional path to gdrive.env (mode 0600)")
     g_collect.add_argument("--rclone-remote", help="Override the rclone read-only OAuth remote for Drive")
+    g_collect.add_argument(
+        "--changes",
+        action="store_true",
+        help="Poll the Drive changes feed and collect only changes under the approved roots "
+        "(first run, expired token or --full-rescan: one full listing)",
+    )
+    g_collect.add_argument(
+        "--full-rescan", action="store_true", help="With --changes, list every approved root instead of the feed"
+    )
+    g_collect.add_argument(*_CURSOR_STATE_FLAG[:1], **_CURSOR_STATE_FLAG[1])
 
     # --- email ---
     p_email = sub.add_parser("email", help="Read-only Gmail web app and .eml file connector", parents=[_P_PROFILE])
@@ -1640,16 +1651,26 @@ def _run_dropbox_domain(args: argparse.Namespace, active_profile: ProfileConfig 
     return 0
 
 
-def _run_gdrive_domain(args: argparse.Namespace, active_profile: ProfileConfig | None, _cursor_profile: str) -> int:
-    ctx = _collect_context(args, active_profile, cursors=False)
-    report = collect_gdrive(
-        ctx.bucket,
-        _build_gdrive_client(args.gdrive_config, args.rclone_remote),
-        roots=args.roots,
-        allowed_roots=_gdrive_allowed_roots(active_profile),
-        floor=ctx.floor,
-        limit=args.limit,
-    )
+def _run_gdrive_domain(args: argparse.Namespace, active_profile: ProfileConfig | None, cursor_profile: str) -> int:
+    ctx = _collect_context(args, active_profile, cursors=args.changes)
+    common: dict[str, Any] = {
+        "roots": args.roots,
+        "allowed_roots": _gdrive_allowed_roots(active_profile),
+        "floor": ctx.floor,
+        "limit": args.limit,
+    }
+    client = _build_gdrive_client(args.gdrive_config, args.rclone_remote)
+    if args.changes:
+        report = collect_gdrive_changes(
+            ctx.bucket,
+            client,
+            profile=cursor_profile,
+            cursor_store=ctx.cursor_store,
+            full_rescan=args.full_rescan,
+            **common,
+        )
+    else:
+        report = collect_gdrive(ctx.bucket, client, **common)
     _print_json(report)
     return 0 if report["scan_completeness"] == "complete" else 1
 

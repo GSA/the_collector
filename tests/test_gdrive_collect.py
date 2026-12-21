@@ -416,6 +416,27 @@ class CollectCliTests(CollectBase):
         self.call([*base, "sync", "--connector", "gdrive", "--max", "1"], expect=1)  # truncated by the limit
         self.call([*base, "sync", "--connector", "gdrive"])
 
+    def test_cli_polls_the_changes_feed_and_reports_counts(self) -> None:
+        bucket = str(self.root / "bucket")
+        first = self.call(["gdrive", "collect", "--changes", "--bucket", bucket, "--folder", "proj-f"])
+        self.assertEqual(first["changes"]["feeds"][0]["mode"], "full")
+        self.api.put(meta("n1", "fresh.pdf", parents=["proj-f"], size="3", headRevisionId="r1"))
+        self.api.contents["n1"] = b"abc"
+        idle = self.call(["gdrive", "collect", "--changes", "--bucket", bucket, "--folder", "proj-f"])
+        self.assertEqual(len(idle["created_receipts"]), 1)
+        self.assertEqual(idle["changes"]["seen"], 1)
+
+    def test_cli_exits_nonzero_when_a_change_cannot_be_collected(self) -> None:
+        base = self.profile(["proj-f"])
+        self.call([*base, "gdrive", "collect", "--changes"])
+        self.api.put(meta("n1", "fresh.pdf", parents=["proj-f"], size="3", headRevisionId="r1"))
+        self.api.contents["n1"] = b"abc"
+        self.api.denied.add("n1")
+        report = self.call([*base, "gdrive", "collect", "--changes"], expect=1)
+        self.assertEqual(report["scan_completeness"], "partial")
+        self.api.denied.clear()
+        self.assertEqual(len(self.call([*base, "gdrive", "collect", "--changes"])["created_receipts"]), 1)
+
     def test_no_write_flags_exist(self) -> None:
         text = __import__("collector.cli", fromlist=["build_parser"]).build_parser().format_help()
         self.assertNotIn("--token", text)
