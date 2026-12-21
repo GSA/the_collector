@@ -6,7 +6,7 @@ import json
 import unittest
 from typing import Any
 
-from fake_drive import DOC, meta
+from fake_drive import DOC, SHORTCUT, meta
 from test_gdrive_changes import ChangesBase
 from test_gdrive_collect import HANDLING
 
@@ -187,6 +187,32 @@ class SharedChangesTests(SharedBase):
         self.poll(shared_with_me=self.sel)
         found = self.receipt("tr-in")["metadata"]
         self.assertEqual((found["organizer"], found["meeting_role"]), ("org-a", "transcript"))
+
+    def test_revised_meet_file_inside_an_approved_root_keeps_its_folder_provenance(self) -> None:
+        self.poll(shared_with_me=self.sel)
+        self.put_shared("tr-in", "2026/01/02 09:00 EST - Transcript", parents=["sub-f"])
+        self.poll(shared_with_me=self.sel)
+        found = self.receipt("tr-in")["metadata"]
+        self.assertEqual((found["collect_root"], found["path"]), ("proj-f", "Projects/Alpha Plans"))
+        self.assertEqual((found["organizer"], found["meeting_role"]), ("org-a", "transcript"))
+
+    def test_recordings_and_shortcuts_are_never_collected(self) -> None:
+        self.put_shared("rec-1", "2026/01/02 09:00 EST - Recording", mimeType="video/mp4", size="9")
+        self.put_shared("rec-2", "2026/01/02 09:00 EST - Notes by Gemini", mimeType="video/mp4", size="9")
+        self.put_shared("gn-1", "2026/01/02 09:00 EST - Notes by Gemini")
+        self.api.put(
+            meta(
+                "sc-gn",
+                "2026/01/02 09:00 EST - Notes by Gemini",
+                mimeType=SHORTCUT,
+                parents=["proj-f"],
+                shortcutDetails={"targetId": "gn-1", "targetMimeType": DOC},
+            )
+        )
+        report = self.poll(shared_with_me=self.sel)
+        self.assertEqual(self.collected_ids(), {"file-1", "doc-1", "sheet-1", "gn-1"})
+        self.assertIn("sc-gn", {s["file_id"] for s in report["skipped"]})
+        self.assertEqual(self.receipt("gn-1")["metadata"]["organizer"], "org-a")
 
 
 class ProfileTests(unittest.TestCase):

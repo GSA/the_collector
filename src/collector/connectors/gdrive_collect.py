@@ -566,14 +566,15 @@ def _poll_feed(
         if change.get("changeType") == "drive" or change.get("removed") or not meta or meta.get("trashed"):
             counts["ignored"] += 1  # removed, trashed or access lost: Drive hides these, never "deleted"
             continue
-        if drive_id is None and state.collect_shared(meta):
-            continue  # a Meet file an allowlisted organizer shared with us
         try:
-            found = resolver.find_root([str(p) for p in meta.get("parents") or []])
+            # An approved folder keeps its real root and path; with no roots there is nothing to look up.
+            found = resolver.find_root([str(p) for p in meta.get("parents") or []]) if roots else None
         except DriveError as exc:
             state.errors.append(f"{meta['id']}: {exc}")
             continue
         if found is None:
+            if drive_id is None and state.collect_shared(meta):
+                continue  # a Meet file an allowlisted organizer shared with us, outside every approved root
             counts["out_of_scope"] += 1
             continue
         root, path = found

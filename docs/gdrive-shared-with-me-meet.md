@@ -26,6 +26,11 @@ A file is collected only when all of these hold; any other file is ignored, so a
 - it is a native Google Doc whose name ends in ` - Transcript` or ` - Notes by Gemini`;
 - it has exactly one owner, and that owner's email (case-insensitive) is a listed organizer.
 
+Recordings (for example `mp4`) and shortcuts are out of scope. A Gemini-notes Doc holds the Summary, Details and
+Transcript in one document, so the Doc is the whole record. The selector reads the Docs themselves from
+shared-with-me; it does not follow the shortcuts in a `Google Meet` folder, which would cost one metadata call per
+shortcut and would miss later edits of the target (an edit changes the target, not the shortcut).
+
 The receipt is an ordinary `collector.receipt/v1` for the `gdrive` connector, keyed on the Drive file ID, with the
 same `.docx` artifact and plain-text rendition as any Google Doc. Its `metadata` adds `organizer` (the profile ID,
 never an email or display name), `meeting_role` (`transcript` or `gemini-notes`), and, outside an approved folder root, `path` and `collect_root` set to
