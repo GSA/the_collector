@@ -179,7 +179,6 @@ class _Collector:
         if chosen is None:
             return False
         self.shared_selected += 1
-        self.annotations[str(meta["id"])] = {"organizer": chosen.organizer, "meeting_role": chosen.role}
         self.seen_by_root.setdefault(GDRIVE_SHARED_WITH_ME_ROOT, set()).add(str(meta["id"]))
         self.collect_file(meta, path=GDRIVE_SHARED_WITH_ME_ROOT, root=GDRIVE_SHARED_WITH_ME_ROOT)
         return True
@@ -201,6 +200,9 @@ class _Collector:
     def collect_file(self, meta: Mapping[str, Any], *, path: str, root: str) -> None:
         file_id = str(meta["id"])
         mime = str(meta.get("mimeType") or "")
+        chosen = self.selector.classify(meta)  # a Meet file under an approved folder is annotated on first sight
+        if chosen is not None:
+            self.annotations[file_id] = {"organizer": chosen.organizer, "meeting_role": chosen.role}
         try:
             if mime.startswith(GDRIVE_NATIVE_MIME_PREFIX):
                 self._collect_native(meta, mime, path=path, root=root)

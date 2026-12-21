@@ -182,6 +182,12 @@ class SharedChangesTests(SharedBase):
         )
         self.assertNotIn("stranger-1", self.collected_ids())
 
+    def test_meet_file_inside_an_approved_root_still_carries_the_organizer(self) -> None:
+        self.put_shared("tr-in", "2026/01/02 09:00 EST - Transcript", parents=["proj-f"])
+        self.poll(shared_with_me=self.sel)
+        found = self.receipt("tr-in")["metadata"]
+        self.assertEqual((found["organizer"], found["meeting_role"]), ("org-a", "transcript"))
+
 
 class ProfileTests(unittest.TestCase):
     def parse(self, gdrive: dict[str, Any]) -> Any:

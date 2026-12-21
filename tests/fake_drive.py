@@ -133,6 +133,8 @@ class FakeDrive:
                 email = q.split("' in owners")[0].rsplit("'", 1)[1]
                 if email not in [o["emailAddress"] for o in m.get("owners") or []]:
                     return False
+            if "name contains" in q:  # Drive matches word prefixes, so a bare word is not a suffix match
+                raise AssertionError("shared-with-me listings must not filter by name server-side")
             if "mimeType = '" in q and m.get("mimeType") != q.split("mimeType = '")[1].split("'")[0]:
                 return False
             return not m.get("ownedByMe", True) and not (m.get("trashed") and "trashed = false" in q)

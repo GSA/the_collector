@@ -28,7 +28,7 @@ A file is collected only when all of these hold; any other file is ignored, so a
 
 The receipt is an ordinary `collector.receipt/v1` for the `gdrive` connector, keyed on the Drive file ID, with the
 same `.docx` artifact and plain-text rendition as any Google Doc. Its `metadata` adds `organizer` (the profile ID,
-never an email or display name), `meeting_role` (`transcript` or `gemini-notes`), and `path`/`collect_root` set to
+never an email or display name), `meeting_role` (`transcript` or `gemini-notes`), and, outside an approved folder root, `path` and `collect_root` set to
 `shared-with-me`. `collector profiles show` prints organizer IDs only.
 
 ## How it fits the poll

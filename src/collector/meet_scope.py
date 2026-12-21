@@ -79,13 +79,13 @@ class SharedWithMeSelector:
         return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
     def list_queries(self) -> list[str]:
-        """One bounded `files.list` query per organizer; `classify` still decides every result."""
+        """One bounded `files.list` query per organizer. Drive's `name contains` is a word-prefix match, so the
+        suffix is checked locally by `classify`, which decides every result."""
         suffix = " and ".join(
             [
                 "sharedWithMe = true",
                 "trashed = false",
                 f"mimeType = '{GDRIVE_MEET_DOC_MIME}'",
-                "(name contains 'Transcript' or name contains 'Notes by Gemini')",
             ]
         )
         return [f"{suffix} and '{email}' in owners" for _id, email in self.organizers]
