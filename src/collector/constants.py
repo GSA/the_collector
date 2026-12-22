@@ -76,6 +76,13 @@ GDRIVE_TEXT_EXPORTS = frozenset(
     {"application/vnd.google-apps.document", "application/vnd.google-apps.presentation"}
 )
 GDRIVE_TEXT_EXPORT_MIME = "text/plain"
+# Meet transcripts and Gemini notes that other people organize (profile `gdrive.shared_with_me`).
+GDRIVE_MEET_DOC_MIME = "application/vnd.google-apps.document"
+GDRIVE_MEET_NAME_RE = re.compile(r" - (Transcript|Notes by Gemini)$", re.IGNORECASE)
+GDRIVE_MEET_ROLES = {"transcript": "transcript", "notes by gemini": "gemini-notes"}
+GDRIVE_ORGANIZER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+GDRIVE_ORGANIZER_EMAIL_RE = re.compile(r"^[^@\s'\"\\]+@[^@\s'\"\\]+\.[^@\s'\"\\]+$")
+GDRIVE_SHARED_WITH_ME_ROOT = "shared-with-me"
 GDRIVE_DEFAULT_COLLECT_LIMIT = 500
 GDRIVE_MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
 GDRIVE_MAX_FOLDER_DEPTH = 64

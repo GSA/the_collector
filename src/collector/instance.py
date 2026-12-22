@@ -48,6 +48,7 @@ from collector.constants import (
 )
 from collector.drive_scope import normalize_drive_ids, validate_drive_scope
 from collector.handling import HandlingFloor
+from collector.meet_scope import OrganizerError, SharedWithMeSelector, parse_shared_with_me
 from collector.orderby import mask_quoted_literals, split_order_by
 from collector.servicenow_scope import ServiceNowError, validate_cmdb_classes, validate_encoded_query
 
@@ -120,6 +121,7 @@ class ProfileConfig:
     servicenow_queries: tuple[tuple[str, str], ...] = ()
     servicenow_include_drafts: bool = False
     gdrive_collect_roots: tuple[str, ...] = ()
+    gdrive_shared_with_me: SharedWithMeSelector = SharedWithMeSelector(())
     servicenow_cmdb_classes: tuple[str, ...] = ()
 
     def servicenow_query(self, table: str) -> str | None:
@@ -165,6 +167,7 @@ class ProfileConfig:
                 "collections": list(self.gdrive_collections),
                 "allow_drives": list(self.gdrive_allow_drives),
                 "collect_roots": list(self.gdrive_collect_roots),
+                "shared_with_me": {"organizers": list(self.gdrive_shared_with_me.ids)},  # IDs only, never emails
             },
             "servicenow": {
                 "allow_tables": list(self.servicenow_allow_tables),
@@ -609,7 +612,7 @@ def _parse_dropbox_section(root: Path, raw_name: str, spec: Mapping[str, Any]) -
 
 def _parse_gdrive_section(
     raw_name: str, spec: Mapping[str, Any]
-) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], SharedWithMeSelector]:
     raw_gdrive = _section(spec, "gdrive", raw_name)
     prefix = f"Profile {raw_name!r} gdrive"
     raw_collections = raw_gdrive.get("collections", [])
@@ -632,7 +635,11 @@ def _parse_gdrive_section(
     if not isinstance(raw_drives, list):
         raise error("drive", raw_drives)
     collections, drives = validate_drive_scope(raw_collections, raw_drives, allow_drives=None, error=error)
-    return tuple(collections), tuple(drives), tuple(normalize_drive_ids(raw_roots, roots_error))
+    try:
+        selector = parse_shared_with_me(raw_gdrive.get("shared_with_me"))
+    except OrganizerError as exc:
+        raise ConfigError(f"{prefix}.shared_with_me: {exc}") from exc
+    return tuple(collections), tuple(drives), tuple(normalize_drive_ids(raw_roots, roots_error)), selector
 
 
 def _parse_servicenow_section(
@@ -760,7 +767,7 @@ def _parse_single_profile(
     conf_spaces, scoped_cqls = _parse_confluence_section(raw_name, spec)
     email_queries, eml_paths = _parse_email_section(root, raw_name, spec)
     dropbox_paths, dropbox_system = _parse_dropbox_section(root, raw_name, spec)
-    gdrive_collections, gdrive_drives, gdrive_roots = _parse_gdrive_section(raw_name, spec)
+    gdrive_collections, gdrive_drives, gdrive_roots, gdrive_shared = _parse_gdrive_section(raw_name, spec)
     snow_tables, snow_queries, snow_drafts, snow_classes = _parse_servicenow_section(raw_name, spec)
     consumers = _parse_consumers_section(root, raw_name, spec, outbox_dir, enforce_private=enforce_private)
 
@@ -788,6 +795,7 @@ def _parse_single_profile(
         servicenow_queries=snow_queries,
         servicenow_include_drafts=snow_drafts,
         gdrive_collect_roots=gdrive_roots,
+        gdrive_shared_with_me=gdrive_shared,
         servicenow_cmdb_classes=snow_classes,
     )
 

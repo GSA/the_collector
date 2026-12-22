@@ -28,12 +28,14 @@ from collector.constants import (
     GDRIVE_NATIVE_MIME_PREFIX,
     GDRIVE_OBSERVED_FILENAME,
     GDRIVE_OBSERVED_SCHEMA,
+    GDRIVE_SHARED_WITH_ME_ROOT,
     GDRIVE_STALE_TOKEN_STATUSES,
     GDRIVE_TEXT_EXPORT_MIME,
     GDRIVE_TEXT_EXPORTS,
 )
 from collector.cursors import CursorStore, ScopeCursor, build_scope_key, preflight_upstream_version
 from collector.handling import HandlingFloor, detect_handling, guess_mime, sanitize_filename
+from collector.meet_scope import SharedWithMeSelector
 from collector.versions import VersionError, gdrive_binary_upstream_version, gdrive_native_upstream_version
 
 _LOST_STATUSES = {403, 404}
@@ -60,6 +62,16 @@ def validate_collect_roots(roots: Iterable[str], *, allowed: Sequence[str] | Non
             "No Drive root requested; use --folder or --drive-id, or list profile gdrive.collect_roots"
         )
     return cleaned
+
+
+def _approved_roots(
+    roots: Iterable[str], allowed: Sequence[str] | None, selector: SharedWithMeSelector | None
+) -> list[str]:
+    """Approved roots; a profile with only a shared-with-me selector legitimately has none."""
+    requested = [r for r in roots if r.strip()]
+    if selector and not requested and not allowed:
+        return []
+    return validate_collect_roots(requested, allowed=allowed)
 
 
 def _filename(name: str, mime: str, *, native_ext: str | None = None) -> str:
@@ -114,11 +126,15 @@ class _Collector:
         *,
         floor: HandlingFloor,
         limit: int,
+        selector: SharedWithMeSelector | None = None,
     ) -> None:
         self.bucket = bucket
         self.client = client
         self.floor = floor
         self.limit = limit
+        self.selector = selector or SharedWithMeSelector(())
+        self.shared_selected = 0
+        self.annotations: dict[str, dict[str, str]] = {}  # file ID -> organizer ID and meeting role
         self.created: list[str] = []
         self.unchanged: list[str] = []
         self.skipped: list[dict[str, str]] = []
@@ -155,11 +171,38 @@ class _Collector:
     def skip(self, meta: Mapping[str, Any], reason: str) -> None:
         self.skipped.append({"file_id": str(meta["id"]), "name": str(meta.get("name") or ""), "reason": reason})
 
+    # -- shared-with-me (Meet files other people organize) -----------------------
+
+    def collect_shared(self, meta: Mapping[str, Any]) -> bool:
+        """Collect a file when the organizer allowlist selects it; return whether it did. Never selects by default."""
+        chosen = self.selector.classify(meta)
+        if chosen is None:
+            return False
+        self.shared_selected += 1
+        self.seen_by_root.setdefault(GDRIVE_SHARED_WITH_ME_ROOT, set()).add(str(meta["id"]))
+        self.collect_file(meta, path=GDRIVE_SHARED_WITH_ME_ROOT, root=GDRIVE_SHARED_WITH_ME_ROOT)
+        return True
+
+    def list_shared(self) -> int:
+        """One bounded `files.list` per organizer; returns how many files the allowlist selected."""
+        self.seen_by_root.setdefault(GDRIVE_SHARED_WITH_ME_ROOT, set())
+        before = self.shared_selected
+        for query in self.selector.list_queries():
+            try:
+                for meta in self.client.list_files(query=query, corpora="user"):
+                    self.collect_shared(meta)
+            except DriveError as exc:
+                self.errors.append(f"shared-with-me listing failed: {exc}")
+        return self.shared_selected - before
+
     # -- one file ----------------------------------------------------------------
 
     def collect_file(self, meta: Mapping[str, Any], *, path: str, root: str) -> None:
         file_id = str(meta["id"])
         mime = str(meta.get("mimeType") or "")
+        chosen = self.selector.classify(meta)  # a Meet file under an approved folder is annotated on first sight
+        if chosen is not None:
+            self.annotations[file_id] = {"organizer": chosen.organizer, "meeting_role": chosen.role}
         try:
             if mime.startswith(GDRIVE_NATIVE_MIME_PREFIX):
                 self._collect_native(meta, mime, path=path, root=root)
@@ -210,6 +253,7 @@ class _Collector:
         )
         if errors:
             metadata["errors"] = errors
+        metadata.update(self.annotations.get(str(meta["id"]), {}))
         stored = self.bucket.record(
             connector=GDRIVE_CONNECTOR,
             origin_kind="declared-remote",
@@ -329,11 +373,16 @@ def collect_gdrive(
     allowed_roots: Sequence[str] | None = None,
     floor: HandlingFloor,
     limit: int = GDRIVE_DEFAULT_COLLECT_LIMIT,
+    shared_with_me: SharedWithMeSelector | None = None,
 ) -> dict[str, Any]:
-    """Collect every non-trashed file under each root folder or shared drive into the bucket."""
-    root_ids = validate_collect_roots(roots, allowed=allowed_roots)
+    """Collect every non-trashed file under each root folder or shared drive into the bucket.
+
+    With `shared_with_me`, also collect the Meet transcripts and Gemini notes that the allowlisted organizers
+    shared with the caller (see `collector.meet_scope`); nothing else in shared-with-me is read.
+    """
+    root_ids = _approved_roots(roots, allowed_roots, shared_with_me)
     bucket.initialize()
-    state = _Collector(bucket, client, floor=floor, limit=limit)
+    state = _Collector(bucket, client, floor=floor, limit=limit, selector=shared_with_me)
     reports: list[dict[str, Any]] = []
     for root in root_ids:
         try:
@@ -344,10 +393,12 @@ def collect_gdrive(
         state.seen_by_root.setdefault(root, set())
         state.walk(root, name, root)
         reports.append({"root": root, "name": name})
+    shared = state.list_shared() if state.selector else None
     complete = not state.errors and not state.truncated
     unobserved = _reconcile(bucket, state.seen_by_root, complete=complete)
     return {
         "roots": reports,
+        **({"shared_with_me": {"selected": shared}} if shared is not None else {}),
         "created_receipts": state.created,
         "unchanged_receipts": state.unchanged,
         "skipped": state.skipped,
@@ -472,6 +523,16 @@ class _RootsChanged(Exception):
         self.roots = roots
 
 
+def _shared_roots(state: _Collector, drive_id: str | None) -> tuple[str, ...]:
+    """The synthetic shared-with-me root, tracked only on the user feed and only with an organizer allowlist."""
+    return (GDRIVE_SHARED_WITH_ME_ROOT,) if state.selector and drive_id is None else ()
+
+
+def _scope_stamp(state: _Collector, drive_id: str | None) -> str | None:
+    """Fingerprint of the organizer allowlist saved in the user-feed cursor; a change relists shared-with-me."""
+    return state.selector.fingerprint() if _shared_roots(state, drive_id) else None
+
+
 def _poll_feed(
     state: _Collector,
     drive_id: str | None,
@@ -506,11 +567,14 @@ def _poll_feed(
             counts["ignored"] += 1  # removed, trashed or access lost: Drive hides these, never "deleted"
             continue
         try:
-            found = resolver.find_root([str(p) for p in meta.get("parents") or []])
+            # An approved folder keeps its real root and path; with no roots there is nothing to look up.
+            found = resolver.find_root([str(p) for p in meta.get("parents") or []]) if roots else None
         except DriveError as exc:
             state.errors.append(f"{meta['id']}: {exc}")
             continue
         if found is None:
+            if drive_id is None and state.collect_shared(meta):
+                continue  # a Meet file an allowlisted organizer shared with us, outside every approved root
             counts["out_of_scope"] += 1
             continue
         root, path = found
@@ -523,7 +587,7 @@ def _poll_feed(
         else:
             state.seen_by_root.setdefault(root, set()).add(str(meta["id"]))
             state.collect_file(meta, path=path, root=root)
-    for root in roots:
+    for root in (*roots, *_shared_roots(state, drive_id)):
         seen.setdefault(root, set()).update(state.seen_by_root.get(root, set()))
     return next_token
 
@@ -539,6 +603,7 @@ def collect_gdrive_changes(
     profile: str = "default",
     cursor_store: CursorStore | None = None,
     full_rescan: bool = False,
+    shared_with_me: SharedWithMeSelector | None = None,
 ) -> dict[str, Any]:
     """Collect only what the Drive changes feed reports under the approved roots.
 
@@ -548,11 +613,15 @@ def collect_gdrive_changes(
     changes made meanwhile are replayed, and replays of unchanged files cost no download and write no receipt. A
     token is saved only after every change of its feed was collected. A moved or renamed folder is walked, and a
     change to an approved root itself resolves that root again (it may now belong to another feed).
+
+    With `shared_with_me`, the same user-feed poll also selects the Meet transcripts and Gemini notes that the
+    allowlisted organizers shared with the caller, at no extra call. Its fallback listing is one bounded
+    `files.list` per organizer, and a changed allowlist triggers it.
     """
-    root_ids = validate_collect_roots(roots, allowed=allowed_roots)
+    root_ids = _approved_roots(roots, allowed_roots, shared_with_me)
     bucket.initialize()
     store = cursor_store or CursorStore(bucket)
-    state = _Collector(bucket, client, floor=floor, limit=limit)
+    state = _Collector(bucket, client, floor=floor, limit=limit, selector=shared_with_me)
     calls_before = client.api_calls
     full_seen: dict[str, set[str]] = {}
     incremental_seen: dict[str, set[str]] = {}
@@ -575,6 +644,8 @@ def collect_gdrive_changes(
                 state.errors.append(f"root {root}: {exc}")
                 continue
             feeds.setdefault(drive_id, {})[root] = name
+        if state.selector:
+            feeds.setdefault(None, {})
         try:
             options = (profile, full_rescan, resolved)
             _run_feeds(state, store, client, feeds, options, done, feed_reports, full_seen, incremental_seen)
@@ -588,6 +659,7 @@ def collect_gdrive_changes(
     unobserved = _reconcile(bucket, full_seen, complete=complete) if full_seen else []
     return {
         "roots": [{"root": r, "name": n} for m in feeds.values() for r, n in m.items()],
+        **({"shared_with_me": {"selected": state.shared_selected}} if state.selector else {}),
         "created_receipts": state.created,
         "unchanged_receipts": state.unchanged,
         "skipped": state.skipped,
@@ -629,6 +701,8 @@ def _run_feeds(
         if prior is not None and prior.page_token and not full_rescan:
             if prior.metadata.get("roots") != dict(root_map):
                 reason = "roots-changed"
+            elif prior.metadata.get("organizers") != _scope_stamp(state, drive_id):
+                reason = "organizers-changed"
             else:
                 try:
                     resume = _poll_feed(state, drive_id, prior.page_token, root_map, incremental_seen, counts, resolved)
@@ -645,6 +719,9 @@ def _run_feeds(
                     state.seen_by_root.setdefault(root, set())
                     state.walk(root, name, root)
                     full_seen[root] = state.seen_by_root[root]
+                if _shared_roots(state, drive_id):
+                    state.list_shared()
+                    full_seen[GDRIVE_SHARED_WITH_ME_ROOT] = state.seen_by_root[GDRIVE_SHARED_WITH_ME_ROOT]
         # A token is saved only when every change of this feed was collected.
         saved = bool(resume) and len(state.errors) == before[2] and not state.truncated
         if saved:
@@ -657,7 +734,12 @@ def _run_feeds(
                         "page_token": resume,
                         "last_run_at": run_ts,
                         "status": "ok",
-                        "metadata": {**base.metadata, "drive_id": drive_id, "roots": dict(root_map)},
+                        "metadata": {
+                            **base.metadata,
+                            "drive_id": drive_id,
+                            "roots": dict(root_map),
+                            "organizers": _scope_stamp(state, drive_id),
+                        },
                     }
                 ),
                 updated_at=run_ts,
