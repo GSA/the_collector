@@ -365,22 +365,41 @@ class _Collector:
         if self.omissions.pop(file_id, None) is not None:
             _save_omissions(self.bucket, self.omissions)
 
-    def retry_recorded_omissions(self, approved: Sequence[str]) -> None:
-        """Retry each recorded omission by file ID (one metadata request each), without walking any folder."""
+    def retry_recorded_omissions(self, roots: Mapping[str, str]) -> None:
+        """Retry each recorded omission by file ID (one metadata request each), without walking any folder.
+
+        The file's current ancestry is resolved against the approved `roots` again, so a file that moved out of
+        scope is dropped from the list, never collected. A file Drive no longer finds is dropped too.
+        """
         if not self.retry_omitted:
             return
+        resolver = PathResolver(self.client, roots=roots, max_depth=GDRIVE_MAX_FOLDER_DEPTH + 1)
         for file_id, entry in sorted(self.omissions.items()):
-            if file_id in self.retried or entry.get("root") not in approved:
+            recorded = entry.get("root")
+            shared = recorded == GDRIVE_SHARED_WITH_ME_ROOT and bool(self.selector)
+            if file_id in self.retried or not (recorded in roots or shared):
                 continue
             try:
                 meta = self.client.get_file_meta(file_id)
             except DriveError as exc:
-                self.errors.append(f"{file_id}: retrying an export omission failed: {exc}")
+                if exc.status == 404:
+                    self.forget_omission(file_id)  # Drive hides removed files; nothing is left to collect
+                else:
+                    self.errors.append(f"{file_id}: retrying an export omission failed: {exc}")
                 continue
-            if meta.get("trashed"):
-                self.forget_omission(file_id)  # Drive hides trashed files; nothing is left to collect
+            if meta.get("trashed") or is_folder(meta) or is_shortcut(meta):
+                self.forget_omission(file_id)
                 continue
-            self.collect_file(meta, path=str(entry.get("path") or ""), root=str(entry["root"]))
+            try:
+                found = resolver.find_root([str(p) for p in meta.get("parents") or []])
+            except DriveError as exc:
+                self.errors.append(f"{file_id}: {exc}")
+                continue
+            if found is not None:
+                self.seen_by_root.setdefault(found[0], set()).add(file_id)
+                self.collect_file(meta, path=found[1], root=found[0])
+            elif not (self.selector and self.collect_shared(meta)):
+                self.forget_omission(file_id)  # no longer under an approved root or an allowlisted organizer
 
     def omission_report(self) -> list[dict[str, Any]]:
         return [self.omission_events[k] for k in sorted(self.omission_events) if k in self.omissions]
@@ -512,7 +531,7 @@ def collect_gdrive(
         state.walk(root, name, root)
         reports.append({"root": root, "name": name})
     shared = state.list_shared() if state.selector else None
-    state.retry_recorded_omissions(root_ids)
+    state.retry_recorded_omissions({r["root"]: r["name"] for r in reports})
     complete = not state.errors and not state.truncated
     unobserved = _reconcile(bucket, state.seen_by_root, complete=complete)
     return {
@@ -699,6 +718,7 @@ def _poll_feed(
             if drive_id is None and state.collect_shared(meta):
                 continue  # a Meet file an allowlisted organizer shared with us, outside every approved root
             counts["out_of_scope"] += 1
+            state.forget_omission(str(meta["id"]))  # moved out of every approved root: nothing to collect
             continue
         root, path = found
         name = str(meta.get("name") or meta["id"])
@@ -776,7 +796,7 @@ def collect_gdrive_changes(
             break
         except _RootsChanged as exc:
             refresh |= exc.roots
-    state.retry_recorded_omissions(root_ids)
+    state.retry_recorded_omissions({r: n for m in feeds.values() for r, n in m.items()})
     complete = not state.errors and not state.truncated
     # Additions first: a file that moved between roots must not be reported as unobserved by the other root's listing.
     if incremental_seen:

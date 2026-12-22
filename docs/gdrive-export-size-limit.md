@@ -40,8 +40,8 @@ next run request each oversized version once and record it again.
 
 1. Split or shrink the document in Drive, or accept the omission. A changed version is collected on the next run.
 2. To request an unchanged version again (for example after Drive raised a limit), run
-   `collector gdrive collect --retry-omitted [--changes]`. It re-reads each recorded file by ID, with no folder walk,
+   `collector gdrive collect --retry-omitted [--changes]`. It re-reads each recorded file by ID, with no folder walk, checks it is still under an approved root,
    and collects it if the export now succeeds. A still-too-large file stays recorded.
-3. A trashed or removed file drops out of the list when a change reports it or `--retry-omitted` reads it.
+3. A trashed, removed or moved-out file drops out of the list when a change reports it or `--retry-omitted` reads it.
 
 Drive access stays read-only (`GET` only).

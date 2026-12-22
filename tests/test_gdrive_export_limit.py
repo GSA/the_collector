@@ -168,3 +168,54 @@ class ExportLimitTests(ChangesBase):
 
         args = build_parser().parse_args(["gdrive", "collect", "--bucket", "b", "--retry-omitted"])
         self.assertTrue(args.retry_omitted)
+
+    def test_long_structured_refusal_is_still_recognised(self) -> None:
+        padded = {"error": {"code": 403, "message": "x" * 900, "errors": [{"reason": "exportSizeLimitExceeded"}]}}
+        self.api.export_failures[BIG] = (403, json.dumps(padded, indent=2))
+        self.api.put(meta(BIG, "Huge Minutes", mimeType=DOC, parents=["proj-f"], version="4"))
+        report = self.poll()
+        self.assertEqual(self.omission(report)["file_id"], BIG)
+        self.assertEqual(report["scan_completeness"], "complete")
+
+    def test_retry_drops_a_file_that_moved_out_of_every_approved_root(self) -> None:
+        self.put_big("4")
+        self.poll()
+        self.api.put(meta(BIG, "Huge Minutes", mimeType=DOC, parents=["other-f"], version="4"))
+        self.api.export_denied.clear()
+        self.api.exports[(BIG, DOCX_MIME)] = b"PK-docx-v4"
+        self.api.exports[(BIG, "text/plain")] = b"minutes\n"
+        report = self.poll(retry_omitted=True)
+        self.assertEqual(report["created_receipts"], [])
+        self.assertEqual(report["export_omissions_outstanding"], 0)
+
+    def test_retry_drops_a_removed_file_instead_of_failing(self) -> None:
+        self.put_big("4")
+        self.collect()
+        self.api.remove(BIG)
+        report = self.collect(retry_omitted=True)
+        self.assertEqual(report["scan_completeness"], "complete")
+        self.assertEqual(report["export_omissions_outstanding"], 0)
+
+    def test_retry_keeps_the_omission_on_a_permission_failure(self) -> None:
+        self.put_big("4")
+        self.poll()
+        self.api.denied.add(BIG)
+        report = self.poll(retry_omitted=True)
+        self.assertEqual(report["scan_completeness"], "partial")
+        self.assertEqual(report["export_omissions_outstanding"], 1)
+
+    def test_shared_with_me_omission_is_retried_by_id(self) -> None:
+        from test_gdrive_shared_with_me import HOST, selector, shared
+
+        sel = selector(("org-a", HOST))
+        self.api.put(shared(BIG, "2026/01/02 09:00 EST - Transcript", version="4"))
+        self.api.export_denied.add(BIG)
+        self.assertEqual(self.omission(self.poll(shared_with_me=sel))["file_id"], BIG)
+        self.api.export_denied.clear()
+        self.api.exports[(BIG, DOCX_MIME)] = b"PK-docx-v4"
+        self.api.exports[(BIG, "text/plain")] = b"transcript\n"
+        mark = len(self.api.calls)
+        report = self.poll(shared_with_me=sel, retry_omitted=True)
+        self.assertEqual(len(report["created_receipts"]), 1)
+        self.assertEqual(report["export_omissions_outstanding"], 0)
+        self.assertNotIn("/files", self.new_calls(mark))

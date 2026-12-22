@@ -25,6 +25,10 @@ from collector.handling import HandlingFloor, detect_handling
 HttpOpener = Callable[[urllib.request.Request, int], bytes]
 
 
+# Error-body bytes kept for classification; messages show only the first 400 characters.
+MAX_ERROR_DETAIL_BYTES = 64 * 1024
+
+
 class ConnectorError(RuntimeError):
     """Base connector failure. `status` is the HTTP status when the failure was an HTTP error."""
 
@@ -76,11 +80,11 @@ def http_get_bytes(
         return active_opener(req, timeout)
     except urllib.error.HTTPError as exc:
         try:
-            detail = exc.read().decode("utf-8", errors="replace")[:400]
+            body = exc.read(MAX_ERROR_DETAIL_BYTES).decode("utf-8", errors="replace")
         finally:
             exc.close()
-        message = http_error_hint if http_error_hint is not None else detail
-        raise error_cls(f"HTTP {exc.code} GET {parsed.path}: {message}", status=exc.code, detail=detail) from exc
+        message = http_error_hint if http_error_hint is not None else body[:400]
+        raise error_cls(f"HTTP {exc.code} GET {parsed.path}: {message}", status=exc.code, detail=body) from exc
     except urllib.error.URLError as exc:
         raise error_cls(f"Network error GET {parsed.path}: {exc.reason}") from exc
 
