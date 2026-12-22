@@ -7,6 +7,7 @@ calls `download` (`alt=media`) and `export` (native Docs, Sheets and Slides). Re
 
 from __future__ import annotations
 
+import json
 import time
 import urllib.parse
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -16,6 +17,7 @@ from collector.config import ConfigError
 from collector.connectors import ConnectorError, HttpOpener, http_get_bytes, http_get_json
 from collector.constants import (
     GDRIVE_API_BASE,
+    GDRIVE_EXPORT_TOO_LARGE_REASON,
     GDRIVE_FOLDER_MIME,
     GDRIVE_MAX_BACKOFF_SECONDS,
     GDRIVE_NATIVE_MIME_PREFIX,
@@ -34,6 +36,23 @@ MAX_PAGE_SIZE = 1000
 
 class DriveError(ConnectorError):
     """Raised for Drive API failures. `status` is the HTTP status when the failure was an HTTP error."""
+
+
+class DriveExportTooLarge(DriveError):
+    """Drive refused to export a native file because it exceeds the export size limit (a permanent refusal)."""
+
+
+def _is_export_too_large(exc: DriveError) -> bool:
+    """True only for HTTP 403 whose structured error names `exportSizeLimitExceeded`; anything else is not it."""
+    if exc.status != 403 or not exc.detail:
+        return False
+    try:
+        errors = json.loads(exc.detail)["error"]["errors"]
+    except ValueError, KeyError, TypeError:
+        return False
+    return isinstance(errors, list) and any(
+        isinstance(e, dict) and e.get("reason") == GDRIVE_EXPORT_TOO_LARGE_REASON for e in errors
+    )
 
 
 class DriveClient:
@@ -158,8 +177,16 @@ class DriveClient:
         return self._get_bytes(f"/files/{file_id}", {"alt": "media", "supportsAllDrives": "true"})
 
     def export(self, file_id: str, mime_type: str) -> bytes:
-        """Export a native Google Docs, Sheets or Slides file to an explicit MIME type with a read-only GET."""
-        return self._get_bytes(f"/files/{file_id}/export", {"mimeType": mime_type})
+        """Export a native Google Docs, Sheets or Slides file to an explicit MIME type with a read-only GET.
+
+        Raises `DriveExportTooLarge` for Drive's export size refusal; every other failure stays a `DriveError`.
+        """
+        try:
+            return self._get_bytes(f"/files/{file_id}/export", {"mimeType": mime_type})
+        except DriveError as exc:
+            if _is_export_too_large(exc):
+                raise DriveExportTooLarge(str(exc), status=exc.status, detail=exc.detail) from exc
+            raise
 
     # -- shared drives ----------------------------------------------------------
 

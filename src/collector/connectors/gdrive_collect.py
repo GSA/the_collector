@@ -16,7 +16,14 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from collector.bucket import CollectorBucket, RenditionInput, StoredReceipt, utc_now_iso
-from collector.connectors.gdrive import DriveClient, DriveError, PathResolver, is_folder, is_shortcut
+from collector.connectors.gdrive import (
+    DriveClient,
+    DriveError,
+    DriveExportTooLarge,
+    PathResolver,
+    is_folder,
+    is_shortcut,
+)
 from collector.constants import (
     GDRIVE_CONNECTOR,
     GDRIVE_DEFAULT_COLLECT_LIMIT,
@@ -28,6 +35,8 @@ from collector.constants import (
     GDRIVE_NATIVE_MIME_PREFIX,
     GDRIVE_OBSERVED_FILENAME,
     GDRIVE_OBSERVED_SCHEMA,
+    GDRIVE_OMISSIONS_FILENAME,
+    GDRIVE_OMISSIONS_SCHEMA,
     GDRIVE_SHARED_WITH_ME_ROOT,
     GDRIVE_STALE_TOKEN_STATUSES,
     GDRIVE_TEXT_EXPORT_MIME,
@@ -39,6 +48,7 @@ from collector.meet_scope import SharedWithMeSelector
 from collector.versions import VersionError, gdrive_binary_upstream_version, gdrive_native_upstream_version
 
 _LOST_STATUSES = {403, 404}
+_OMISSION_REASON = "export-size-limit"
 
 
 class DriveCollectError(DriveError):
@@ -118,6 +128,23 @@ def _same_revision(before: Mapping[str, Any], after: Mapping[str, Any]) -> bool:
     return all(before.get(k) == after.get(k) for k in keys)
 
 
+def _load_omissions(bucket: CollectorBucket) -> dict[str, dict[str, Any]]:
+    """Files whose current version Drive refused to export for size: rebuildable private state, no content."""
+    with bucket.lock():
+        raw = bucket.load_observed_state(GDRIVE_OMISSIONS_FILENAME).get("files")
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)}
+
+
+def _save_omissions(bucket: CollectorBucket, omissions: Mapping[str, Mapping[str, Any]]) -> None:
+    with bucket.lock():
+        bucket.save_observed_state(
+            GDRIVE_OMISSIONS_FILENAME,
+            {"schema": GDRIVE_OMISSIONS_SCHEMA, "files": {k: dict(v) for k, v in sorted(omissions.items())}},
+        )
+
+
 class _Collector:
     def __init__(
         self,
@@ -127,6 +154,7 @@ class _Collector:
         floor: HandlingFloor,
         limit: int,
         selector: SharedWithMeSelector | None = None,
+        retry_omitted: bool = False,
     ) -> None:
         self.bucket = bucket
         self.client = client
@@ -143,6 +171,10 @@ class _Collector:
         self.seen_by_root: dict[str, set[str]] = {}
         self.truncated = False
         self.fetches = 0
+        self.retry_omitted = retry_omitted
+        self.retried: set[str] = set()  # files whose recorded omission was retried this run (once each)
+        self.omissions = _load_omissions(bucket)
+        self.omission_events: dict[str, dict[str, Any]] = {}  # omissions met this run, by file ID
 
     # -- traversal ---------------------------------------------------------------
 
@@ -272,8 +304,86 @@ class _Collector:
             scan_completeness="partial" if errors else "complete",
         )
         (self.created if stored.created else self.unchanged).append(stored.receipt["receipt_id"])
+        self.forget_omission(str(meta["id"]))
         if errors:
             self.errors.extend(f"{meta['id']}: {e}" for e in errors)
+
+    # -- export size omissions ---------------------------------------------------
+
+    def _omitted_before(
+        self, file_id: str, version: str | None, *, path: str, root: str, meta: Mapping[str, Any]
+    ) -> bool:
+        """True when this exact version was already refused for size and no retry was requested.
+
+        Such a version is reported again but never requested again, so an idle feed does not repeat a refusal that
+        cannot change. A new version, or `retry_omitted`, requests the export.
+        """
+        entry = self.omissions.get(file_id)
+        if entry is None or entry.get("upstream_version") != version:
+            return False
+        if self.retry_omitted and file_id not in self.retried:
+            self.retried.add(file_id)
+            return False
+        self._report_omission(meta, entry, status="known", path=path)
+        return True
+
+    def _omit(self, meta: Mapping[str, Any], version: str | None, *, path: str, root: str) -> None:
+        file_id = str(meta["id"])
+        previous = self.omissions.get(file_id)
+        same = previous is not None and previous.get("upstream_version") == version
+        entry = {
+            "name": str(meta.get("name") or file_id),
+            "path": path,
+            "root": root,
+            "reason": _OMISSION_REASON,
+            "upstream_version": version,
+            "first_observed_at": previous["first_observed_at"] if same and previous else utc_now_iso(),
+        }
+        self.omissions[file_id] = entry
+        _save_omissions(self.bucket, self.omissions)  # before any cursor can advance past this change
+        self._report_omission(meta, entry, status="known" if same else "new", path=path)
+
+    def _report_omission(self, meta: Mapping[str, Any], entry: Mapping[str, Any], *, status: str, path: str) -> None:
+        file_id = str(meta["id"])
+        event: dict[str, Any] = {
+            "file_id": file_id,
+            "name": entry["name"],
+            "path": path,
+            "reason": entry["reason"],
+            "upstream_version": entry["upstream_version"],
+            "status": status,
+            "first_observed_at": entry["first_observed_at"],
+        }
+        index = self.bucket.get_upstream_index(
+            {"connector": GDRIVE_CONNECTOR, "system": "gdrive", "instance": GDRIVE_INSTANCE, "upstream_id": file_id}
+        )
+        if index and index.get("latest_receipt_id"):
+            event["retained_receipt_id"] = index["latest_receipt_id"]  # earlier bytes and provenance stay as they are
+        self.omission_events[file_id] = event
+
+    def forget_omission(self, file_id: str) -> None:
+        if self.omissions.pop(file_id, None) is not None:
+            _save_omissions(self.bucket, self.omissions)
+
+    def retry_recorded_omissions(self, approved: Sequence[str]) -> None:
+        """Retry each recorded omission by file ID (one metadata request each), without walking any folder."""
+        if not self.retry_omitted:
+            return
+        for file_id, entry in sorted(self.omissions.items()):
+            if file_id in self.retried or entry.get("root") not in approved:
+                continue
+            try:
+                meta = self.client.get_file_meta(file_id)
+            except DriveError as exc:
+                self.errors.append(f"{file_id}: retrying an export omission failed: {exc}")
+                continue
+            if meta.get("trashed"):
+                self.forget_omission(file_id)  # Drive hides trashed files; nothing is left to collect
+                continue
+            self.collect_file(meta, path=str(entry.get("path") or ""), root=str(entry["root"]))
+
+    def omission_report(self) -> list[dict[str, Any]]:
+        return [self.omission_events[k] for k in sorted(self.omission_events) if k in self.omissions]
 
     def _collect_binary(self, meta: Mapping[str, Any], mime: str, *, path: str, root: str) -> None:
         size = meta.get("size")
@@ -322,11 +432,18 @@ class _Collector:
         hit = self._hit(meta, version)
         if hit is not None:
             self.unchanged.append(hit.receipt["receipt_id"])
+            self.forget_omission(str(meta["id"]))
             return
         file_id = str(meta["id"])
+        if self._omitted_before(file_id, version, path=path, root=root, meta=meta):
+            return
         if not self._budget_left():
             return
-        data = self.client.export(file_id, export_mime)
+        try:
+            data = self.client.export(file_id, export_mime)
+        except DriveExportTooLarge:
+            self._omit(meta, version, path=path, root=root)
+            return
         errors: list[str] = []
         renditions: list[RenditionInput] = []
         text = b""
@@ -374,6 +491,7 @@ def collect_gdrive(
     floor: HandlingFloor,
     limit: int = GDRIVE_DEFAULT_COLLECT_LIMIT,
     shared_with_me: SharedWithMeSelector | None = None,
+    retry_omitted: bool = False,
 ) -> dict[str, Any]:
     """Collect every non-trashed file under each root folder or shared drive into the bucket.
 
@@ -382,7 +500,7 @@ def collect_gdrive(
     """
     root_ids = _approved_roots(roots, allowed_roots, shared_with_me)
     bucket.initialize()
-    state = _Collector(bucket, client, floor=floor, limit=limit, selector=shared_with_me)
+    state = _Collector(bucket, client, floor=floor, limit=limit, selector=shared_with_me, retry_omitted=retry_omitted)
     reports: list[dict[str, Any]] = []
     for root in root_ids:
         try:
@@ -394,6 +512,7 @@ def collect_gdrive(
         state.walk(root, name, root)
         reports.append({"root": root, "name": name})
     shared = state.list_shared() if state.selector else None
+    state.retry_recorded_omissions(root_ids)
     complete = not state.errors and not state.truncated
     unobserved = _reconcile(bucket, state.seen_by_root, complete=complete)
     return {
@@ -402,6 +521,8 @@ def collect_gdrive(
         "created_receipts": state.created,
         "unchanged_receipts": state.unchanged,
         "skipped": state.skipped,
+        "export_omissions": state.omission_report(),
+        "export_omissions_outstanding": len(state.omissions),
         "errors": state.errors,
         "unobserved": unobserved,
         "truncated": state.truncated,
@@ -565,6 +686,8 @@ def _poll_feed(
         meta = change.get("file")
         if change.get("changeType") == "drive" or change.get("removed") or not meta or meta.get("trashed"):
             counts["ignored"] += 1  # removed, trashed or access lost: Drive hides these, never "deleted"
+            if meta is None or meta.get("trashed") or change.get("removed"):
+                state.forget_omission(str(change.get("fileId") or ""))
             continue
         try:
             # An approved folder keeps its real root and path; with no roots there is nothing to look up.
@@ -604,6 +727,7 @@ def collect_gdrive_changes(
     cursor_store: CursorStore | None = None,
     full_rescan: bool = False,
     shared_with_me: SharedWithMeSelector | None = None,
+    retry_omitted: bool = False,
 ) -> dict[str, Any]:
     """Collect only what the Drive changes feed reports under the approved roots.
 
@@ -621,7 +745,7 @@ def collect_gdrive_changes(
     root_ids = _approved_roots(roots, allowed_roots, shared_with_me)
     bucket.initialize()
     store = cursor_store or CursorStore(bucket)
-    state = _Collector(bucket, client, floor=floor, limit=limit, selector=shared_with_me)
+    state = _Collector(bucket, client, floor=floor, limit=limit, selector=shared_with_me, retry_omitted=retry_omitted)
     calls_before = client.api_calls
     full_seen: dict[str, set[str]] = {}
     incremental_seen: dict[str, set[str]] = {}
@@ -652,6 +776,7 @@ def collect_gdrive_changes(
             break
         except _RootsChanged as exc:
             refresh |= exc.roots
+    state.retry_recorded_omissions(root_ids)
     complete = not state.errors and not state.truncated
     # Additions first: a file that moved between roots must not be reported as unobserved by the other root's listing.
     if incremental_seen:
@@ -663,6 +788,8 @@ def collect_gdrive_changes(
         "created_receipts": state.created,
         "unchanged_receipts": state.unchanged,
         "skipped": state.skipped,
+        "export_omissions": state.omission_report(),
+        "export_omissions_outstanding": len(state.omissions),
         "errors": state.errors,
         "unobserved": unobserved,
         "truncated": state.truncated,

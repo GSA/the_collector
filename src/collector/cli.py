@@ -834,6 +834,12 @@ def build_parser() -> argparse.ArgumentParser:
     g_collect.add_argument(
         "--full-rescan", action="store_true", help="With --changes, list every approved root instead of the feed"
     )
+    g_collect.add_argument(
+        "--retry-omitted",
+        action="store_true",
+        help="Request again each Google Doc whose current version Drive refused to export for size "
+        "(see `export_omissions` in the report)",
+    )
     g_collect.add_argument(*_CURSOR_STATE_FLAG[:1], **_CURSOR_STATE_FLAG[1])
 
     # --- email ---
@@ -1660,6 +1666,7 @@ def _run_gdrive_domain(args: argparse.Namespace, active_profile: ProfileConfig |
         "floor": ctx.floor,
         "limit": args.limit,
         "shared_with_me": active_profile.gdrive_shared_with_me if active_profile is not None else None,
+        "retry_omitted": args.retry_omitted,
     }
     client = _build_gdrive_client(args.gdrive_config, args.rclone_remote)
     if args.changes:
@@ -1674,6 +1681,12 @@ def _run_gdrive_domain(args: argparse.Namespace, active_profile: ProfileConfig |
     else:
         report = collect_gdrive(ctx.bucket, client, **common)
     _print_json(report)
+    if report["export_omissions_outstanding"]:
+        print(
+            f"warning: {report['export_omissions_outstanding']} Google Doc(s) exceed Drive's export size limit "
+            "and are not collected; see export_omissions (docs/gdrive-export-size-limit.md)",
+            file=sys.stderr,
+        )
     return 0 if report["scan_completeness"] == "complete" else 1
 
 

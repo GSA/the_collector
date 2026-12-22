@@ -91,6 +91,11 @@ GDRIVE_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 GDRIVE_MAX_RETRIES = 4
 GDRIVE_MAX_BACKOFF_SECONDS = 60
 GDRIVE_STALE_TOKEN_STATUSES = frozenset({400, 410})
+# Drive's permanent refusal to export a native file above its export size limit (HTTP 403 `error.errors[].reason`).
+GDRIVE_EXPORT_TOO_LARGE_REASON = "exportSizeLimitExceeded"
+# Operator-visible export omissions: private state, one entry per file, holding no document content.
+GDRIVE_OMISSIONS_FILENAME = "gdrive-export-omissions.json"
+GDRIVE_OMISSIONS_SCHEMA = "collector.gdrive-export-omissions/v1"
 # Rebuildable per-root observation state for collection (never part of receipts).
 GDRIVE_OBSERVED_FILENAME = "gdrive-observed.json"
 GDRIVE_OBSERVED_SCHEMA = "collector.gdrive-observed/v1"

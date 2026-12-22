@@ -28,9 +28,10 @@ HttpOpener = Callable[[urllib.request.Request, int], bytes]
 class ConnectorError(RuntimeError):
     """Base connector failure. `status` is the HTTP status when the failure was an HTTP error."""
 
-    def __init__(self, message: str, *, status: int | None = None) -> None:
+    def __init__(self, message: str, *, status: int | None = None, detail: str | None = None) -> None:
         super().__init__(message)
         self.status = status
+        self.detail = detail  # the start of the HTTP error body, for connectors that classify a refusal
 
 
 @dataclass(frozen=True)
@@ -79,7 +80,7 @@ def http_get_bytes(
         finally:
             exc.close()
         message = http_error_hint if http_error_hint is not None else detail
-        raise error_cls(f"HTTP {exc.code} GET {parsed.path}: {message}", status=exc.code) from exc
+        raise error_cls(f"HTTP {exc.code} GET {parsed.path}: {message}", status=exc.code, detail=detail) from exc
     except urllib.error.URLError as exc:
         raise error_cls(f"Network error GET {parsed.path}: {exc.reason}") from exc
 
