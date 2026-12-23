@@ -145,6 +145,82 @@ def _save_omissions(bucket: CollectorBucket, omissions: Mapping[str, Mapping[str
         )
 
 
+class _OmissionLedger:
+    """Export-size omissions: the persisted entries plus this run's retry bookkeeping and report events.
+
+    The entries are the rebuildable `gdrive-export-omissions.json` state. Every change is saved at once, before any
+    cursor can advance past the change that caused it.
+    """
+
+    def __init__(self, bucket: CollectorBucket, *, retry_requested: bool) -> None:
+        self.bucket = bucket
+        self.entries = _load_omissions(bucket)
+        self.retry_requested = retry_requested
+        self.retried: set[str] = set()  # files whose recorded omission was retried this run (once each)
+        self.events: dict[str, dict[str, Any]] = {}  # omissions met this run, by file ID
+
+    @property
+    def outstanding(self) -> int:
+        return len(self.entries)
+
+    def already_refused(self, meta: Mapping[str, Any], version: str | None, *, path: str) -> bool:
+        """True when this exact version was already refused for size and no retry was requested.
+
+        Such a version is reported again but never requested again, so an idle feed does not repeat a refusal that
+        cannot change. A new version, or a requested retry, requests the export.
+        """
+        file_id = str(meta["id"])
+        entry = self.entries.get(file_id)
+        if entry is None or entry.get("upstream_version") != version:
+            return False
+        if self.retry_requested and file_id not in self.retried:
+            self.retried.add(file_id)
+            return False
+        self._report(meta, entry, status="known", path=path)
+        return True
+
+    def record(self, meta: Mapping[str, Any], version: str | None, *, path: str, root: str) -> None:
+        file_id = str(meta["id"])
+        previous = self.entries.get(file_id)
+        same = previous is not None and previous.get("upstream_version") == version
+        entry = {
+            "name": str(meta.get("name") or file_id),
+            "path": path,
+            "root": root,
+            "reason": _OMISSION_REASON,
+            "upstream_version": version,
+            "first_observed_at": previous["first_observed_at"] if same and previous else utc_now_iso(),
+        }
+        self.entries[file_id] = entry
+        _save_omissions(self.bucket, self.entries)  # before any cursor can advance past this change
+        self._report(meta, entry, status="known" if same else "new", path=path)
+
+    def forget(self, file_id: str) -> None:
+        if self.entries.pop(file_id, None) is not None:
+            _save_omissions(self.bucket, self.entries)
+
+    def report(self) -> list[dict[str, Any]]:
+        return [self.events[k] for k in sorted(self.events) if k in self.entries]
+
+    def _report(self, meta: Mapping[str, Any], entry: Mapping[str, Any], *, status: str, path: str) -> None:
+        file_id = str(meta["id"])
+        event: dict[str, Any] = {
+            "file_id": file_id,
+            "name": entry["name"],
+            "path": path,
+            "reason": entry["reason"],
+            "upstream_version": entry["upstream_version"],
+            "status": status,
+            "first_observed_at": entry["first_observed_at"],
+        }
+        index = self.bucket.get_upstream_index(
+            {"connector": GDRIVE_CONNECTOR, "system": "gdrive", "instance": GDRIVE_INSTANCE, "upstream_id": file_id}
+        )
+        if index and index.get("latest_receipt_id"):
+            event["retained_receipt_id"] = index["latest_receipt_id"]  # earlier bytes and provenance stay as they are
+        self.events[file_id] = event
+
+
 class _Collector:
     def __init__(
         self,
@@ -171,10 +247,7 @@ class _Collector:
         self.seen_by_root: dict[str, set[str]] = {}
         self.truncated = False
         self.fetches = 0
-        self.retry_omitted = retry_omitted
-        self.retried: set[str] = set()  # files whose recorded omission was retried this run (once each)
-        self.omissions = _load_omissions(bucket)
-        self.omission_events: dict[str, dict[str, Any]] = {}  # omissions met this run, by file ID
+        self.omissions = _OmissionLedger(bucket, retry_requested=retry_omitted)
 
     # -- traversal ---------------------------------------------------------------
 
@@ -304,66 +377,11 @@ class _Collector:
             scan_completeness="partial" if errors else "complete",
         )
         (self.created if stored.created else self.unchanged).append(stored.receipt["receipt_id"])
-        self.forget_omission(str(meta["id"]))
+        self.omissions.forget(str(meta["id"]))
         if errors:
             self.errors.extend(f"{meta['id']}: {e}" for e in errors)
 
     # -- export size omissions ---------------------------------------------------
-
-    def _omitted_before(
-        self, file_id: str, version: str | None, *, path: str, root: str, meta: Mapping[str, Any]
-    ) -> bool:
-        """True when this exact version was already refused for size and no retry was requested.
-
-        Such a version is reported again but never requested again, so an idle feed does not repeat a refusal that
-        cannot change. A new version, or `retry_omitted`, requests the export.
-        """
-        entry = self.omissions.get(file_id)
-        if entry is None or entry.get("upstream_version") != version:
-            return False
-        if self.retry_omitted and file_id not in self.retried:
-            self.retried.add(file_id)
-            return False
-        self._report_omission(meta, entry, status="known", path=path)
-        return True
-
-    def _omit(self, meta: Mapping[str, Any], version: str | None, *, path: str, root: str) -> None:
-        file_id = str(meta["id"])
-        previous = self.omissions.get(file_id)
-        same = previous is not None and previous.get("upstream_version") == version
-        entry = {
-            "name": str(meta.get("name") or file_id),
-            "path": path,
-            "root": root,
-            "reason": _OMISSION_REASON,
-            "upstream_version": version,
-            "first_observed_at": previous["first_observed_at"] if same and previous else utc_now_iso(),
-        }
-        self.omissions[file_id] = entry
-        _save_omissions(self.bucket, self.omissions)  # before any cursor can advance past this change
-        self._report_omission(meta, entry, status="known" if same else "new", path=path)
-
-    def _report_omission(self, meta: Mapping[str, Any], entry: Mapping[str, Any], *, status: str, path: str) -> None:
-        file_id = str(meta["id"])
-        event: dict[str, Any] = {
-            "file_id": file_id,
-            "name": entry["name"],
-            "path": path,
-            "reason": entry["reason"],
-            "upstream_version": entry["upstream_version"],
-            "status": status,
-            "first_observed_at": entry["first_observed_at"],
-        }
-        index = self.bucket.get_upstream_index(
-            {"connector": GDRIVE_CONNECTOR, "system": "gdrive", "instance": GDRIVE_INSTANCE, "upstream_id": file_id}
-        )
-        if index and index.get("latest_receipt_id"):
-            event["retained_receipt_id"] = index["latest_receipt_id"]  # earlier bytes and provenance stay as they are
-        self.omission_events[file_id] = event
-
-    def forget_omission(self, file_id: str) -> None:
-        if self.omissions.pop(file_id, None) is not None:
-            _save_omissions(self.bucket, self.omissions)
 
     def retry_recorded_omissions(self, roots: Mapping[str, str]) -> None:
         """Retry each recorded omission by file ID (one metadata request each), without walking any folder.
@@ -371,24 +389,24 @@ class _Collector:
         The file's current ancestry is resolved against the approved `roots` again, so a file that moved out of
         scope is dropped from the list, never collected. A file Drive no longer finds is dropped too.
         """
-        if not self.retry_omitted:
+        if not self.omissions.retry_requested:
             return
         resolver = PathResolver(self.client, roots=roots, max_depth=GDRIVE_MAX_FOLDER_DEPTH + 1)
-        for file_id, entry in sorted(self.omissions.items()):
+        for file_id, entry in sorted(self.omissions.entries.items()):
             recorded = entry.get("root")
             shared = recorded == GDRIVE_SHARED_WITH_ME_ROOT and bool(self.selector)
-            if file_id in self.retried or not (recorded in roots or shared):
+            if file_id in self.omissions.retried or not (recorded in roots or shared):
                 continue
             try:
                 meta = self.client.get_file_meta(file_id)
             except DriveError as exc:
                 if exc.status == 404:
-                    self.forget_omission(file_id)  # Drive hides removed files; nothing is left to collect
+                    self.omissions.forget(file_id)  # Drive hides removed files; nothing is left to collect
                 else:
                     self.errors.append(f"{file_id}: retrying an export omission failed: {exc}")
                 continue
             if meta.get("trashed") or is_folder(meta) or is_shortcut(meta):
-                self.forget_omission(file_id)
+                self.omissions.forget(file_id)
                 continue
             try:
                 found = resolver.find_root([str(p) for p in meta.get("parents") or []])
@@ -399,10 +417,7 @@ class _Collector:
                 self.seen_by_root.setdefault(found[0], set()).add(file_id)
                 self.collect_file(meta, path=found[1], root=found[0])
             elif not (self.selector and self.collect_shared(meta)):
-                self.forget_omission(file_id)  # no longer under an approved root or an allowlisted organizer
-
-    def omission_report(self) -> list[dict[str, Any]]:
-        return [self.omission_events[k] for k in sorted(self.omission_events) if k in self.omissions]
+                self.omissions.forget(file_id)  # no longer under an approved root or an allowlisted organizer
 
     def _collect_binary(self, meta: Mapping[str, Any], mime: str, *, path: str, root: str) -> None:
         size = meta.get("size")
@@ -451,17 +466,17 @@ class _Collector:
         hit = self._hit(meta, version)
         if hit is not None:
             self.unchanged.append(hit.receipt["receipt_id"])
-            self.forget_omission(str(meta["id"]))
+            self.omissions.forget(str(meta["id"]))
             return
         file_id = str(meta["id"])
-        if self._omitted_before(file_id, version, path=path, root=root, meta=meta):
+        if self.omissions.already_refused(meta, version, path=path):
             return
         if not self._budget_left():
             return
         try:
             data = self.client.export(file_id, export_mime)
         except DriveExportTooLarge:
-            self._omit(meta, version, path=path, root=root)
+            self.omissions.record(meta, version, path=path, root=root)
             return
         errors: list[str] = []
         renditions: list[RenditionInput] = []
@@ -537,11 +552,18 @@ def collect_gdrive(
     return {
         "roots": reports,
         **({"shared_with_me": {"selected": shared}} if shared is not None else {}),
+        **_run_outcome(state, unobserved, complete=complete),
+    }
+
+
+def _run_outcome(state: _Collector, unobserved: list[dict[str, str]], *, complete: bool) -> dict[str, Any]:
+    """The report fields both collection modes share, in report order."""
+    return {
         "created_receipts": state.created,
         "unchanged_receipts": state.unchanged,
         "skipped": state.skipped,
-        "export_omissions": state.omission_report(),
-        "export_omissions_outstanding": len(state.omissions),
+        "export_omissions": state.omissions.report(),
+        "export_omissions_outstanding": state.omissions.outstanding,
         "errors": state.errors,
         "unobserved": unobserved,
         "truncated": state.truncated,
@@ -706,7 +728,7 @@ def _poll_feed(
         if change.get("changeType") == "drive" or change.get("removed") or not meta or meta.get("trashed"):
             counts["ignored"] += 1  # removed, trashed or access lost: Drive hides these, never "deleted"
             if meta is None or meta.get("trashed") or change.get("removed"):
-                state.forget_omission(str(change.get("fileId") or ""))
+                state.omissions.forget(str(change.get("fileId") or ""))
             continue
         try:
             # An approved folder keeps its real root and path; with no roots there is nothing to look up.
@@ -718,7 +740,7 @@ def _poll_feed(
             if drive_id is None and state.collect_shared(meta):
                 continue  # a Meet file an allowlisted organizer shared with us, outside every approved root
             counts["out_of_scope"] += 1
-            state.forget_omission(str(meta["id"]))  # moved out of every approved root: nothing to collect
+            state.omissions.forget(str(meta["id"]))  # moved out of every approved root: nothing to collect
             continue
         root, path = found
         name = str(meta.get("name") or meta["id"])
@@ -805,15 +827,7 @@ def collect_gdrive_changes(
     return {
         "roots": [{"root": r, "name": n} for m in feeds.values() for r, n in m.items()],
         **({"shared_with_me": {"selected": state.shared_selected}} if state.selector else {}),
-        "created_receipts": state.created,
-        "unchanged_receipts": state.unchanged,
-        "skipped": state.skipped,
-        "export_omissions": state.omission_report(),
-        "export_omissions_outstanding": len(state.omissions),
-        "errors": state.errors,
-        "unobserved": unobserved,
-        "truncated": state.truncated,
-        "scan_completeness": "complete" if complete else "partial",
+        **_run_outcome(state, unobserved, complete=complete),
         "changes": {
             "feeds": feed_reports,
             "seen": sum(f["changes_seen"] for f in feed_reports),
@@ -835,7 +849,7 @@ def _run_feeds(
     full_seen: dict[str, set[str]],
     incremental_seen: dict[str, set[str]],
 ) -> None:
-    profile, full_rescan, resolved = options
+    profile = options[0]
     for drive_id, root_map in feeds.items():
         if (drive_id, tuple(sorted(root_map))) in done:
             continue
@@ -843,70 +857,131 @@ def _run_feeds(
         prior = store.get_cursor(GDRIVE_CONNECTOR, key, profile=profile)
         counts = {"changes_seen": 0, "out_of_scope": 0, "ignored": 0}
         before = (len(state.created), len(state.unchanged), len(state.errors))
-        resume: str | None = None
-        mode, reason = "full", "full-rescan" if full_rescan else "no-token"
-        if prior is not None and prior.page_token and not full_rescan:
-            if prior.metadata.get("roots") != dict(root_map):
-                reason = "roots-changed"
-            elif prior.metadata.get("organizers") != _scope_stamp(state, drive_id):
-                reason = "organizers-changed"
-            else:
-                try:
-                    resume = _poll_feed(state, drive_id, prior.page_token, root_map, incremental_seen, counts, resolved)
-                    mode, reason = "incremental", "token"
-                except _StaleToken:
-                    reason = "stale-token"
+        resume, mode, reason = _resume_feed(state, drive_id, prior, root_map, options, incremental_seen, counts)
         if mode == "full":
-            try:
-                resume = client.start_page_token(drive_id=drive_id)  # before listing, so later changes are replayed
-            except DriveError as exc:
-                state.errors.append(f"changes token {_feed_scope(drive_id)}: {exc}")
-            else:
-                for root, name in root_map.items():
-                    state.seen_by_root.setdefault(root, set())
-                    state.walk(root, name, root)
-                    full_seen[root] = state.seen_by_root[root]
-                if _shared_roots(state, drive_id):
-                    state.list_shared()
-                    full_seen[GDRIVE_SHARED_WITH_ME_ROOT] = state.seen_by_root[GDRIVE_SHARED_WITH_ME_ROOT]
+            resume = _bootstrap_feed(state, client, drive_id, root_map, full_seen)
         # A token is saved only when every change of this feed was collected.
         saved = bool(resume) and len(state.errors) == before[2] and not state.truncated
         if saved:
-            run_ts = utc_now_iso()
-            base = prior or ScopeCursor(profile=profile, connector=GDRIVE_CONNECTOR, scope_key=key)
-            store.save_cursor(
-                ScopeCursor.from_dict(
-                    {
-                        **base.to_dict(),
-                        "page_token": resume,
-                        "last_run_at": run_ts,
-                        "status": "ok",
-                        "metadata": {
-                            **base.metadata,
-                            "drive_id": drive_id,
-                            "roots": dict(root_map),
-                            "organizers": _scope_stamp(state, drive_id),
-                        },
-                    }
-                ),
-                updated_at=run_ts,
-            )
-            _release_roots(store, profile, key, root_map)
+            _commit_feed(store, state, profile, drive_id, root_map, prior, resume)
         done.add((drive_id, tuple(sorted(root_map))))
-        feed_reports.append(
+        feed_reports.append(_feed_report(state, drive_id, root_map, (mode, reason), counts, before, saved))
+
+
+def _resume_feed(
+    state: _Collector,
+    drive_id: str | None,
+    prior: ScopeCursor | None,
+    root_map: Mapping[str, str],
+    options: tuple[str, bool, set[str]],
+    incremental_seen: dict[str, set[str]],
+    counts: dict[str, int],
+) -> tuple[str | None, str, str]:
+    """Poll a feed from its saved token when that is valid: (token to resume from, mode, reason)."""
+    _profile, full_rescan, resolved = options
+    if full_rescan:
+        return None, "full", "full-rescan"
+    if prior is None or not prior.page_token:
+        return None, "full", "no-token"
+    stale = _full_listing_reason(state, drive_id, prior, root_map)
+    if stale is not None:
+        return None, "full", stale
+    try:
+        resume = _poll_feed(state, drive_id, prior.page_token, root_map, incremental_seen, counts, resolved)
+    except _StaleToken:
+        return None, "full", "stale-token"
+    return resume, "incremental", "token"
+
+
+def _full_listing_reason(
+    state: _Collector, drive_id: str | None, prior: ScopeCursor, root_map: Mapping[str, str]
+) -> str | None:
+    """Why a saved token cannot be resumed (changed roots or organizer allowlist), or None when it can."""
+    if prior.metadata.get("roots") != dict(root_map):
+        return "roots-changed"
+    if prior.metadata.get("organizers") != _scope_stamp(state, drive_id):
+        return "organizers-changed"
+    return None
+
+
+def _bootstrap_feed(
+    state: _Collector,
+    client: DriveClient,
+    drive_id: str | None,
+    root_map: Mapping[str, str],
+    full_seen: dict[str, set[str]],
+) -> str | None:
+    """List every root of a feed once; return the token to resume from, or None when none could be read."""
+    try:
+        resume = client.start_page_token(drive_id=drive_id)  # before listing, so later changes are replayed
+    except DriveError as exc:
+        state.errors.append(f"changes token {_feed_scope(drive_id)}: {exc}")
+        return None
+    for root, name in root_map.items():
+        state.seen_by_root.setdefault(root, set())
+        state.walk(root, name, root)
+        full_seen[root] = state.seen_by_root[root]
+    if _shared_roots(state, drive_id):
+        state.list_shared()
+        full_seen[GDRIVE_SHARED_WITH_ME_ROOT] = state.seen_by_root[GDRIVE_SHARED_WITH_ME_ROOT]
+    return resume
+
+
+def _commit_feed(
+    store: CursorStore,
+    state: _Collector,
+    profile: str,
+    drive_id: str | None,
+    root_map: Mapping[str, str],
+    prior: ScopeCursor | None,
+    resume: str | None,
+) -> None:
+    """Save the feed's token and roots, and release those roots from every other feed."""
+    key = _feed_key(drive_id)
+    run_ts = utc_now_iso()
+    base = prior or ScopeCursor(profile=profile, connector=GDRIVE_CONNECTOR, scope_key=key)
+    store.save_cursor(
+        ScopeCursor.from_dict(
             {
-                "feed": drive_id or "user",
-                "mode": mode,
-                "reason": reason,
-                "roots": sorted(root_map),
-                "changes_seen": counts["changes_seen"],
-                "collected": len(state.created) - before[0],
-                "unchanged": len(state.unchanged) - before[1],
-                "out_of_scope": counts["out_of_scope"],
-                "ignored": counts["ignored"],
-                "cursor_saved": saved,
+                **base.to_dict(),
+                "page_token": resume,
+                "last_run_at": run_ts,
+                "status": "ok",
+                "metadata": {
+                    **base.metadata,
+                    "drive_id": drive_id,
+                    "roots": dict(root_map),
+                    "organizers": _scope_stamp(state, drive_id),
+                },
             }
-        )
+        ),
+        updated_at=run_ts,
+    )
+    _release_roots(store, profile, key, root_map)
+
+
+def _feed_report(
+    state: _Collector,
+    drive_id: str | None,
+    root_map: Mapping[str, str],
+    how: tuple[str, str],
+    counts: Mapping[str, int],
+    before: tuple[int, int, int],
+    saved: bool,
+) -> dict[str, Any]:
+    mode, reason = how
+    return {
+        "feed": drive_id or "user",
+        "mode": mode,
+        "reason": reason,
+        "roots": sorted(root_map),
+        "changes_seen": counts["changes_seen"],
+        "collected": len(state.created) - before[0],
+        "unchanged": len(state.unchanged) - before[1],
+        "out_of_scope": counts["out_of_scope"],
+        "ignored": counts["ignored"],
+        "cursor_saved": saved,
+    }
 
 
 def _swap(resolved: tuple[str, str | None]) -> tuple[str | None, str]:
