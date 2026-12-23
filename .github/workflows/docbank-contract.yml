@@ -1,0 +1,52 @@
+name: Docbank contract
+
+# Runs the contract scenarios against a real docbank built from tests/docbank_pin.json.
+# Normal CI (ci.yml) keeps using the in-process fake vault only.
+on:
+  pull_request:
+    paths:
+      - "src/collector/docbank_*.py"
+      - "src/collector/cli.py"
+      - "src/collector/bucket.py"
+      - "src/collector/changes.py"
+      - "src/collector/export.py"
+      - "tests/docbank_*.py"
+      - "tests/docbank_pin.json"
+      - "tests/fake_docbank.py"
+      - "tests/test_docbank_*.py"
+      - "scripts/build_scratch_docbank.py"
+      - "scripts/run_docbank_contract.py"
+      - ".github/workflows/docbank-contract.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docbank-contract-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - name: Build the pinned docbank
+        run: |
+          set -euo pipefail
+          bin=$(python3 scripts/build_scratch_docbank.py --dest "$RUNNER_TEMP/docbank-pin")
+          test -x "$bin"
+          echo "COLLECTOR_DOCBANK_BIN=$bin" >> "$GITHUB_ENV"
+      - name: Run the pinned-daemon contract suites
+        # Fails on a missing or wrong-pin binary, an empty selection or any skipped test.
+        run: python3 scripts/run_docbank_contract.py

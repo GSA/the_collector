@@ -170,6 +170,28 @@ it), its own `HOME`, vault directory, loopback port and API key, and stops it af
 It never contacts a live instance and changes no timer or real cursor. Receipts are
 synthetic.
 
+### CI lane for the real daemon
+
+`.github/workflows/docbank-contract.yml` runs these suites against the pinned build, separately from `ci.yml`
+(which keeps the in-process vault and skips the real-daemon classes). Triggers: a pull request that touches the
+publisher, client, change feed or export code (`src/collector/docbank_*.py`, `cli.py`, `bucket.py`, `changes.py`,
+`export.py`), the docbank tests and scenarios, the pin, the build or lane scripts or the workflow itself, and manual
+`workflow_dispatch`. It has read-only `contents` permission, a 20-minute limit and no secrets; it builds the pin with
+`scripts/build_scratch_docbank.py` and starts only loopback scratch daemons.
+
+The lane runs `scripts/run_docbank_contract.py`, which executes the pinned-daemon classes only (publish, history,
+legacy adoption, policy holds and the embedded `--primary-mode original` daemon class), prints executed and skipped
+totals per class and the duration, and exits non-zero when the binary is missing or not the pinned commit, a required
+class is absent or selected no tests, any test is skipped, or any test fails. Reproduce it locally:
+
+```bash
+export COLLECTOR_DOCBANK_BIN=$(python3 scripts/build_scratch_docbank.py)   # needs git and Go
+python3 scripts/run_docbank_contract.py
+```
+
+A local `COLLECTOR_DOCBANK_BIN` run of the plain `unittest` commands above keeps working, and skips when it is unset.
+The pin check in `tests/test_docbank_contract_gate.py` runs in every default test run.
+
 `scripts/eval_docbank_ordering.py` prints the ordering outcomes (vault content, writes,
 acknowledgement) for a replay of an older receipt and a reversion, each in its own scratch
 daemon, with `COLLECTOR_DOCBANK_BIN` set the same way.
