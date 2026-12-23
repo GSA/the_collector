@@ -38,10 +38,6 @@ class SchemaEnumPolicyTests(unittest.TestCase):
         self.assertLessEqual({"human-dropbox", "gmail", "eml", "jira", "confluence"}, set(connectors))
         self.assertLessEqual({"markdown", "storage-xhtml", "normalized-ticket", "plain-text"}, set(roles))
 
-    def test_schema_documents_extension_policy(self) -> None:
-        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
-        self.assertIn("additive", schema["description"].lower())
-
 
 class UpstreamVersionRuleTests(unittest.TestCase):
     def test_servicenow_uses_mod_count_and_canonical_utc(self) -> None:

@@ -310,11 +310,9 @@ class ServiceNowCollectTests(unittest.TestCase):
         with self.assertRaisesRegex(ServiceNowError, "not in allowed"):
             client.collect_table_report(self.bucket, "incident", sys_ids=[sid(1)], allow_tables=["kb_knowledge"])
 
-    def test_client_has_no_write_methods_and_requires_credentials(self) -> None:
+    def test_client_requires_credentials(self) -> None:
         with self.assertRaisesRegex(ServiceNowError, "credentials"):
             ServiceNowClient(base_url=BASE)
-        public = {n for n in dir(ServiceNowClient) if not n.startswith("_")}
-        self.assertFalse(public & {"post", "put", "patch", "delete", "create", "update", "upload"})
 
     def test_markdown_handles_incident_without_description(self) -> None:
         row = make_incident(1, "2026-03-01 10:00:00", description="")

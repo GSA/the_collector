@@ -163,11 +163,36 @@ class ExportLimitTests(ChangesBase):
         self.poll()
         self.assertEqual(self.poll()["export_omissions_outstanding"], 0)
 
-    def test_cli_exposes_retry_omitted(self) -> None:
-        from collector.cli import build_parser
+    def test_cli_retry_omitted_reaches_an_idle_poll_and_collects_by_id(self) -> None:
+        import contextlib
+        import io
+        import unittest.mock
 
-        args = build_parser().parse_args(["gdrive", "collect", "--bucket", "b", "--retry-omitted"])
-        self.assertTrue(args.retry_omitted)
+        from collector.cli import run
+
+        def cli(*extra: str) -> dict[str, Any]:
+            argv = ["gdrive", "collect", "--changes", "--bucket", str(self.bucket.root), "--folder", "proj-f", *extra]
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(run(argv), 0)
+            return json.loads(out.getvalue())
+
+        with unittest.mock.patch("collector.cli._build_gdrive_client", return_value=self.client):
+            self.put_big("4")
+            cli()  # first poll lists once and records the omission
+            self.api.export_denied.clear()
+            self.api.exports[(BIG, DOCX_MIME)] = b"PK-docx-v4"
+            self.api.exports[(BIG, "text/plain")] = b"minutes\n"
+            mark = len(self.api.calls)
+            idle = cli()
+            self.assertEqual(idle["created_receipts"], [])  # without the flag the version is not requested again
+            self.assertEqual(self.export_calls(mark), 0)
+            mark = len(self.api.calls)
+            retried = cli("--retry-omitted")
+        self.assertEqual(len(retried["created_receipts"]), 1)
+        self.assertEqual(retried["export_omissions_outstanding"], 0)
+        self.assertEqual(self.bucket.read_blob(self.receipt(BIG)["artifact"]), b"PK-docx-v4")
+        self.assertNotIn("/files", self.new_calls(mark))  # fetched by ID, no folder walk
 
     def test_long_structured_refusal_is_still_recognised(self) -> None:
         padded = {"error": {"code": 403, "message": "x" * 900, "errors": [{"reason": "exportSizeLimitExceeded"}]}}

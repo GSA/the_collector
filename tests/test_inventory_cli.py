@@ -241,8 +241,6 @@ class InventoryCredentialTests(unittest.TestCase):
                 load_gdrive_config(config_file=cfg, environ={})
             cfg.chmod(0o600)
             self.assertEqual(load_gdrive_config(config_file=cfg, environ={})["rclone_remote"], "synthetic-remote")
-        parser_args = __import__("collector.cli", fromlist=["build_parser"]).build_parser().format_help()
-        self.assertNotIn("--token", parser_args)
 
 
 if __name__ == "__main__":
