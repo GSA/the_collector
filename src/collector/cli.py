@@ -546,20 +546,8 @@ def _run_inventory(args: argparse.Namespace, profile: ProfileConfig | None) -> N
     print(f"total={page['total']} offset={page['offset']} next_offset={page['next_offset']}")
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="collector",
-        description=(
-            "Read-only external source connectors and content-addressed provenance bucket (collector.receipt/v1)."
-        ),
-    )
-    parser.add_argument("--version", action="version", version=f"collector {APP_VERSION}")
-    parser.add_argument("--root", help="Instance root directory")
-    parser.add_argument("--profile", help="Named collection profile from config/profiles.local.json")
-    parser.add_argument("--profiles-config", help="Path to profiles.local.json (mode 0600)")
-    sub = parser.add_subparsers(dest="domain", required=True)
-
-    # --- init-instance ---
+def _register_instance_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """`init-instance` and `profile`."""
     p_init_inst = sub.add_parser(
         "init-instance",
         help="Initialize private .local/ instance layout and config/profiles.local.json",
@@ -567,7 +555,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_init_inst.add_argument("--instance-name", help="Logical instance name recorded in .local/instance.json")
 
-    # --- profile ---
     p_prof = sub.add_parser("profile", help="List, inspect, and validate multi-project profiles", parents=[_P_ROOT])
     prof_sub = p_prof.add_subparsers(dest="action", required=True)
 
@@ -578,7 +565,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     prof_sub.add_parser("validate", help="Validate config/profiles.local.json", parents=[_P_ROOT])
 
-    # --- sync ---
+
+def _register_sync_command(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """`sync`: allowlisted collection and outbox exports for a profile."""
     p_sync = sub.add_parser(
         "sync", help="Run allowlisted collection and outbox exports for a profile", parents=[_P_PROFILE]
     )
@@ -615,7 +604,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --export, stage only initial/material revisions and skip trivial churn",
     )
 
-    # --- federation ---
+
+def _register_federation_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """`manifest`, `peers`, `locate`, and `resolve` (read-only federation)."""
     p_manifest = sub.add_parser(
         "manifest",
         help="Publish and print this collector's collector.manifest/v1 self-description",
@@ -656,7 +647,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_resolve.add_argument("receipt_id", help="Receipt ID (rcpt-...) in this collector")
     p_resolve.add_argument("--max-depth", type=int, default=None, help="Limit via-chain depth")
 
-    # --- inventory ---
+
+def _register_inventory_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """`inventory scan|list|search|get`."""
     p_inv = sub.add_parser(
         "inventory",
         help="Read-only inventory of upstream files and their locations (metadata only)",
@@ -707,7 +700,9 @@ def build_parser() -> argparse.ArgumentParser:
     inv_get.add_argument("--include-cui", action="store_true", help="Include CUI items (authorized audience only)")
     inv_get.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON (default)")
 
-    # --- bucket ---
+
+def _register_bucket_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """`bucket ...`, including `bucket status`."""
     p_bucket = sub.add_parser("bucket", help="Initialize, inspect, and verify a collector bucket", parents=[_P_PROFILE])
     b_sub = p_bucket.add_subparsers(dest="action", required=True)
 
@@ -778,15 +773,24 @@ def build_parser() -> argparse.ArgumentParser:
     b_restore.add_argument("--snapshot", help="Snapshot id (default: latest complete snapshot)")
     b_restore.add_argument("--expect-manifest-sha256", help="Pinned manifest SHA-256 printed by 'bucket backup'")
 
-    # --- status (top-level and `bucket status` share one parser shape and `_run_status_domain`) ---
-    for status_host in (b_sub, sub):
-        status_host.add_parser(
-            "status",
-            help="Report per-scope watch watermarks and sync lag",
-            parents=[_P_BUCKET, _P_PROFILE, _P_STATUS],
-        )
+    b_sub.add_parser(
+        "status",
+        help="Report per-scope watch watermarks and sync lag",
+        parents=[_P_BUCKET, _P_PROFILE, _P_STATUS],
+    )
 
-    # --- dropbox ---
+
+def _register_status_command(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """Top-level `status`; shares its shape and `_run_status_domain` with `bucket status`."""
+    sub.add_parser(
+        "status",
+        help="Report per-scope watch watermarks and sync lag",
+        parents=[_P_BUCKET, _P_PROFILE, _P_STATUS],
+    )
+
+
+def _register_dropbox_command(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """`dropbox scan`."""
     p_drop = sub.add_parser("dropbox", help="Local file dropbox (human-dropbox) intake", parents=[_P_PROFILE])
     d_sub = p_drop.add_subparsers(dest="action", required=True)
 
@@ -804,7 +808,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Default handling source_scope (default: profile scope or restricted)",
     )
 
-    # --- gdrive ---
+
+def _register_gdrive_command(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """`gdrive collect`."""
     p_gdrive = sub.add_parser(
         "gdrive", help="Read-only Google Drive collection (folders and shared drives)", parents=[_P_PROFILE]
     )
@@ -842,7 +848,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     g_collect.add_argument(*_CURSOR_STATE_FLAG[:1], **_CURSOR_STATE_FLAG[1])
 
-    # --- email ---
+
+def _register_email_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """`email ...`: Gmail web app and local `.eml` files."""
     p_email = sub.add_parser("email", help="Read-only Gmail web app and .eml file connector", parents=[_P_PROFILE])
     p_email.add_argument("--config", help="Optional path to mail.env (mode 0600)")
     p_email.add_argument("--rclone-remote", help="Override rclone OAuth remote name")
@@ -889,7 +897,9 @@ def build_parser() -> argparse.ArgumentParser:
     e_eml_collect.add_argument("source_path", help=".eml file or directory")
     e_eml_collect.add_argument("--system", default="email-inbox", help="Origin system label")
 
-    # --- jira ---
+
+def _register_jira_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """`jira ...`."""
     p_jira = sub.add_parser("jira", help="Read-only Jira REST and XML export connector", parents=[_P_PROFILE])
     p_jira.add_argument("--config", help="Optional path to atlassian.env (mode 0600)")
     j_sub = p_jira.add_subparsers(dest="action", required=True)
@@ -921,7 +931,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     j_xml.add_argument("source_path", help="XML file or directory")
 
-    # --- confluence ---
+
+def _register_confluence_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """`confluence ...`."""
     p_conf = sub.add_parser(
         "confluence", help="Read-only Confluence REST space and page connector", parents=[_P_PROFILE]
     )
@@ -950,7 +962,9 @@ def build_parser() -> argparse.ArgumentParser:
     c_collect.add_argument("--cql", help="Collect pages matching CQL")
     c_collect.add_argument("--max", type=int, default=50, dest="limit")
 
-    # --- servicenow ---
+
+def _register_servicenow_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """`servicenow search|get|collect`."""
     p_snow = sub.add_parser(
         "servicenow", help="Read-only ServiceNow Table API connector (tickets, knowledge, CMDB)", parents=[_P_PROFILE]
     )
@@ -997,7 +1011,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Also read this child table for each ticket (repeatable; with a profile, list it in allow_tables)",
     )
 
-    # --- changes ---
+
+def _register_changes_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """`changes list|ack`."""
     p_changes = sub.add_parser(
         "changes", help="Inspect append-only change feed and manage consumer cursors", parents=[_P_PROFILE]
     )
@@ -1019,41 +1035,9 @@ def build_parser() -> argparse.ArgumentParser:
     ch_ack.add_argument("--consumer", required=True, help="Consumer name (e.g. falcon-librarian, engineer)")
     ch_ack.add_argument("--seq", required=True, type=int, help="Acknowledge through sequence number N")
 
-    # --- export ---
-    p_exp = sub.add_parser("export", help="Stage local exports for The Librarian or The Engineer", parents=[_P_PROFILE])
-    x_sub = p_exp.add_subparsers(dest="action", required=True)
 
-    x_drop = x_sub.add_parser(
-        "librarian-drop",
-        help="Export a .librarian-drop folder with .submission.json descriptors",
-        parents=[_P_BUCKET, _P_PROFILE],
-    )
-    x_drop.add_argument("--actor", default=None, help="Actor recorded in Librarian descriptors")
-    x_drop.add_argument("--reason", default=None, help="Submission reason")
-    x_drop.add_argument(
-        "--receipt-identity",
-        action="store_true",
-        help="Add collector_receipt_id, upstream_key, origin.upstream_id and origin.instance to new descriptors "
-        "(only for a Librarian reader that accepts them; default output is plain v1)",
-    )
-
-    x_cohort = x_sub.add_parser(
-        "cohort-inbox",
-        help="Export a deterministic --inbox cohort tree for The Librarian",
-        parents=[_P_BUCKET, _P_PROFILE],
-    )
-    for x_parser in (x_drop, x_cohort):
-        x_parser.add_argument("--out", required=False, help="Destination export directory")
-        x_parser.add_argument("--connector", help="Optional connector filter")
-        x_parser.add_argument("--system", help="Optional system filter")
-        x_parser.add_argument("--no-attachments", action="store_true", help="Exclude attachments")
-        x_parser.add_argument(
-            "--material-only",
-            action="store_true",
-            help="Stage only initial/material revisions and skip trivial churn",
-        )
-        x_parser.add_argument("--consumer", help="Optional consumer cursor/state name")
-
+def _register_docbank_exports(x_sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """`export docbank` and `export docbank-adopt`."""
     x_docbank = x_sub.add_parser(
         "docbank",
         help="Publish retained items into a docbank vault over its public HTTP API (generic; not the Librarian drop)",
@@ -1129,6 +1113,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--apply", action="store_true", help="Record the verified checkpoint as native state (default: preflight)"
     )
 
+
+def _register_ticket_exports(x_sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """`export jira-ticket` and `export evidence-batch`."""
     x_ticket = x_sub.add_parser(
         "jira-ticket",
         help="Export normalized Jira ticket JSON + receipt for The Engineer",
@@ -1156,6 +1143,74 @@ def build_parser() -> argparse.ArgumentParser:
     x_batch.add_argument("--connector", help="Optional connector filter")
     x_batch.add_argument("--system", help="Optional system filter")
 
+
+def _register_export_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """`export ...`: staging exports for The Librarian and The Engineer."""
+    p_exp = sub.add_parser("export", help="Stage local exports for The Librarian or The Engineer", parents=[_P_PROFILE])
+    x_sub = p_exp.add_subparsers(dest="action", required=True)
+
+    x_drop = x_sub.add_parser(
+        "librarian-drop",
+        help="Export a .librarian-drop folder with .submission.json descriptors",
+        parents=[_P_BUCKET, _P_PROFILE],
+    )
+    x_drop.add_argument("--actor", default=None, help="Actor recorded in Librarian descriptors")
+    x_drop.add_argument("--reason", default=None, help="Submission reason")
+    x_drop.add_argument(
+        "--receipt-identity",
+        action="store_true",
+        help="Add collector_receipt_id, upstream_key, origin.upstream_id and origin.instance to new descriptors "
+        "(only for a Librarian reader that accepts them; default output is plain v1)",
+    )
+
+    x_cohort = x_sub.add_parser(
+        "cohort-inbox",
+        help="Export a deterministic --inbox cohort tree for The Librarian",
+        parents=[_P_BUCKET, _P_PROFILE],
+    )
+    for x_parser in (x_drop, x_cohort):
+        x_parser.add_argument("--out", required=False, help="Destination export directory")
+        x_parser.add_argument("--connector", help="Optional connector filter")
+        x_parser.add_argument("--system", help="Optional system filter")
+        x_parser.add_argument("--no-attachments", action="store_true", help="Exclude attachments")
+        x_parser.add_argument(
+            "--material-only",
+            action="store_true",
+            help="Stage only initial/material revisions and skip trivial churn",
+        )
+        x_parser.add_argument("--consumer", help="Optional consumer cursor/state name")
+
+    _register_docbank_exports(x_sub)
+    _register_ticket_exports(x_sub)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="collector",
+        description=(
+            "Read-only external source connectors and content-addressed provenance bucket (collector.receipt/v1)."
+        ),
+    )
+    parser.add_argument("--version", action="version", version=f"collector {APP_VERSION}")
+    parser.add_argument("--root", help="Instance root directory")
+    parser.add_argument("--profile", help="Named collection profile from config/profiles.local.json")
+    parser.add_argument("--profiles-config", help="Path to profiles.local.json (mode 0600)")
+    sub = parser.add_subparsers(dest="domain", required=True)
+
+    _register_instance_commands(sub)
+    _register_sync_command(sub)
+    _register_federation_commands(sub)
+    _register_inventory_commands(sub)
+    _register_bucket_commands(sub)
+    _register_status_command(sub)
+    _register_dropbox_command(sub)
+    _register_gdrive_command(sub)
+    _register_email_commands(sub)
+    _register_jira_commands(sub)
+    _register_confluence_commands(sub)
+    _register_servicenow_commands(sub)
+    _register_changes_commands(sub)
+    _register_export_commands(sub)
     return parser
 
 
