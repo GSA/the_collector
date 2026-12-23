@@ -152,6 +152,80 @@ class CollectContextTests(unittest.TestCase):
         self.assertEqual(got["floor"], HandlingFloor("internal", True, ("SYN//FLOOR", "SYN//EXTRA")))
 
 
+class LeafCollectInputTests(unittest.TestCase):
+    """Leaf `collect` rejects an empty scope before any upstream call and honors flags in either position."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        (self.root / "config").mkdir()
+        path = self.root / "config" / "profiles.local.json"
+        profiles = {
+            name: {
+                "audience": "synthetic-audience",
+                "handling": {"source_scope": "internal", "cui": False, "markings": []},
+                "bucket": f".local/bucket/{name}",
+                "state_dir": f".local/state/{name}",
+                "outbox_dir": f".local/outbox/{name}",
+                "jira": {"allow_projects": [name.upper()]},
+            }
+            for name in ("alpha", "beta")
+        }
+        path.write_text(json.dumps({"schema": "collector.profiles/v1", "profiles": profiles}))
+        path.chmod(0o600)
+
+    def _run(self, argv: list[str], builder: str, client: unittest.mock.MagicMock, env: dict[str, str] | None = None):
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            unittest.mock.patch(f"collector.cli.{builder}", return_value=client),
+            unittest.mock.patch.dict("os.environ", env or {}),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            rc = run(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_collect_without_a_scope_fails_before_calling_upstream(self) -> None:
+        cases = (
+            (["email", "collect"], "_build_gmail_client", "collect_messages"),
+            (["jira", "collect"], "_build_atlassian_client", "collect_jira_issues"),
+            (["confluence", "collect"], "_build_atlassian_client", "collect_confluence"),
+        )
+        for argv, builder, method in cases:
+            with self.subTest(argv=argv):
+                client = unittest.mock.MagicMock()
+                rc, out, err = self._run([*argv, "--profile", "alpha", "--root", str(self.root)], builder, client)
+                self.assertEqual((rc, out), (1, ""))
+                self.assertIn("Specify --", err)
+                getattr(client, method).assert_not_called()
+
+    def test_profile_flag_before_or_after_the_subcommand_selects_the_same_profile(self) -> None:
+        seen = []
+        for argv in (
+            ["--profile", "alpha", "--root", str(self.root), "jira", "collect", "--key", "ALPHA-1"],
+            ["jira", "collect", "--key", "ALPHA-1", "--profile", "alpha", "--root", str(self.root)],
+        ):
+            client = unittest.mock.MagicMock()
+            client.collect_jira_issues.return_value = _stored("complete")
+            rc, out, _ = self._run(argv, "_build_atlassian_client", client)
+            self.assertEqual(rc, 0)
+            kwargs = client.collect_jira_issues.call_args.kwargs
+            seen.append((kwargs["profile"], kwargs["allow_projects"], json.loads(out)))
+        self.assertEqual(seen[0], seen[1])
+        self.assertEqual(seen[0][:2], ("alpha", ("ALPHA",)))
+
+    def test_explicit_profile_flag_wins_over_the_environment_profile(self) -> None:
+        client = unittest.mock.MagicMock()
+        client.collect_jira_issues.return_value = _stored("complete")
+        argv = ["jira", "collect", "--key", "BETA-1", "--root", str(self.root)]
+        rc, _, _ = self._run(
+            [*argv, "--profile", "beta"], "_build_atlassian_client", client, {"COLLECTOR_PROFILE": "alpha"}
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(client.collect_jira_issues.call_args.kwargs["profile"], "beta")
+
+
 class CliTests(unittest.TestCase):
     def _run_json(self, argv: list[str]) -> object:
         out = io.StringIO()
