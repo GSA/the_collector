@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -402,6 +403,16 @@ def _collect_confluence(
         **scope,
         **_scan_kwargs(args, ctx, profile_name, incremental=incremental),
     )
+
+
+def _collect_and_print(
+    args: argparse.Namespace,
+    profile: ProfileConfig | None,
+    collect: Callable[[CollectContext], list[StoredReceipt]],
+    rows: dict[str, Any],
+) -> None:
+    """Leaf `collect` plumbing shared by Gmail, Jira, and Confluence: context, collection, receipt rows."""
+    _print_stored_receipts(collect(_collect_context(args, profile)), **rows)
 
 
 def _build_gmail_client(config_file: str | None, rclone_remote_override: str | None) -> GmailWebAppClient:
@@ -1790,18 +1801,21 @@ def _run_email_domain(args: argparse.Namespace, active_profile: ProfileConfig | 
     elif args.action == "collect":
         if not args.message_ids and not args.query:
             raise EmailConnectorError("Specify --id <ID> or --query <QUERY> for email collect")
-        ctx = _collect_context(args, active_profile)
-        stored = _collect_gmail(
-            client,
-            ctx,
+        _collect_and_print(
             args,
-            cursor_profile_name,
-            incremental=args.incremental,
-            message_ids=args.message_ids,
-            query=args.query,
-            max_results=args.limit,
+            active_profile,
+            lambda ctx: _collect_gmail(
+                client,
+                ctx,
+                args,
+                cursor_profile_name,
+                incremental=args.incremental,
+                message_ids=args.message_ids,
+                query=args.query,
+                max_results=args.limit,
+            ),
+            _GMAIL_ROWS,
         )
-        _print_stored_receipts(stored, **_GMAIL_ROWS)
     return 0
 
 
@@ -1832,18 +1846,21 @@ def _run_jira_domain(args: argparse.Namespace, active_profile: ProfileConfig | N
     elif args.action == "collect":
         if not args.keys and not args.jql:
             raise AtlassianError("Specify --key <KEY> or --jql <JQL> for jira collect")
-        ctx = _collect_context(args, active_profile)
-        stored = _collect_jira(
-            client,
-            ctx,
+        _collect_and_print(
             args,
             active_profile,
-            cursor_profile_name,
-            incremental=args.incremental,
-            keys=args.keys,
-            jql=args.jql,
+            lambda ctx: _collect_jira(
+                client,
+                ctx,
+                args,
+                active_profile,
+                cursor_profile_name,
+                incremental=args.incremental,
+                keys=args.keys,
+                jql=args.jql,
+            ),
+            _JIRA_ROWS,
         )
-        _print_stored_receipts(stored, **_JIRA_ROWS)
     return 0
 
 
@@ -1866,19 +1883,22 @@ def _run_confluence_domain(
     elif args.action == "collect":
         if not args.page_ids and not args.space_key and not args.cql:
             raise AtlassianError("Specify --page-id, --space, or --cql for confluence collect")
-        ctx = _collect_context(args, active_profile)
-        stored = _collect_confluence(
-            client,
-            ctx,
+        _collect_and_print(
             args,
             active_profile,
-            cursor_profile_name,
-            incremental=args.incremental,
-            page_ids=args.page_ids,
-            space_key=args.space_key,
-            cql=args.cql,
+            lambda ctx: _collect_confluence(
+                client,
+                ctx,
+                args,
+                active_profile,
+                cursor_profile_name,
+                incremental=args.incremental,
+                page_ids=args.page_ids,
+                space_key=args.space_key,
+                cql=args.cql,
+            ),
+            _CONFLUENCE_ROWS,
         )
-        _print_stored_receipts(stored, **_CONFLUENCE_ROWS)
     return 0
 
 
