@@ -7,21 +7,13 @@ import io
 import json
 import unittest
 
+from docbank_fake_backend import FakeVaultBackend
 from docbank_history_scenarios import HistoryScenarios
-from fake_docbank import FakeDocbank
 
 from collector.cli import run
 
 
-class FakeVaultHistoryTests(HistoryScenarios, unittest.TestCase):
-    def fresh_vault(self) -> None:
-        self.vault = FakeDocbank().start()
-        self.addCleanup(self.vault.stop)
-        self.vault_url, self.vault_key = self.vault.url, self.vault.api_key
-
-    def trash(self, node_id: int) -> None:
-        self.vault.trash(node_id)
-
+class FakeVaultHistoryTests(FakeVaultBackend, HistoryScenarios, unittest.TestCase):
     def test_cli_plumbs_history_and_rejects_unknown_values(self) -> None:
         self.doc("SYN-1", "1", b"body A\n")
         self.doc("SYN-1", "2", b"body B\n")

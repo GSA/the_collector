@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from docbank_fake_backend import FakeVaultBackend
 from docbank_scenarios import CONSUMER, INTERNAL, PARENT, DocbankScenarios
 from fake_docbank import FakeDocbank
 
@@ -22,16 +23,7 @@ from collector.docbank_publish import PublishError, plan_files
 from collector.export import export_librarian_drop
 
 
-class FakeVaultPublishTests(DocbankScenarios, unittest.TestCase):
-    def fresh_vault(self) -> None:
-        self.vault = FakeDocbank().start()
-        self.addCleanup(self.vault.stop)
-        self.vault_url = self.vault.url
-        self.vault_key = self.vault.api_key
-
-    def trash(self, node_id: int) -> None:
-        self.vault.trash(node_id)
-
+class FakeVaultPublishTests(FakeVaultBackend, DocbankScenarios, unittest.TestCase):
     def test_existing_node_with_identical_bytes_and_foreign_provenance_binds_our_fact(self) -> None:
         stored = self.doc("SYN-1", "1", b"body\n")
         spec = plan_files(stored.receipt, PARENT)[0]

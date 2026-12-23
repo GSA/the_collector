@@ -7,18 +7,15 @@ import io
 import json
 import unittest
 
+from docbank_fake_backend import FakeVaultBackend
 from docbank_hold_scenarios import HoldScenarios
 from fake_docbank import FakeDocbank
 
 from collector.cli import run
 
 
-class FakeVaultHoldTests(HoldScenarios, unittest.TestCase):
-    def fresh_vault(self) -> None:
-        self.vault = FakeDocbank().start()
-        self.addCleanup(self.vault.stop)
-        self.vault_url = self.vault.url
-        self.vault_key = self.vault.api_key
+class FakeVaultHoldTests(FakeVaultBackend, HoldScenarios, unittest.TestCase):
+    """The scenarios against the synthetic vault; each case gets its own."""
 
 
 class HoldCliTests(unittest.TestCase):
