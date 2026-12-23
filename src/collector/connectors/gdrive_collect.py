@@ -552,6 +552,13 @@ def collect_gdrive(
     return {
         "roots": reports,
         **({"shared_with_me": {"selected": shared}} if shared is not None else {}),
+        **_run_outcome(state, unobserved, complete=complete),
+    }
+
+
+def _run_outcome(state: _Collector, unobserved: list[dict[str, str]], *, complete: bool) -> dict[str, Any]:
+    """The report fields both collection modes share, in report order."""
+    return {
         "created_receipts": state.created,
         "unchanged_receipts": state.unchanged,
         "skipped": state.skipped,
@@ -820,15 +827,7 @@ def collect_gdrive_changes(
     return {
         "roots": [{"root": r, "name": n} for m in feeds.values() for r, n in m.items()],
         **({"shared_with_me": {"selected": state.shared_selected}} if state.selector else {}),
-        "created_receipts": state.created,
-        "unchanged_receipts": state.unchanged,
-        "skipped": state.skipped,
-        "export_omissions": state.omissions.report(),
-        "export_omissions_outstanding": state.omissions.outstanding,
-        "errors": state.errors,
-        "unobserved": unobserved,
-        "truncated": state.truncated,
-        "scan_completeness": "complete" if complete else "partial",
+        **_run_outcome(state, unobserved, complete=complete),
         "changes": {
             "feeds": feed_reports,
             "seen": sum(f["changes_seen"] for f in feed_reports),
@@ -850,7 +849,7 @@ def _run_feeds(
     full_seen: dict[str, set[str]],
     incremental_seen: dict[str, set[str]],
 ) -> None:
-    profile, full_rescan, resolved = options
+    profile = options[0]
     for drive_id, root_map in feeds.items():
         if (drive_id, tuple(sorted(root_map))) in done:
             continue
@@ -858,70 +857,131 @@ def _run_feeds(
         prior = store.get_cursor(GDRIVE_CONNECTOR, key, profile=profile)
         counts = {"changes_seen": 0, "out_of_scope": 0, "ignored": 0}
         before = (len(state.created), len(state.unchanged), len(state.errors))
-        resume: str | None = None
-        mode, reason = "full", "full-rescan" if full_rescan else "no-token"
-        if prior is not None and prior.page_token and not full_rescan:
-            if prior.metadata.get("roots") != dict(root_map):
-                reason = "roots-changed"
-            elif prior.metadata.get("organizers") != _scope_stamp(state, drive_id):
-                reason = "organizers-changed"
-            else:
-                try:
-                    resume = _poll_feed(state, drive_id, prior.page_token, root_map, incremental_seen, counts, resolved)
-                    mode, reason = "incremental", "token"
-                except _StaleToken:
-                    reason = "stale-token"
+        resume, mode, reason = _resume_feed(state, drive_id, prior, root_map, options, incremental_seen, counts)
         if mode == "full":
-            try:
-                resume = client.start_page_token(drive_id=drive_id)  # before listing, so later changes are replayed
-            except DriveError as exc:
-                state.errors.append(f"changes token {_feed_scope(drive_id)}: {exc}")
-            else:
-                for root, name in root_map.items():
-                    state.seen_by_root.setdefault(root, set())
-                    state.walk(root, name, root)
-                    full_seen[root] = state.seen_by_root[root]
-                if _shared_roots(state, drive_id):
-                    state.list_shared()
-                    full_seen[GDRIVE_SHARED_WITH_ME_ROOT] = state.seen_by_root[GDRIVE_SHARED_WITH_ME_ROOT]
+            resume = _bootstrap_feed(state, client, drive_id, root_map, full_seen)
         # A token is saved only when every change of this feed was collected.
         saved = bool(resume) and len(state.errors) == before[2] and not state.truncated
         if saved:
-            run_ts = utc_now_iso()
-            base = prior or ScopeCursor(profile=profile, connector=GDRIVE_CONNECTOR, scope_key=key)
-            store.save_cursor(
-                ScopeCursor.from_dict(
-                    {
-                        **base.to_dict(),
-                        "page_token": resume,
-                        "last_run_at": run_ts,
-                        "status": "ok",
-                        "metadata": {
-                            **base.metadata,
-                            "drive_id": drive_id,
-                            "roots": dict(root_map),
-                            "organizers": _scope_stamp(state, drive_id),
-                        },
-                    }
-                ),
-                updated_at=run_ts,
-            )
-            _release_roots(store, profile, key, root_map)
+            _commit_feed(store, state, profile, drive_id, root_map, prior, resume)
         done.add((drive_id, tuple(sorted(root_map))))
-        feed_reports.append(
+        feed_reports.append(_feed_report(state, drive_id, root_map, (mode, reason), counts, before, saved))
+
+
+def _resume_feed(
+    state: _Collector,
+    drive_id: str | None,
+    prior: ScopeCursor | None,
+    root_map: Mapping[str, str],
+    options: tuple[str, bool, set[str]],
+    incremental_seen: dict[str, set[str]],
+    counts: dict[str, int],
+) -> tuple[str | None, str, str]:
+    """Poll a feed from its saved token when that is valid: (token to resume from, mode, reason)."""
+    _profile, full_rescan, resolved = options
+    if full_rescan:
+        return None, "full", "full-rescan"
+    if prior is None or not prior.page_token:
+        return None, "full", "no-token"
+    stale = _full_listing_reason(state, drive_id, prior, root_map)
+    if stale is not None:
+        return None, "full", stale
+    try:
+        resume = _poll_feed(state, drive_id, prior.page_token, root_map, incremental_seen, counts, resolved)
+    except _StaleToken:
+        return None, "full", "stale-token"
+    return resume, "incremental", "token"
+
+
+def _full_listing_reason(
+    state: _Collector, drive_id: str | None, prior: ScopeCursor, root_map: Mapping[str, str]
+) -> str | None:
+    """Why a saved token cannot be resumed (changed roots or organizer allowlist), or None when it can."""
+    if prior.metadata.get("roots") != dict(root_map):
+        return "roots-changed"
+    if prior.metadata.get("organizers") != _scope_stamp(state, drive_id):
+        return "organizers-changed"
+    return None
+
+
+def _bootstrap_feed(
+    state: _Collector,
+    client: DriveClient,
+    drive_id: str | None,
+    root_map: Mapping[str, str],
+    full_seen: dict[str, set[str]],
+) -> str | None:
+    """List every root of a feed once; return the token to resume from, or None when none could be read."""
+    try:
+        resume = client.start_page_token(drive_id=drive_id)  # before listing, so later changes are replayed
+    except DriveError as exc:
+        state.errors.append(f"changes token {_feed_scope(drive_id)}: {exc}")
+        return None
+    for root, name in root_map.items():
+        state.seen_by_root.setdefault(root, set())
+        state.walk(root, name, root)
+        full_seen[root] = state.seen_by_root[root]
+    if _shared_roots(state, drive_id):
+        state.list_shared()
+        full_seen[GDRIVE_SHARED_WITH_ME_ROOT] = state.seen_by_root[GDRIVE_SHARED_WITH_ME_ROOT]
+    return resume
+
+
+def _commit_feed(
+    store: CursorStore,
+    state: _Collector,
+    profile: str,
+    drive_id: str | None,
+    root_map: Mapping[str, str],
+    prior: ScopeCursor | None,
+    resume: str | None,
+) -> None:
+    """Save the feed's token and roots, and release those roots from every other feed."""
+    key = _feed_key(drive_id)
+    run_ts = utc_now_iso()
+    base = prior or ScopeCursor(profile=profile, connector=GDRIVE_CONNECTOR, scope_key=key)
+    store.save_cursor(
+        ScopeCursor.from_dict(
             {
-                "feed": drive_id or "user",
-                "mode": mode,
-                "reason": reason,
-                "roots": sorted(root_map),
-                "changes_seen": counts["changes_seen"],
-                "collected": len(state.created) - before[0],
-                "unchanged": len(state.unchanged) - before[1],
-                "out_of_scope": counts["out_of_scope"],
-                "ignored": counts["ignored"],
-                "cursor_saved": saved,
+                **base.to_dict(),
+                "page_token": resume,
+                "last_run_at": run_ts,
+                "status": "ok",
+                "metadata": {
+                    **base.metadata,
+                    "drive_id": drive_id,
+                    "roots": dict(root_map),
+                    "organizers": _scope_stamp(state, drive_id),
+                },
             }
-        )
+        ),
+        updated_at=run_ts,
+    )
+    _release_roots(store, profile, key, root_map)
+
+
+def _feed_report(
+    state: _Collector,
+    drive_id: str | None,
+    root_map: Mapping[str, str],
+    how: tuple[str, str],
+    counts: Mapping[str, int],
+    before: tuple[int, int, int],
+    saved: bool,
+) -> dict[str, Any]:
+    mode, reason = how
+    return {
+        "feed": drive_id or "user",
+        "mode": mode,
+        "reason": reason,
+        "roots": sorted(root_map),
+        "changes_seen": counts["changes_seen"],
+        "collected": len(state.created) - before[0],
+        "unchanged": len(state.unchanged) - before[1],
+        "out_of_scope": counts["out_of_scope"],
+        "ignored": counts["ignored"],
+        "cursor_saved": saved,
+    }
 
 
 def _swap(resolved: tuple[str, str | None]) -> tuple[str | None, str]:
