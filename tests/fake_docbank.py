@@ -19,6 +19,9 @@ from typing import Any
 
 
 class FakeDocbank:
+    # serve_forever only notices shutdown() between polls; its 0.5 s default added that wait to every stop().
+    POLL_INTERVAL = 0.01
+
     def __init__(self, api_key: str = "synthetic-key-0123456789abcdef0123456789") -> None:
         self.api_key = api_key
         self.vault_id = "00000000-0000-4000-8000-000000000001"
@@ -28,7 +31,7 @@ class FakeDocbank:
         self.counter = 1
         self.requests: list[tuple[str, str]] = []
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, args=(self.POLL_INTERVAL,), daemon=True)
 
     # -- lifecycle -------------------------------------------------------------------------------------------
     @property
