@@ -7,21 +7,13 @@ import io
 import json
 import unittest
 
+from docbank_fake_backend import FakeVaultBackend
 from docbank_legacy_scenarios import LegacyScenarios
-from fake_docbank import FakeDocbank
 
 from collector.cli import run
 
 
-class FakeVaultLegacyTests(LegacyScenarios, unittest.TestCase):
-    def fresh_vault(self) -> None:
-        self.vault = FakeDocbank().start()
-        self.addCleanup(self.vault.stop)
-        self.vault_url, self.vault_key = self.vault.url, self.vault.api_key
-
-    def trash(self, node_id: int) -> None:
-        self.vault.trash(node_id)
-
+class FakeVaultLegacyTests(FakeVaultBackend, LegacyScenarios, unittest.TestCase):
     def test_cli_preflight_then_apply_and_exit_codes(self) -> None:
         stored = self.doc("SYN-1", "1", b"body A\n")
         row = self.legacy_put(stored)

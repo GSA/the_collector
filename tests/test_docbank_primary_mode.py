@@ -14,8 +14,8 @@ import unittest
 from typing import Any
 
 import test_docbank_contract as contract
+from docbank_fake_backend import FakeVaultBackend
 from docbank_scenarios import CONSUMER, INTERNAL, PARENT, RESTRICTED_CUI, DocbankScenarios, _profile
-from fake_docbank import FakeDocbank
 
 from collector.bucket import AttachmentInput, BucketError, RenditionInput, StoredReceipt
 from collector.changes import load_consumer_state
@@ -321,15 +321,7 @@ class PrimaryModeScenarios(_Fixtures):
         self.assertFalse((self.bucket.root / "state" / "docbank-publish" / f"{CONSUMER}.json").exists())
 
 
-class FakeVaultPrimaryModeTests(PrimaryModeScenarios, unittest.TestCase):
-    def fresh_vault(self) -> None:
-        self.vault = FakeDocbank().start()
-        self.addCleanup(self.vault.stop)
-        self.vault_url, self.vault_key = self.vault.url, self.vault.api_key
-
-    def trash(self, node_id: int) -> None:  # pragma: no cover - not used by these scenarios
-        self.vault.trash(node_id)
-
+class FakeVaultPrimaryModeTests(FakeVaultBackend, PrimaryModeScenarios, unittest.TestCase):
     def test_cli_plumbs_primary_mode_and_rejects_unknown_values(self) -> None:
         stored = self.json_with_markdown()
         key = self.root / "docbank.key"
