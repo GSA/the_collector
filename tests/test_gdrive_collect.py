@@ -437,9 +437,16 @@ class CollectCliTests(CollectBase):
         self.api.denied.clear()
         self.assertEqual(len(self.call([*base, "gdrive", "collect", "--changes"])["created_receipts"]), 1)
 
-    def test_no_write_flags_exist(self) -> None:
-        text = __import__("collector.cli", fromlist=["build_parser"]).build_parser().format_help()
-        self.assertNotIn("--token", text)
+    def test_token_arguments_are_refused_before_any_drive_request(self) -> None:
+        for argv in (
+            ["gdrive", "collect", "--bucket", str(self.root / "bucket"), "--folder", "proj-f", "--token", "x"],
+            ["inventory", "scan", "--bucket", str(self.root / "bucket"), "--platform", "gdrive", "--token", "x"],
+        ):
+            with self.subTest(argv=argv[:2]), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as refused:
+                    run(argv)
+                self.assertNotEqual(refused.exception.code, 0)
+        self.assertEqual(self.api.calls, [])
 
 
 if __name__ == "__main__":

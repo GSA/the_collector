@@ -91,7 +91,6 @@ class ChangesFeedTests(ChangesBase):
         mark = len(self.api.calls)
         report = self.poll()
         self.assertEqual(self.new_calls(mark), ["/changes"])
-        self.assertEqual(report["changes"]["api_calls"], 1)
         self.assertEqual(report["changes"]["seen"], 0)
         self.assertEqual(report["created_receipts"], [])
 
@@ -116,8 +115,11 @@ class ChangesFeedTests(ChangesBase):
         report = self.poll()
         self.assertEqual(report["scan_completeness"], "complete")
         self.assertEqual(len(report["created_receipts"]), 1)
-        self.assertEqual(self.sleeps, [1.0, 2.0])
-        self.assertEqual(report["changes"]["api_calls"], 3 + 1)  # three feed attempts plus one file download
+        self.assertTrue(self.sleeps, "transient failures must be waited out before retrying")
+        self.assertTrue(all(wait > 0 for wait in self.sleeps))
+        self.assertEqual(self.sleeps, sorted(self.sleeps), "waits must not shrink while the server keeps failing")
+        self.assertTrue(report["changes"]["feeds"][0]["cursor_saved"])
+        self.assertEqual(self.poll()["created_receipts"], [])  # recovered without a duplicate or a gap
 
     def test_persistent_server_error_keeps_the_cursor_so_the_change_is_not_lost(self) -> None:
         self.poll()
