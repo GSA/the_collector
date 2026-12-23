@@ -448,6 +448,7 @@ stronger than the profile floor. Details: the architecture document, "Structured
 - Policy holds for docbank publishing: [`docs/docbank-policy-holds.md`](docs/docbank-policy-holds.md)
 - Polling Google Drive changes: [`docs/gdrive-changes.md`](docs/gdrive-changes.md)
 - Meet transcripts and Gemini notes that others organize: [`docs/gdrive-shared-with-me-meet.md`](docs/gdrive-shared-with-me-meet.md)
+- Google Docs that exceed Drive's export size limit: [`docs/gdrive-export-size-limit.md`](docs/gdrive-export-size-limit.md)
 - Publishing original artifact bytes to a docbank vault: [`docs/docbank-primary-mode.md`](docs/docbank-primary-mode.md)
 - Publishing to a docbank vault: [`docs/docbank-publish.md`](docs/docbank-publish.md)
 - Replaying every retained revision to a docbank vault: [`docs/docbank-history.md`](docs/docbank-history.md)

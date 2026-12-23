@@ -11,6 +11,21 @@ from typing import Any
 FOLDER = "application/vnd.google-apps.folder"
 SHORTCUT = "application/vnd.google-apps.shortcut"
 DOC = "application/vnd.google-apps.document"
+EXPORT_TOO_LARGE_BODY = json.dumps(
+    {
+        "error": {
+            "code": 403,
+            "message": "This file is too large to be exported.",
+            "errors": [
+                {
+                    "message": "This file is too large to be exported.",
+                    "domain": "global",
+                    "reason": "exportSizeLimitExceeded",
+                }
+            ],
+        }
+    }
+)
 
 
 def meta(file_id: str, name: str, **kw: Any) -> dict[str, Any]:
@@ -40,7 +55,8 @@ class FakeDrive:
         self.denied: set[str] = set()
         self.contents: dict[str, bytes] = {}
         self.exports: dict[tuple[str, str], bytes] = {}
-        self.export_denied: set[str] = set()
+        self.export_denied: set[str] = set()  # Drive's permanent "too large to be exported" refusal
+        self.export_failures: dict[str, tuple[int, str]] = {}  # any other export refusal: status and raw body
         self.media_hook: Any = None
         self.changes_failures: list[int] = []  # HTTP statuses returned by successive /changes calls, then success
 
@@ -102,7 +118,9 @@ class FakeDrive:
 
     def _export(self, fid: str, qs: dict[str, str]) -> bytes:
         if fid in self.export_denied:
-            return self._http(403, "exportSizeLimitExceeded")
+            return self._http(403, EXPORT_TOO_LARGE_BODY)
+        if fid in self.export_failures:
+            return self._http(*self.export_failures[fid])
         if fid in self.denied or fid not in self.files:
             return self._http(404, "not found")
         if self.media_hook:
