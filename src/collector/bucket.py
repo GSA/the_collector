@@ -560,7 +560,7 @@ class CollectorBucket:
         if path.is_file() and not path.is_symlink():
             try:
                 loaded = json.loads(path.read_text(encoding="utf-8"))
-            except OSError, ValueError:
+            except (OSError, ValueError):
                 return {}  # unreadable state is rebuilt by the next complete run
             if isinstance(loaded, dict):
                 return loaded
