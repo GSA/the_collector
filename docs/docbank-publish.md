@@ -1,3 +1,5 @@
+> Not used by the Falcon instance; `~/owner-scripts/integrations/vault-sync.py` publishes today. Owner decision pending.
+
 # Publish retained items to a docbank vault (`collector export docbank`)
 
 `collector export docbank` copies retained items from a profile's bucket into any
@@ -191,10 +193,6 @@ python3 scripts/run_docbank_contract.py
 
 A local `COLLECTOR_DOCBANK_BIN` run of the plain `unittest` commands above keeps working, and skips when it is unset.
 The pin check in `tests/test_docbank_contract_gate.py` runs in every default test run.
-
-`scripts/eval_docbank_ordering.py` prints the ordering outcomes (vault content, writes,
-acknowledgement) for a replay of an older receipt and a reversion, each in its own scratch
-daemon, with `COLLECTOR_DOCBANK_BIN` set the same way.
 
 The pin changes only through a deliberate commit: edit `tests/docbank_pin.json`, rebuild,
 and re-run the contract test. If docbank behavior seems to need a change, open a docbank

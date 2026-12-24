@@ -1,7 +1,7 @@
 # Working agreements (`the_collector`)
 
-- Read `docs/design/architecture.md` and `schemas/collector-receipt-v1.schema.json`
-  before editing code. Keep documentation concise, affirmative, and aligned with
+- Before editing code, read the `architecture.md` sections for the modules you touch.
+  Keep documentation concise, affirmative, and aligned with
   shipped behavior.
 - Document a new connector, export or command in a new file under `docs/`
   named for it, with one link line in its sorted position in `README.md` or
@@ -12,24 +12,8 @@
   paths in `src/collector/constants.py` and `src/collector/config.py` with
   explicit fallback support; never hard-code product/project names, internal
   hostnames, or config directories across modules.
-- Preserve strict separation of authority across the four-product Medallion architecture:
-  - `the_collector` (Bronze) handles read-only external source collection
-    (Gmail/EML, Jira, Confluence, local dropbox, Google Drive, and planned
-    ServiceNow), immutable SHA-256 blob storage, `collector.receipt/v1` +
-    `collector.diff/v1` provenance, derived rebuildable lookup indexes, and
-    deterministic staging exports (`.librarian-drop`, cohort inboxes,
-    structured evidence batches, and normalized ticket JSON). Never add
-    schema-mutating ETL, ontology inference, or code analysis here.
-  - `the_librarian` (Silver — Business Context & Ontology) owns extraction,
-    standing-policy qualification, normalized work-item and CMDB projections,
-    evidence-backed business-process/domain ontologies, contradiction-driven
-    claim corrections, selection, and qualified MCP retrieval.
-  - `the_explorer` (Silver — Code/Cloud + Gold) owns repository/cloud graph
-    indexing and cross-domain archival, refactor, and service-consolidation
-    correlation consuming `the_librarian`.
-  - `the_engineer` owns the local agentic coding platform.
-  - Connectors are strictly read-only (`GET` / read-only OAuth scopes); never
-    add upstream write, upload, modify, or delete operations.
+- Stay inside the Bronze boundary in `~/AGENTS.md`/`docs/design/architecture.md`: read-only collection, immutable bytes, receipts, and deterministic exports. No ETL, ontology inference, or code analysis. Connectors use read-only scopes only.
+- Validate only what you changed: run the test modules for the code you edited plus `ruff check`. Run the full suite at most once before opening a PR. Do not run `scripts/build_scratch_docbank.py`, the docbank contract lane, or eval/bench scripts unless the task changes docbank publishing or explicitly asks.
 - Evolve `collector.receipt/v1` additively only: add enum values to
   `CONNECTORS` / `RENDITION_ROLES` and the schema together, never rename, remove,
   or repurpose them. Build `upstream_version` for ServiceNow and Drive with

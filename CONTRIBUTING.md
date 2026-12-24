@@ -35,9 +35,9 @@ context.
 Deliver changes on feature branches through pull requests against `main`; never
 push directly to `main`.
 
-## Validate your work
+## Before opening a PR
 
-Run the full stdlib test suite and linter under Python 3.14+:
+Run the linter and the full stdlib test suite at most once under Python 3.14+:
 
 ```bash
 python3 -m pip install -e .

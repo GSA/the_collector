@@ -77,12 +77,4 @@ passed unrecorded.
 
 ## Tests and evaluation
 
-`tests/docbank_hold_scenarios.py` holds the scenarios. They run against the synthetic vault in
-`tests/test_docbank_holds.py` on every test run, and against the pinned scratch daemon in
-`tests/test_docbank_holds_contract.py` (see "Integration test" in [docbank-publish.md](docbank-publish.md) for
-`COLLECTOR_DOCBANK_BIN`). `scripts/eval_docbank_holds.py` prints the before (`refuse`) and after (`hold`) metrics for
-each scenario on its own scratch daemon:
-
-```bash
-COLLECTOR_DOCBANK_BIN=$(python3 scripts/build_scratch_docbank.py) PYTHONPATH=src:tests python3 scripts/eval_docbank_holds.py
-```
+Scenarios: `tests/docbank_*_scenarios.py`.

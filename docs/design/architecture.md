@@ -475,8 +475,6 @@ raise `VersionError` instead of guessing.
   never change on re-export, so the Librarian's byte-identical sidecar check
   (`submission_conflict`) is not triggered. To stage identity fields for items
   already exported, use a new `--consumer` name or a fresh drop directory.
-  `scripts/eval_drop_identity.py` measures recovery on a synthetic bucket
-  (0% by default, 100% with identity enabled, for non-operator origins).
 - **`collector export cohort-inbox --bucket B --out DIR [--material-only] [--consumer NAME]`**:
   Materializes a deterministic `<system>/<upstream_id>/<filename>` tree for
   `python -m tools.intake.cohort classify|ingest|qualify --inbox DIR`, keeping

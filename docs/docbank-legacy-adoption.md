@@ -80,11 +80,4 @@ changed. Keep the native publisher, or restore the vault from its own backup. Li
 
 ## Tests and evaluation
 
-`tests/docbank_legacy_scenarios.py` runs against the synthetic vault (`tests/test_docbank_legacy.py`) and the pinned
-scratch daemon (`tests/test_docbank_legacy_contract.py`; see [docbank-publish.md](docbank-publish.md) for
-`COLLECTOR_DOCBANK_BIN`). `scripts/eval_docbank_legacy.py` prints aggregate before (no adoption) and after (adopted)
-counts on the daemon:
-
-```bash
-COLLECTOR_DOCBANK_BIN=$(python3 scripts/build_scratch_docbank.py) PYTHONPATH=src:tests python3 scripts/eval_docbank_legacy.py
-```
+Scenarios: `tests/docbank_*_scenarios.py`.

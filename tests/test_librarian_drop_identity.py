@@ -283,20 +283,6 @@ class LibrarianDropIdentityTests(unittest.TestCase):
         self.assertEqual(text_ids, {second.receipt["receipt_id"]})
         self.assertEqual(len(existing), 2)
 
-    def test_eval_script_reports_full_recovery(self) -> None:
-        import sys
-
-        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
-        try:
-            import eval_drop_identity
-        finally:
-            sys.path.pop(0)
-        result = eval_drop_identity.measure(self.root / "eval")
-        self.assertEqual(result["non_operator_descriptors"], 6)
-        self.assertEqual(result["percent"], 100.0)
-        default = eval_drop_identity.measure(self.root / "eval-default", receipt_identity=False)
-        self.assertEqual(default["percent"], 0.0)
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -62,8 +62,4 @@ second selection code.
 
 ## Tests and evaluation
 
-- `tests/test_docbank_primary_mode.py` runs against the in-process synthetic vault in every test run and, with
-  `COLLECTOR_DOCBANK_BIN` set (see [docbank-publish.md](docbank-publish.md)), against the pinned scratch daemon.
-- `scripts/eval_docbank_primary_mode.py` publishes one synthetic bucket in both modes, each into its own scratch daemon,
-  and prints hashes, filenames, MIME, sizes, node and version counts, replay writes and the acknowledged cursor, followed
-  by the refusal cases. It reads no live data and moves no real cursor.
+Scenarios: `tests/docbank_*_scenarios.py`.
