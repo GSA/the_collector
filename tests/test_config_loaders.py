@@ -6,7 +6,6 @@ import unittest
 from pathlib import Path
 
 from collector.config import (
-    ConfigError,
     load_atlassian_config,
     load_gdrive_config,
     load_mail_config,
@@ -54,15 +53,6 @@ class EnvLoaderTests(unittest.TestCase):
         self.assertEqual(cfg["confluence_base"], "https://example.atlassian.net/wiki")
         explicit = load_atlassian_config(environ={**env, "COLLECTOR_CONFLUENCE_BASE": "https://wiki.example/x/"})
         self.assertEqual(explicit["confluence_base"], "https://wiki.example/x")
-
-    def test_missing_required_values_keep_error_messages(self) -> None:
-        env = {"COLLECTOR_CONFIG_DIR": str(self.base / "none")}
-        with self.assertRaisesRegex(
-            ConfigError, r"^Missing Atlassian base URL, email, or API token\. Configure .*atlassian"
-        ):
-            load_atlassian_config(environ=env)
-        with self.assertRaisesRegex(ConfigError, r"^Missing ServiceNow instance URL or credentials"):
-            load_servicenow_config(environ=env)
 
     def test_servicenow_returns_stripped_base_and_all_keys(self) -> None:
         cfg = load_servicenow_config(

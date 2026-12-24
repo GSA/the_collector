@@ -128,8 +128,7 @@ receipt updates an existing catalog; recording never creates one. `query`
 rebuilds a missing, corrupt, or stale catalog (use `--no-rebuild` to fail
 instead). Off-host backups skip the catalog; run `bucket reindex` after a
 restore. Deleting `index/catalog.sqlite` and running `bucket reindex`
-reproduces the same results. `PYTHONPATH=src python3 scripts/bench_catalog.py`
-compares scan and catalog timing on a synthetic bucket.
+reproduces the same results.
 
 ## Containers (Docker, Kubernetes, AWS ECS)
 
@@ -454,7 +453,7 @@ stronger than the profile floor. Details: the architecture document, "Structured
 - Replaying every retained revision to a docbank vault: [`docs/docbank-history.md`](docs/docbank-history.md)
 - Contributing guide: [`CONTRIBUTING.md`](CONTRIBUTING.md)
 
-## Development checks
+## Before opening a PR
 
 ```bash
 ruff check src tests

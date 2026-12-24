@@ -81,13 +81,4 @@ Use a new `--consumer` and an empty target for a full backfill; hold records do 
 
 ## Tests and evaluation
 
-`tests/docbank_history_scenarios.py` holds the scenarios: they run against the synthetic vault in
-`tests/test_docbank_history.py` on every test run and against the pinned scratch daemon in
-`tests/test_docbank_history_contract.py` (see "Integration test" in [docbank-publish.md](docbank-publish.md) for
-`COLLECTOR_DOCBANK_BIN`). `scripts/eval_docbank_history.py` prints before (`latest`) and after (`all`) metrics for A-B,
-A-B-A, repeated files, a hold with a later release, a rename, an attachment and an interruption, each in its own
-scratch daemon:
-
-```bash
-COLLECTOR_DOCBANK_BIN=$(python3 scripts/build_scratch_docbank.py) PYTHONPATH=src:tests python3 scripts/eval_docbank_history.py
-```
+Scenarios: `tests/docbank_*_scenarios.py`.
