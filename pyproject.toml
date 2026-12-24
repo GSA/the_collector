@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "the-collector"
-version = "0.1.0"
+version = "1.0.0"
 description = "Read-only external source connectors and content-addressed provenance bucket (collector.receipt/v1) feeding The Librarian."
 readme = "README.md"
 requires-python = ">=3.14"

@@ -290,6 +290,8 @@ Defined formally in [`schemas/collector-receipt-v1.schema.json`](../../schemas/c
 4. Anything that needs a new field or a changed meaning requires a new schema
    identifier (`collector.receipt/v2`), not a change to v1.
 5. The package stays stdlib-only (`dependencies = []`, Python `>=3.14`).
+6. Package versioning, the contract inventory, and breaking-change rules:
+   [Versioning and compatibility](../versioning-and-compatibility.md).
 
 ### Authoritative `upstream_version` Rules
 

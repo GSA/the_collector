@@ -452,6 +452,7 @@ stronger than the profile floor. Details: the architecture document, "Structured
 - Publishing original artifact bytes to a docbank vault: [`docs/docbank-primary-mode.md`](docs/docbank-primary-mode.md)
 - Publishing to a docbank vault: [`docs/docbank-publish.md`](docs/docbank-publish.md)
 - Replaying every retained revision to a docbank vault: [`docs/docbank-history.md`](docs/docbank-history.md)
+- Versioning policy, stable and experimental contracts: [`docs/versioning-and-compatibility.md`](docs/versioning-and-compatibility.md)
 - Contributing guide: [`CONTRIBUTING.md`](CONTRIBUTING.md)
 
 ## Development checks
