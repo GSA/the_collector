@@ -4,7 +4,7 @@ import re
 
 APP_NAME = "the_collector"
 APP_SLUG = "collector"
-APP_VERSION = "0.1.0"
+APP_VERSION = "1.0.0"
 
 # Receipt `origin.connector` values. Not sync domains: `email` covers both Gmail and EML.
 DROPBOX_CONNECTOR = "human-dropbox"

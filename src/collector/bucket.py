@@ -560,7 +560,7 @@ class CollectorBucket:
         if path.is_file() and not path.is_symlink():
             try:
                 loaded = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+            except OSError, ValueError:
                 return {}  # unreadable state is rebuilt by the next complete run
             if isinstance(loaded, dict):
                 return loaded
@@ -1100,7 +1100,14 @@ class CollectorBucket:
         return sorted(filtered, key=lambda r: (r["observed_at"], r["receipt_id"]))
 
     def verify(self) -> dict[str, int]:
-        """Verify every stored receipt and referenced SHA-256 blob on disk."""
+        """Verify every stored receipt and referenced SHA-256 blob on disk.
+
+        A directory without `collector-bucket.json` is not a bucket, so a mistyped path never verifies as an
+        empty, healthy one.
+        """
+        manifest_file = self._safe_subpath(BUCKET_MANIFEST)
+        if manifest_file.is_symlink() or not manifest_file.is_file():
+            raise BucketError(f"Not a collector bucket (missing {BUCKET_MANIFEST}): {self.root}")
         receipts = self.iter_receipts()
         blobs_checked = 0
         unretained = 0
