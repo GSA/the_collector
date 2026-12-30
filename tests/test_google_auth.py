@@ -32,6 +32,7 @@ from collector.google_auth import (
     normalize_readonly_scopes,
     save_google_token,
 )
+from collector.handling import detect_handling
 
 
 def _write_private_json(path: Path, payload: dict[str, Any], mode: int = 0o600) -> Path:
@@ -234,3 +235,34 @@ def test_google_health_report_and_cli_exit_codes(tmp_path: Path, capsys: pytest.
     assert payload["state"] == "ok"
     assert payload["sources"]["gdrive"]["state"] == "ok"
     assert payload["sources"]["gmail"]["state"] == "ok"
+
+    # 4. Partial receipt commit marks the cursor incomplete -> stale (exit 1) even though last_run_at is fresh.
+    partial = bucket.record(
+        connector=GMAIL_CONNECTOR,
+        origin_kind="declared-remote",
+        system="gmail",
+        instance="ops@example.org",
+        upstream_id="m-partial",
+        upstream_version="1700000000000",
+        locator="https://mail.google.com/mail/u/0/#inbox/m-partial",
+        artifact_bytes=b"{}",
+        artifact_filename="m-partial.json",
+        artifact_mime="application/json",
+        handling=detect_handling(b"{}", mime="application/json"),
+        scan_completeness="partial",
+    )
+    store.commit_batch(
+        GMAIL_CONNECTOR,
+        "gmail-history:me",
+        profile="default",
+        stored_receipts=[partial],
+        history_id="501",
+    )
+    rc_partial = cli_run(
+        ["google", "status", "--bucket", str(bucket.root), "--token", str(token_path), "--max-age-minutes", "60"]
+    )
+    assert rc_partial == 1
+    partial_payload = json.loads(capsys.readouterr().out)
+    assert partial_payload["state"] == "stale"
+    assert partial_payload["sources"]["gmail"]["state"] == "stale"
+    assert "partial" in partial_payload["sources"]["gmail"]["reason"]

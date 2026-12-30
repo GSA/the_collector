@@ -135,6 +135,20 @@ def test_parse_gmail_api_message_normalizes_body_and_attachments() -> None:
     assert parsed["body"] == "All good"
     assert parsed["attachments"] == [{"name": "report.txt", "mime": "text/plain", "size": 5, "att": "att-1"}]
 
+    # Externalized text/plain body part (attachmentId, no filename, no inline data) is fetched via callback.
+    ext_raw = {
+        "id": "m-ext",
+        "threadId": "thr-ext",
+        "payload": {
+            "mimeType": "multipart/alternative",
+            "headers": [{"name": "Subject", "value": "Large body"}],
+            "parts": [{"mimeType": "text/plain", "body": {"attachmentId": "body-att-1", "size": 18}}],
+        },
+    }
+    ext_parsed = parse_gmail_api_message(ext_raw, fetch_attachment=lambda aid: f"fetched:{aid}".encode())
+    assert ext_parsed["body"] == "fetched:body-att-1"
+    assert ext_parsed["attachments"] == []
+
 
 def test_gmail_rest_collect_history_initial_incremental_expired_and_failure_safety(tmp_path: Path) -> None:
     bucket = CollectorBucket(tmp_path / "bucket")
@@ -179,6 +193,10 @@ def test_gmail_rest_collect_history_initial_incremental_expired_and_failure_safe
                 raise urllib.error.HTTPError(
                     req.full_url, 500, "Server Error", http.client.HTTPMessage(), io.BytesIO(b"{}")
                 )
+            if mid not in state["messages"]:
+                raise urllib.error.HTTPError(
+                    req.full_url, 404, "Not Found", http.client.HTTPMessage(), io.BytesIO(b"{}")
+                )
             return json.dumps(state["messages"][mid]).encode()
         raise AssertionError(f"unexpected URL: {req.full_url}")
 
@@ -202,13 +220,22 @@ def test_gmail_rest_collect_history_initial_incremental_expired_and_failure_safe
     cursors = [c for c in store.load().values() if c.connector == "gmail"]
     assert cursors[0].history_id == "100"
 
-    # 3. Retry succeeds -> collects m2 and advances cursor to 120.
+    # 3. Retry succeeds with a permanently deleted message (404) alongside m2 -> skips 404, stores m2, advances to 120.
     state["fail_message_id"] = None
+    state["history_pages"] = {
+        None: {
+            "history": [
+                {"messagesAdded": [{"message": {"id": "m-deleted"}}, {"message": {"id": "m2"}}]},
+            ],
+            "historyId": "120",
+        },
+    }
     r2 = client.collect_history(bucket, fallback_query="newer_than:7d", max_results=10, cursor_store=store)
     assert r2["mode"] == "history"
     assert r2["start_history_id"] == "100"
     assert r2["history_id"] == "120"
     assert r2["created"] == 1
+    assert r2["deleted_skipped"] == 1
 
     # 4. Expired historyId (HTTP 404) -> falls back to bounded search, stores m3, advances cursor to 200.
     state["profile_history"] = "200"

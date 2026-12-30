@@ -79,13 +79,25 @@ def _gmail_headers_map(payload: Mapping[str, Any] | None) -> dict[str, str]:
     return headers
 
 
-def parse_gmail_api_message(raw: Mapping[str, Any]) -> dict[str, Any]:
+def parse_gmail_api_message(
+    raw: Mapping[str, Any],
+    *,
+    fetch_attachment: Callable[[str], bytes] | None = None,
+) -> dict[str, Any]:
     """Normalize a Gmail REST API `format=full` message into the collector's canonical message dict."""
     payload = raw.get("payload") if isinstance(raw.get("payload"), Mapping) else {}
     headers = _gmail_headers_map(payload)
     plain = ""
     html = ""
     attachments: list[dict[str, Any]] = []
+
+    def _part_text(body: Mapping[str, Any]) -> str:
+        if body.get("data"):
+            return _decode_urlsafe_b64(str(body["data"])).decode("utf-8", errors="replace")
+        att_id = body.get("attachmentId")
+        if att_id and fetch_attachment is not None:
+            return fetch_attachment(str(att_id)).decode("utf-8", errors="replace")
+        return ""
 
     def walk(part: Mapping[str, Any] | None) -> None:
         nonlocal plain, html
@@ -103,10 +115,10 @@ def parse_gmail_api_message(raw: Mapping[str, Any]) -> dict[str, Any]:
                     "att": str(att_id),
                 }
             )
-        elif part.get("mimeType") == "text/plain" and body.get("data") and not plain:
-            plain = _decode_urlsafe_b64(str(body["data"])).decode("utf-8", errors="replace")
-        elif part.get("mimeType") == "text/html" and body.get("data") and not html:
-            html = _decode_urlsafe_b64(str(body["data"])).decode("utf-8", errors="replace")
+        elif part.get("mimeType") == "text/plain" and not plain:
+            plain = _part_text(body)
+        elif part.get("mimeType") == "text/html" and not html:
+            html = _part_text(body)
         for sub in part.get("parts") or []:
             if isinstance(sub, Mapping):
                 walk(sub)
@@ -708,8 +720,15 @@ class GmailWebAppClient:
         stored: list[StoredReceipt] = []
         observed_versions: list[str | None] = []
         skipped_count = 0
+        deleted_skipped = 0
         for mid in target_ids:
-            msg = self.get_message(mid)
+            try:
+                msg = self.get_message(mid)
+            except EmailConnectorError as exc:
+                if mode == "history" and exc.status == 404:
+                    deleted_skipped += 1
+                    continue
+                raise
             internal_date = str(msg.get("internalDate") or "").strip() or None
             observed_versions.append(internal_date)
             raw_json = canonical_json_bytes(msg)
@@ -763,6 +782,7 @@ class GmailWebAppClient:
             "collected": len(stored),
             "created": sum(1 for item in stored if item.created),
             "skipped": skipped_count,
+            "deleted_skipped": deleted_skipped,
             "receipts": [
                 {
                     "receipt_id": item.receipt["receipt_id"],
@@ -870,13 +890,27 @@ class GmailRestClient(GmailWebAppClient):
         raw = self._get(f"/users/me/messages/{message_id}", {"format": "full"})
         if not isinstance(raw, Mapping):
             raise EmailConnectorError(f"Unexpected message payload for {message_id}")
-        return parse_gmail_api_message(raw)
+        return parse_gmail_api_message(
+            raw,
+            fetch_attachment=lambda att_id: self.get_attachment_bytes(message_id, att_id),
+        )
 
     def get_thread(self, thread_id: str) -> list[dict[str, Any]]:
         raw = self._get(f"/users/me/threads/{thread_id}", {"format": "full"})
         if not isinstance(raw, Mapping):
             raise EmailConnectorError(f"Unexpected thread payload for {thread_id}")
-        return [parse_gmail_api_message(m) for m in (raw.get("messages") or []) if isinstance(m, Mapping)]
+        messages: list[dict[str, Any]] = []
+        for entry in raw.get("messages") or []:
+            if not isinstance(entry, Mapping):
+                continue
+            mid = str(entry.get("id") or "")
+            messages.append(
+                parse_gmail_api_message(
+                    entry,
+                    fetch_attachment=(lambda att_id, m=mid: self.get_attachment_bytes(m, att_id)) if mid else None,
+                )
+            )
+        return messages
 
     def get_attachment_bytes(self, message_id: str, attachment_id: str) -> bytes:
         res = self._get(f"/users/me/messages/{message_id}/attachments/{attachment_id}")

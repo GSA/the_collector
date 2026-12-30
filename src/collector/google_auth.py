@@ -665,11 +665,23 @@ def _connector_cursor_health(
         return {"state": "stale", "reason": "never-run", "scopes": 0, "last_run_at": None, "age_seconds": None}
     latest_dt: dt.datetime | None = None
     latest_iso: str | None = None
+    incomplete_statuses: list[str] = []
     for cur in cursors:
+        if cur.status != "ok":
+            incomplete_statuses.append(cur.status)
         parsed = parse_upstream_timestamp(cur.last_run_at)
         if parsed is not None and (latest_dt is None or parsed > latest_dt):
             latest_dt = parsed
             latest_iso = cur.last_run_at
+    if incomplete_statuses:
+        age_seconds = max(0, int((now - latest_dt).total_seconds())) if latest_dt is not None else None
+        return {
+            "state": "stale",
+            "reason": f"cursor-incomplete:{','.join(sorted(set(incomplete_statuses)))}",
+            "scopes": len(cursors),
+            "last_run_at": latest_iso,
+            "age_seconds": age_seconds,
+        }
     if latest_dt is None:
         return {
             "state": "stale",
