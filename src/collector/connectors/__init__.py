@@ -108,6 +108,8 @@ def http_get_bytes(
     except urllib.error.HTTPError as exc:
         try:
             body = exc.read(MAX_ERROR_DETAIL_BYTES).decode("utf-8", errors="replace")
+        except OSError, http.client.HTTPException:
+            body = ""  # the status is known; a dropped body must not hide it from the caller's retry policy
         finally:
             exc.close()
         message = http_error_hint if http_error_hint is not None else body[:400]

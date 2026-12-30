@@ -76,6 +76,18 @@ class TransportFailureTests(unittest.TestCase):
         self.assertFalse(ctx.exception.retryable)
         self.assertEqual(ctx.exception.status, 503)
 
+    def test_connection_drop_while_reading_an_error_body_keeps_the_http_status(self) -> None:
+        class DroppedBody(io.BytesIO):
+            def read(self, size: int | None = -1) -> bytes:
+                raise ConnectionResetError(104, "Connection reset by peer")
+
+        def failing(req: urllib.request.Request, timeout: int) -> bytes:
+            raise urllib.error.HTTPError(req.full_url, 503, "Unavailable", Message(), DroppedBody())
+
+        with self.assertRaises(DriveError) as ctx:
+            http_get_bytes("https://example.org/api/x", headers={}, opener=failing, error_cls=DriveError)
+        self.assertEqual(ctx.exception.status, 503)
+
 
 class SelectUnretainedTests(unittest.TestCase):
     def _run(self, pages: list[list[str]], *, limit: int, hits: set[str], seen: set[str] | None = None):
