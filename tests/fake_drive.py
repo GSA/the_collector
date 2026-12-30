@@ -59,6 +59,8 @@ class FakeDrive:
         self.export_failures: dict[str, tuple[int, str]] = {}  # any other export refusal: status and raw body
         self.media_hook: Any = None
         self.changes_failures: list[int] = []  # HTTP statuses returned by successive /changes calls, then success
+        # One entry per upcoming request: an exception is raised as a transport failure, None lets it through.
+        self.transport_failures: list[BaseException | None] = []
 
     # -- mutation helpers (simulate upstream activity) --
     def put(self, m: dict[str, Any]) -> None:
@@ -82,6 +84,8 @@ class FakeDrive:
         self.calls.append((req.get_method(), req.full_url))
         assert req.get_method() == "GET"
         assert req.get_header("Authorization") == "Bearer synthetic-token"
+        if self.transport_failures and (failure := self.transport_failures.pop(0)) is not None:
+            raise failure
         parsed = urllib.parse.urlparse(req.full_url)
         qs = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
         path = parsed.path.removeprefix("/drive/v3")

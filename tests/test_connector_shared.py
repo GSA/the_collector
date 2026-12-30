@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import http.client
 import io
+import socket
+import ssl
 import tempfile
 import unittest
 import urllib.error
@@ -23,6 +26,55 @@ class ConnectorErrorStatusTests(unittest.TestCase):
         with self.assertRaises(DriveError) as ctx:
             http_get_bytes("https://example.org/api/x", headers={}, opener=failing, error_cls=DriveError)
         self.assertEqual(ctx.exception.status, 404)
+
+
+class TransportFailureTests(unittest.TestCase):
+    def _fail_with(self, exc: BaseException) -> DriveError:
+        def failing(req: urllib.request.Request, timeout: int) -> bytes:
+            raise exc
+
+        with self.assertRaises(DriveError) as ctx:
+            http_get_bytes("https://example.org/api/x", headers={}, opener=failing, error_cls=DriveError)
+        return ctx.exception
+
+    def test_transient_transport_drops_become_retryable_connector_errors(self) -> None:
+        reset = ConnectionResetError(104, "Connection reset by peer")
+        transient: list[BaseException] = [
+            reset,
+            urllib.error.URLError(reset),
+            urllib.error.URLError(ssl.SSLEOFError(8, "EOF occurred in violation of protocol")),
+            urllib.error.URLError(socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")),
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+            http.client.IncompleteRead(b"partial"),
+            TimeoutError("timed out"),
+            urllib.error.URLError(TimeoutError("timed out")),
+        ]
+        for exc in transient:
+            with self.subTest(exc=repr(exc)):
+                error = self._fail_with(exc)
+                self.assertTrue(error.retryable)
+                self.assertIsNone(error.status)
+
+    def test_permanent_transport_failures_are_not_retryable(self) -> None:
+        permanent: list[BaseException] = [
+            urllib.error.URLError(ssl.SSLCertVerificationError(1, "certificate verify failed")),
+            urllib.error.URLError(socket.gaierror(socket.EAI_NONAME, "Name or service not known")),
+            urllib.error.URLError("unknown url type: foo"),
+            http.client.InvalidURL("bad port"),
+            PermissionError(13, "Permission denied"),
+        ]
+        for exc in permanent:
+            with self.subTest(exc=repr(exc)):
+                self.assertFalse(self._fail_with(exc).retryable)
+
+    def test_http_status_errors_are_not_marked_as_transport_drops(self) -> None:
+        def failing(req: urllib.request.Request, timeout: int) -> bytes:
+            raise urllib.error.HTTPError(req.full_url, 503, "Unavailable", Message(), io.BytesIO(b"busy"))
+
+        with self.assertRaises(DriveError) as ctx:
+            http_get_bytes("https://example.org/api/x", headers={}, opener=failing, error_cls=DriveError)
+        self.assertFalse(ctx.exception.retryable)
+        self.assertEqual(ctx.exception.status, 503)
 
 
 class SelectUnretainedTests(unittest.TestCase):

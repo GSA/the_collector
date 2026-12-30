@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import http.client
+import ssl
+import urllib.error
 import urllib.parse
 from typing import Any
 
@@ -131,6 +134,61 @@ class ChangesFeedTests(ChangesBase):
         recovered = self.poll()
         self.assertEqual(recovered["scan_completeness"], "complete")
         self.assertEqual(len(recovered["created_receipts"]), 1)
+
+    def test_connection_reset_mid_poll_is_retried_without_losing_progress(self) -> None:
+        self.poll()
+        for n in range(3):  # enough changes for several /changes pages
+            self.add_pdf(f"new-{n}", f"fresh-{n}.pdf", "proj-f")
+        reset = ConnectionResetError(104, "Connection reset by peer")
+        eof = urllib.error.URLError(ssl.SSLEOFError(8, "EOF occurred in violation of protocol"))
+        self.api.transport_failures = [None, reset, eof]  # first page succeeds, then two drops
+        report = self.poll()
+        self.assertEqual(report["scan_completeness"], "complete")
+        self.assertEqual(len(report["created_receipts"]), 3)
+        self.assertEqual(self.sleeps, [1.0, 2.0])
+        self.assertTrue(report["changes"]["feeds"][0]["cursor_saved"])
+        self.assertEqual(self.poll()["created_receipts"], [])
+
+    def test_remote_disconnect_during_a_download_is_retried(self) -> None:
+        self.poll()
+        self.add_pdf("new-1", "fresh.pdf", "proj-f")
+        self.api.transport_failures = [None, http.client.RemoteDisconnected("closed without response")]
+        report = self.poll()
+        self.assertEqual(report["scan_completeness"], "complete")
+        self.assertEqual(len(report["created_receipts"]), 1)
+        self.assertEqual(self.sleeps, [1.0])
+
+    def test_persistent_connection_drops_keep_the_cursor_and_report_partial(self) -> None:
+        self.poll()
+        self.add_pdf("new-1", "fresh.pdf", "proj-f")
+        self.api.transport_failures = [ConnectionResetError(104, "reset")] * 3  # initial try plus two retries
+        failed = self.poll()
+        self.assertEqual(failed["scan_completeness"], "partial")
+        self.assertFalse(failed["changes"]["feeds"][0]["cursor_saved"])
+        self.assertEqual(self.sleeps, [1.0, 2.0])
+        recovered = self.poll()
+        self.assertEqual(recovered["scan_completeness"], "complete")
+        self.assertEqual(len(recovered["created_receipts"]), 1)
+
+    def test_permanent_client_errors_and_auth_failures_are_not_retried(self) -> None:
+        from collector.config import ConfigError
+        from collector.connectors.gdrive import DriveError
+
+        self.api.denied.add("file-1")
+        with self.assertRaises(DriveError):
+            self.client.get_file("file-1")
+        self.assertEqual(len(self.api.calls), 1)
+
+        def refused() -> str:
+            raise ConfigError("Google OAuth token refresh failed.")
+
+        calls: list[int] = []
+        client = DriveClient(
+            token_provider=refused, opener=lambda *_: calls.append(1) or b"{}", retries=2, sleeper=self.sleeps.append
+        )
+        with self.assertRaises(DriveError):
+            client.get_file("any-id")
+        self.assertEqual((calls, self.sleeps), ([], []))
 
     def test_failed_download_keeps_the_cursor_so_the_change_is_retried(self) -> None:
         self.poll()

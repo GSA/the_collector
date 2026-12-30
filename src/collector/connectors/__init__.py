@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import http.client
 import json
+import socket
+import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -30,11 +33,18 @@ MAX_ERROR_DETAIL_BYTES = 64 * 1024
 
 
 class ConnectorError(RuntimeError):
-    """Base connector failure. `status` is the HTTP status when the failure was an HTTP error."""
+    """Base connector failure. `status` is the HTTP status when the failure was an HTTP error.
 
-    def __init__(self, message: str, *, status: int | None = None, detail: str | None = None) -> None:
+    `retryable` marks a transient transport drop (connection reset, TLS EOF, timeout, temporary DNS failure);
+    callers with a retry policy may repeat the GET. HTTP responses and permanent failures are never retryable here.
+    """
+
+    def __init__(
+        self, message: str, *, status: int | None = None, detail: str | None = None, retryable: bool = False
+    ) -> None:
         super().__init__(message)
         self.status = status
+        self.retryable = retryable
         self.detail = detail  # the start of the HTTP error body, for connectors that classify a refusal
 
 
@@ -62,6 +72,23 @@ def default_http_opener(req: urllib.request.Request, timeout: int) -> bytes:
     return default_http_response_opener(req, timeout).body
 
 
+def is_transient_transport_error(exc: BaseException) -> bool:
+    """True for a dropped or stalled connection that a repeat GET can reasonably survive.
+
+    Connection resets and aborts, timeouts, TLS EOF, `RemoteDisconnected`/short reads and temporary DNS failures
+    are transient. Certificate failures, unknown hosts, bad URLs and other `OSError`s are permanent.
+    """
+    if isinstance(exc, urllib.error.URLError):
+        return is_transient_transport_error(exc.reason) if isinstance(exc.reason, BaseException) else False
+    if isinstance(exc, socket.gaierror):
+        return exc.errno == socket.EAI_AGAIN
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return False
+    if isinstance(exc, ConnectionError | TimeoutError | ssl.SSLEOFError | ssl.SSLZeroReturnError):
+        return True
+    return isinstance(exc, http.client.HTTPException) and not isinstance(exc, http.client.InvalidURL)
+
+
 def http_get_bytes(
     url: str,
     *,
@@ -85,8 +112,11 @@ def http_get_bytes(
             exc.close()
         message = http_error_hint if http_error_hint is not None else body[:400]
         raise error_cls(f"HTTP {exc.code} GET {parsed.path}: {message}", status=exc.code, detail=body) from exc
-    except urllib.error.URLError as exc:
-        raise error_cls(f"Network error GET {parsed.path}: {exc.reason}") from exc
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+        reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+        error = error_cls(f"Network error GET {parsed.path}: {reason}")
+        error.retryable = is_transient_transport_error(exc)
+        raise error from exc
 
 
 def http_get_json(

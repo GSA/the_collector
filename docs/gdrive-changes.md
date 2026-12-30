@@ -36,7 +36,9 @@ among them). My Drive folders share one feed; each shared drive has its own feed
 
 ## Rate limits, server errors, and exit status
 
-HTTP 429 and 5xx responses back off (1, 2, 4, 8 seconds, at most 60) and retry up to four times. A failure that
+HTTP 429 and 5xx responses, and transient connection drops (reset by peer, TLS EOF, remote disconnect, timeout,
+temporary DNS failure), back off (1, 2, 4, 8 seconds, at most 60) and retry up to four times. Authentication
+failures, other 4xx responses, certificate errors and unknown hosts are not retried. A failure that
 persists, or any change that cannot be collected, makes the run `partial` and exits `1`. **The saved token does not
 move past a change that failed**: the next poll reads the same changes again, and unchanged files cost nothing.
 

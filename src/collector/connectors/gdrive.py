@@ -75,13 +75,17 @@ class DriveClient:
         self.api_calls = 0  # every HTTP attempt, retries included
 
     def _attempt[T](self, call: Callable[[], T]) -> T:
-        """Run one GET; with `retries` set, rate limits (429) and 5xx responses back off and retry."""
+        """Run one GET; with `retries` set, rate limits (429), 5xx responses and transient connection drops back off.
+
+        Auth failures, other HTTP errors and permanent transport failures raise at once.
+        """
         for attempt in range(self._retries + 1):
             self.api_calls += 1
             try:
                 return call()
             except DriveError as exc:
-                if exc.status not in GDRIVE_RETRY_STATUSES or attempt >= self._retries:
+                transient = exc.status in GDRIVE_RETRY_STATUSES or (exc.status is None and exc.retryable)
+                if not transient or attempt >= self._retries:
                     raise
                 self._sleep(float(min(2**attempt, GDRIVE_MAX_BACKOFF_SECONDS)))
         raise AssertionError("unreachable")  # pragma: no cover
