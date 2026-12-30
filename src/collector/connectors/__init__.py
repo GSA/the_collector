@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import http.client
+import io
 import json
+import ssl
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -60,6 +64,125 @@ def default_http_response_opener(req: urllib.request.Request, timeout: int) -> H
 
 def default_http_opener(req: urllib.request.Request, timeout: int) -> bytes:
     return default_http_response_opener(req, timeout).body
+
+
+class KeepAliveHttpOpener:
+    """Thread-safe GET-only HTTP/HTTPS opener that reuses persistent connections per origin.
+
+    Raises `urllib.error.HTTPError` and `urllib.error.URLError` so it drops directly into
+    `http_get_bytes` and `http_get_json`. Stale pooled connections that drop mid-request are
+    discarded and reconnected once transparently.
+    """
+
+    def __init__(
+        self,
+        *,
+        ssl_context: ssl.SSLContext | None = None,
+        connection_factory: Callable[[str, str, int, int], http.client.HTTPConnection] | None = None,
+        max_redirects: int = 5,
+    ) -> None:
+        self._ssl_context = ssl_context or ssl.create_default_context()
+        self._connection_factory = connection_factory
+        self._max_redirects = max(0, max_redirects)
+        self._lock = threading.Lock()
+        self._conns: dict[tuple[str, str, int], http.client.HTTPConnection] = {}
+
+    def _new_conn(self, scheme: str, host: str, port: int, timeout: int) -> http.client.HTTPConnection:
+        if self._connection_factory is not None:
+            return self._connection_factory(scheme, host, port, timeout)
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=timeout, context=self._ssl_context)
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+
+    def close(self) -> None:
+        with self._lock:
+            for conn in self._conns.values():
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            self._conns.clear()
+
+    def _drop_conn(self, key: tuple[str, str, int], conn: http.client.HTTPConnection) -> None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        if self._conns.get(key) is conn:
+            del self._conns[key]
+
+    def _request_once(
+        self,
+        url: str,
+        headers: Mapping[str, str],
+        timeout: int,
+    ) -> tuple[int, str, http.client.HTTPMessage, bytes]:
+        parsed = urllib.parse.urlparse(url)
+        scheme = parsed.scheme.lower()
+        if scheme not in {"https", "http"} or not parsed.hostname:
+            raise urllib.error.URLError(f"Unsupported URL: {url!r}")
+        port = parsed.port or (443 if scheme == "https" else 80)
+        key = (scheme, parsed.hostname, port)
+        target = parsed.path or "/"
+        if parsed.query:
+            target = f"{target}?{parsed.query}"
+        req_headers = {"Connection": "keep-alive", **headers}
+
+        with self._lock:
+            for attempt in range(2):
+                reused = key in self._conns
+                conn = self._conns.get(key)
+                if conn is None:
+                    conn = self._new_conn(scheme, parsed.hostname, port, timeout)
+                    self._conns[key] = conn
+                else:
+                    conn.timeout = timeout
+                try:
+                    conn.request("GET", target, headers=req_headers)
+                    resp = conn.getresponse()
+                    body = resp.read()
+                    status = int(resp.status)
+                    reason = resp.reason
+                    resp_headers = resp.headers
+                    if resp.will_close or str(resp.getheader("Connection") or "").lower() == "close":
+                        self._drop_conn(key, conn)
+                    return status, reason, resp_headers, body
+                except (
+                    http.client.RemoteDisconnected,
+                    http.client.CannotSendRequest,
+                    http.client.BadStatusLine,
+                    BrokenPipeError,
+                    ConnectionResetError,
+                ) as exc:
+                    self._drop_conn(key, conn)
+                    if reused and attempt == 0:
+                        continue
+                    raise urllib.error.URLError(exc) from exc
+                except (OSError, http.client.HTTPException) as exc:
+                    self._drop_conn(key, conn)
+                    raise urllib.error.URLError(exc) from exc
+        raise urllib.error.URLError("Connection failed")  # pragma: no cover
+
+    def __call__(self, req: urllib.request.Request, timeout: int) -> bytes:
+        if req.get_method() != "GET":
+            raise ValueError(f"Connectors are strictly read-only; refused HTTP {req.get_method()}")
+        current_url = req.full_url
+        headers = dict(req.header_items())
+        for _ in range(self._max_redirects + 1):
+            status, reason, resp_headers, body = self._request_once(current_url, headers, timeout)
+            if status in {301, 302, 303, 307, 308}:
+                location = resp_headers.get("Location")
+                if not location:
+                    break
+                next_url = urllib.parse.urljoin(current_url, location)
+                if urllib.parse.urlparse(next_url).hostname != urllib.parse.urlparse(current_url).hostname:
+                    headers = {k: v for k, v in headers.items() if k.lower() != "authorization"}
+                current_url = next_url
+                continue
+            if status >= 400:
+                raise urllib.error.HTTPError(current_url, status, reason, resp_headers, io.BytesIO(body))
+            return body
+        raise urllib.error.URLError(f"Too many redirects for {req.full_url}")
 
 
 def http_get_bytes(
