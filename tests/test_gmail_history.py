@@ -1,0 +1,299 @@
+"""Tests for KeepAliveHttpOpener, direct GmailRestClient, and Gmail historyId incremental collection."""
+
+from __future__ import annotations
+
+import base64
+import http.client
+import io
+import json
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from collector.bucket import CollectorBucket
+from collector.cli import run as cli_run
+from collector.connectors import KeepAliveHttpOpener
+from collector.connectors.email import (
+    EmailConnectorError,
+    GmailRestClient,
+    GmailWebAppClient,
+    parse_gmail_api_message,
+)
+from collector.constants import GOOGLE_GMAIL_READONLY_SCOPE
+from collector.cursors import CursorStore
+from collector.google_auth import GoogleTokenRecord, save_google_token
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def _api_message(
+    mid: str,
+    *,
+    subject: str = "Hello",
+    body: str = "Plain body",
+    history_id: str = "101",
+    internal_date: str = "1700000000000",
+    attachment_id: str | None = None,
+) -> dict[str, Any]:
+    parts: list[dict[str, Any]] = [
+        {"mimeType": "text/plain", "body": {"data": _b64url(body.encode("utf-8"))}},
+    ]
+    if attachment_id:
+        parts.append(
+            {
+                "filename": "report.txt",
+                "mimeType": "text/plain",
+                "body": {"attachmentId": attachment_id, "size": 5},
+            }
+        )
+    return {
+        "id": mid,
+        "threadId": f"thr-{mid}",
+        "internalDate": internal_date,
+        "historyId": history_id,
+        "labelIds": ["INBOX"],
+        "payload": {
+            "mimeType": "multipart/mixed",
+            "headers": [
+                {"name": "From", "value": "alice@example.org"},
+                {"name": "To", "value": "bob@example.org"},
+                {"name": "Subject", "value": subject},
+                {"name": "Date", "value": "Tue, 14 Nov 2023 22:13:20 +0000"},
+            ],
+            "parts": parts,
+        },
+    }
+
+
+def test_keepalive_opener_reuses_connection_and_reconnects_on_drop() -> None:
+    created = 0
+    calls = 0
+
+    class _FakeResp:
+        def __init__(self, payload: bytes) -> None:
+            self.status = 200
+            self.reason = "OK"
+            self.headers = http.client.HTTPMessage()
+            self.will_close = False
+            self._payload = payload
+
+        def getheader(self, name: str, default: str | None = None) -> str | None:
+            return default
+
+        def read(self) -> bytes:
+            return self._payload
+
+    class _FakeConn:
+        def __init__(self) -> None:
+            self.timeout = 60
+            self.closed = False
+            self.requests = 0
+
+        def request(self, method: str, target: str, headers: dict[str, str]) -> None:
+            nonlocal calls
+            calls += 1
+            self.requests += 1
+            if calls == 3:
+                raise http.client.RemoteDisconnected("peer dropped idle socket")
+
+        def getresponse(self) -> _FakeResp:
+            return _FakeResp(b'{"ok": true}')
+
+        def close(self) -> None:
+            self.closed = True
+
+    def factory(scheme: str, host: str, port: int, timeout: int) -> Any:
+        nonlocal created
+        created += 1
+        return _FakeConn()
+
+    opener = KeepAliveHttpOpener(connection_factory=factory)
+    req = urllib.request.Request("https://example.org/test", method="GET")
+    assert opener(req, 30) == b'{"ok": true}'
+    assert opener(req, 30) == b'{"ok": true}'
+    assert created == 1  # reused connection
+
+    # 3rd call hits RemoteDisconnected on reused socket -> transparently reconnects and succeeds.
+    assert opener(req, 30) == b'{"ok": true}'
+    assert created == 2
+
+    with pytest.raises(ValueError, match="read-only"):
+        opener(urllib.request.Request("https://example.org/test", method="POST"), 30)
+
+
+def test_parse_gmail_api_message_normalizes_body_and_attachments() -> None:
+    parsed = parse_gmail_api_message(_api_message("m1", subject="Status", body="All good", attachment_id="att-1"))
+    assert parsed["id"] == "m1"
+    assert parsed["thread"] == "thr-m1"
+    assert parsed["subject"] == "Status"
+    assert parsed["body"] == "All good"
+    assert parsed["attachments"] == [{"name": "report.txt", "mime": "text/plain", "size": 5, "att": "att-1"}]
+
+
+def test_gmail_rest_collect_history_initial_incremental_expired_and_failure_safety(tmp_path: Path) -> None:
+    bucket = CollectorBucket(tmp_path / "bucket")
+    bucket.initialize()
+    store = CursorStore(bucket)
+
+    state: dict[str, Any] = {
+        "profile_history": "100",
+        "history_pages": {},
+        "history_404": False,
+        "fail_message_id": None,
+        "search_ids": ["m1"],
+        "messages": {
+            "m1": _api_message("m1", subject="Initial", history_id="100", attachment_id="a1"),
+            "m2": _api_message("m2", subject="Incremental", history_id="120"),
+            "m3": _api_message("m3", subject="After Expiry", history_id="200"),
+        },
+    }
+
+    def fake_opener(req: urllib.request.Request, timeout: int) -> bytes:
+        parsed = urllib.parse.urlparse(req.full_url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        path = parsed.path
+        if path.endswith("/users/me/profile"):
+            return json.dumps({"emailAddress": "ops@example.org", "historyId": state["profile_history"]}).encode()
+        if path.endswith("/users/me/history"):
+            if state["history_404"]:
+                raise urllib.error.HTTPError(
+                    req.full_url, 404, "Not Found", http.client.HTTPMessage(), io.BytesIO(b"{}")
+                )
+            token = (qs.get("pageToken") or [None])[0]
+            page = state["history_pages"].get(token, {"history": [], "historyId": state["profile_history"]})
+            return json.dumps(page).encode()
+        if path.endswith("/users/me/messages"):
+            msgs = [{"id": mid, "threadId": f"thr-{mid}"} for mid in state["search_ids"]]
+            return json.dumps({"messages": msgs}).encode()
+        if "/attachments/" in path:
+            return json.dumps({"data": _b64url(b"hello")}).encode()
+        if "/users/me/messages/" in path:
+            mid = path.rsplit("/", 1)[-1]
+            if state["fail_message_id"] == mid:
+                raise urllib.error.HTTPError(
+                    req.full_url, 500, "Server Error", http.client.HTTPMessage(), io.BytesIO(b"{}")
+                )
+            return json.dumps(state["messages"][mid]).encode()
+        raise AssertionError(f"unexpected URL: {req.full_url}")
+
+    client = GmailRestClient(token_provider=lambda: "tok-1", opener=fake_opener, retries=0)
+
+    # 1. Initial run: no cursor -> snapshots profile historyId=100, runs bounded fallback query, stores m1.
+    r1 = client.collect_history(bucket, fallback_query="newer_than:7d", max_results=10, cursor_store=store)
+    assert r1["mode"] == "fallback"
+    assert r1["fallback_reason"] == "initial-cursor"
+    assert r1["history_id"] == "100"
+    assert r1["created"] == 1
+
+    # 2. Failed fetch mid-history must NOT advance the saved historyId cursor.
+    state["profile_history"] = "120"
+    state["history_pages"] = {
+        None: {"history": [{"messagesAdded": [{"message": {"id": "m2"}}]}], "historyId": "120"},
+    }
+    state["fail_message_id"] = "m2"
+    with pytest.raises(EmailConnectorError):
+        client.collect_history(bucket, fallback_query="newer_than:7d", max_results=10, cursor_store=store)
+    cursors = [c for c in store.load().values() if c.connector == "gmail"]
+    assert cursors[0].history_id == "100"
+
+    # 3. Retry succeeds -> collects m2 and advances cursor to 120.
+    state["fail_message_id"] = None
+    r2 = client.collect_history(bucket, fallback_query="newer_than:7d", max_results=10, cursor_store=store)
+    assert r2["mode"] == "history"
+    assert r2["start_history_id"] == "100"
+    assert r2["history_id"] == "120"
+    assert r2["created"] == 1
+
+    # 4. Expired historyId (HTTP 404) -> falls back to bounded search, stores m3, advances cursor to 200.
+    state["profile_history"] = "200"
+    state["history_404"] = True
+    state["search_ids"] = ["m3"]
+    r3 = client.collect_history(bucket, fallback_query="newer_than:7d", max_results=10, cursor_store=store)
+    assert r3["mode"] == "fallback"
+    assert r3["fallback_reason"] == "history-expired"
+    assert r3["history_id"] == "200"
+    assert r3["created"] == 1
+
+
+def test_webapp_client_history_fallback_and_cli_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bucket = CollectorBucket(tmp_path / "bucket")
+    bucket.initialize()
+    store = CursorStore(bucket)
+
+    def webapp_opener(req: urllib.request.Request, timeout: int) -> bytes:
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(req.full_url).query)
+        action = qs["action"][0]
+        if action == "whoami":
+            return json.dumps({"emailAddress": "ops@example.org", "historyId": "50"}).encode()
+        if action == "search":
+            return json.dumps({"messages": [{"id": "w1"}], "next": None}).encode()
+        if action == "history":
+            return json.dumps({"messageIds": ["w2"], "historyId": "55", "next": None}).encode()
+        if action == "get":
+            mid = qs["id"][0]
+            return json.dumps(
+                {
+                    "id": mid,
+                    "thread": f"t-{mid}",
+                    "internalDate": "1700000000000",
+                    "historyId": "55",
+                    "labels": ["INBOX"],
+                    "subject": f"Msg {mid}",
+                    "from": "a@example.org",
+                    "to": "b@example.org",
+                    "date": "Tue, 14 Nov 2023 22:13:20 +0000",
+                    "body": "Body",
+                    "html": "",
+                    "attachments": [],
+                }
+            ).encode()
+        raise AssertionError(action)
+
+    web_client = GmailWebAppClient(
+        webapp_url="https://script.google.com/macros/s/test/exec",
+        token_provider=lambda: "tok",
+        opener=webapp_opener,
+    )
+    first = web_client.collect_history(bucket, fallback_query="in:inbox", max_results=5, cursor_store=store)
+    assert first["mode"] == "fallback"
+    assert first["history_id"] == "50"
+    second = web_client.collect_history(bucket, fallback_query="in:inbox", max_results=5, cursor_store=store)
+    assert second["mode"] == "history"
+    assert second["history_id"] == "55"
+    assert second["created"] == 1
+
+    # Verify CLI `email collect --history` routes cleanly when shared google-token.json has gmail.readonly.
+    token_path = tmp_path / "google-token.json"
+    save_google_token(
+        GoogleTokenRecord(
+            access_token="acc",
+            refresh_token="ref",
+            expires_at="2099-01-01T00:00:00Z",
+            scopes=(GOOGLE_GMAIL_READONLY_SCOPE,),
+        ),
+        token_path,
+    )
+    monkeypatch.setenv("COLLECTOR_GOOGLE_OAUTH_TOKEN", str(token_path))
+    monkeypatch.setattr(
+        GmailRestClient,
+        "collect_history",
+        lambda self, *a, **kw: {
+            "mode": "history",
+            "history_id": "99",
+            "collected": 0,
+            "created": 0,
+            "skipped": 0,
+            "receipts": [],
+        },
+    )
+    rc = cli_run(["email", "collect", "--bucket", str(bucket.root), "--history"])
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out)["history_id"] == "99"

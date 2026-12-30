@@ -29,6 +29,7 @@ from collector.config import (
     load_servicenow_config,
     token_provider,
 )
+from collector.connectors import KeepAliveHttpOpener
 from collector.connectors.atlassian import (
     AtlassianClient,
     AtlassianError,
@@ -40,6 +41,7 @@ from collector.connectors.atlassian import (
 from collector.connectors.dropbox import DropboxError, scan_dropbox
 from collector.connectors.email import (
     EmailConnectorError,
+    GmailRestClient,
     GmailWebAppClient,
     collect_local_eml,
     list_local_eml,
@@ -67,6 +69,10 @@ from collector.constants import (
     GDRIVE_COLLECTIONS,
     GDRIVE_DEFAULT_COLLECT_LIMIT,
     GDRIVE_MAX_RETRIES,
+    GMAIL_MAX_RETRIES,
+    GOOGLE_DEFAULT_MAX_AGE_SECONDS,
+    GOOGLE_DRIVE_READONLY_SCOPE,
+    GOOGLE_GMAIL_READONLY_SCOPE,
     INVENTORY_DEFAULT_LIMIT,
     INVENTORY_PLATFORMS,
     INVENTORY_STATES,
@@ -92,6 +98,12 @@ from collector.federation import (
     resolve,
     sync_peers,
     validate_peers,
+)
+from collector.google_auth import (
+    GoogleOAuthTokenProvider,
+    google_health_report,
+    has_google_oauth_token,
+    interactive_google_login,
 )
 from collector.handling import HandlingFloor
 from collector.instance import (
@@ -417,21 +429,37 @@ def _collect_and_print(
 
 def _build_gmail_client(config_file: str | None, rclone_remote_override: str | None) -> GmailWebAppClient:
     cfg = load_mail_config(config_file=config_file)
+    opener = KeepAliveHttpOpener()
+    if not rclone_remote_override and has_google_oauth_token(required_scope=GOOGLE_GMAIL_READONLY_SCOPE):
+        provider = GoogleOAuthTokenProvider(required_scopes=(GOOGLE_GMAIL_READONLY_SCOPE,))
+        return GmailRestClient(token_provider=provider, opener=opener, retries=GMAIL_MAX_RETRIES)
+
     webapp_url = cfg.get("webapp_url")
+    if not webapp_url and cfg.get("bearer_token"):
+        return GmailRestClient(
+            token_provider=lambda: str(cfg["bearer_token"]),
+            opener=opener,
+            retries=GMAIL_MAX_RETRIES,
+        )
     if not webapp_url:
         raise EmailConnectorError(
-            "Gmail web app not configured. Run: collector email setup <https://script.google.com/.../exec>"
+            "Gmail not configured. Run: collector google login (direct Gmail API) "
+            "or collector email setup <https://script.google.com/.../exec>"
         )
+    if not rclone_remote_override and not cfg.get("bearer_token") and not cfg.get("rclone_remote"):
+        if has_google_oauth_token():
+            provider = GoogleOAuthTokenProvider()
+            return GmailWebAppClient(webapp_url=webapp_url, token_provider=provider, opener=opener)
     token_fn = token_provider(
         bearer_token=cfg.get("bearer_token"),
         rclone_remote=rclone_remote_override or cfg.get("rclone_remote"),
         error_cls=EmailConnectorError,
         missing=(
-            "No Gmail OAuth token source configured. Set COLLECTOR_MAIL_RCLONE_REMOTE (or MAIL_RCLONE_REMOTE) "
-            "or COLLECTOR_MAIL_BEARER_TOKEN."
+            "No Gmail OAuth token source configured. Run collector google login, or set "
+            "COLLECTOR_MAIL_RCLONE_REMOTE (or MAIL_RCLONE_REMOTE) or COLLECTOR_MAIL_BEARER_TOKEN."
         ),
     )
-    return GmailWebAppClient(webapp_url=webapp_url, token_provider=token_fn)
+    return GmailWebAppClient(webapp_url=webapp_url, token_provider=token_fn, opener=opener)
 
 
 def _build_atlassian_client(config_file: str | None) -> AtlassianClient:
@@ -456,16 +484,25 @@ def _build_servicenow_client(config_file: str | None) -> ServiceNowClient:
 
 def _build_gdrive_client(config_file: str | None, rclone_remote_override: str | None) -> DriveClient:
     cfg = load_gdrive_config(config_file=config_file)
+    opener = KeepAliveHttpOpener()
+    if (
+        not rclone_remote_override
+        and not cfg.get("bearer_token")
+        and not cfg.get("rclone_remote")
+        and has_google_oauth_token(required_scope=GOOGLE_DRIVE_READONLY_SCOPE)
+    ):
+        provider = GoogleOAuthTokenProvider(required_scopes=(GOOGLE_DRIVE_READONLY_SCOPE,))
+        return DriveClient(token_provider=provider, opener=opener, retries=GDRIVE_MAX_RETRIES)
     token_fn = token_provider(
         bearer_token=cfg.get("bearer_token"),
         rclone_remote=rclone_remote_override or cfg.get("rclone_remote"),
         error_cls=ConfigError,
         missing=(
-            "No Google Drive read-only token source configured. Set COLLECTOR_GDRIVE_RCLONE_REMOTE "
-            "or COLLECTOR_GDRIVE_BEARER_TOKEN (gdrive.env, mode 0600)."
+            "No Google Drive read-only token source configured. Run collector google login, or set "
+            "COLLECTOR_GDRIVE_RCLONE_REMOTE or COLLECTOR_GDRIVE_BEARER_TOKEN (gdrive.env, mode 0600)."
         ),
     )
-    return DriveClient(token_provider=token_fn, retries=GDRIVE_MAX_RETRIES)
+    return DriveClient(token_provider=token_fn, opener=opener, retries=GDRIVE_MAX_RETRIES)
 
 
 def _gdrive_allowed_roots(profile: ProfileConfig | None) -> list[str] | None:
@@ -820,6 +857,56 @@ def _register_dropbox_command(sub: argparse._SubParsersAction[argparse.ArgumentP
     )
 
 
+def _register_google_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """`google login` and `google status`: shared read-only Google OAuth client and unified health check."""
+    p_google = sub.add_parser(
+        "google",
+        help="Shared read-only Google OAuth (Drive + Gmail) login and unified health status",
+        parents=[_P_PROFILE],
+    )
+    g_sub = p_google.add_subparsers(dest="action", required=True)
+
+    g_login = g_sub.add_parser(
+        "login",
+        help="Sign in once with read-only Google OAuth scopes (drive.readonly, gmail.readonly)",
+        parents=[_P_PROFILE],
+    )
+    g_login.add_argument(
+        "--credentials",
+        help="Path to 0600 Google OAuth client JSON (default: ~/.config/the_collector/google-oauth.json)",
+    )
+    g_login.add_argument(
+        "--token",
+        help="Path to write 0600 Google OAuth token JSON (default: ~/.config/the_collector/google-token.json)",
+    )
+    g_login.add_argument(
+        "--scope",
+        action="append",
+        default=[],
+        dest="scopes",
+        help="Read-only scope to request (repeatable: drive.readonly, gmail.readonly; default: both)",
+    )
+    g_login.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Print the authorization URL instead of launching a local browser",
+    )
+
+    g_status = g_sub.add_parser(
+        "status",
+        help="Report unified ok / stale / needs-login health for Google Drive and Gmail",
+        parents=[_P_BUCKET, _P_PROFILE],
+    )
+    g_status.add_argument("--token", help="Path to 0600 Google OAuth token JSON")
+    g_status.add_argument(*_CURSOR_STATE_FLAG[:1], **_CURSOR_STATE_FLAG[1])
+    g_status.add_argument(
+        "--max-age-minutes",
+        type=int,
+        default=GOOGLE_DEFAULT_MAX_AGE_SECONDS // 60,
+        help="Maximum cursor age in minutes before a source is marked stale (default: 60)",
+    )
+
+
 def _register_gdrive_command(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """`gdrive collect`."""
     p_gdrive = sub.add_parser(
@@ -890,7 +977,12 @@ def _register_email_commands(sub: argparse._SubParsersAction[argparse.ArgumentPa
         parents=[_P_BUCKET, _P_PROFILE, _P_NO_ATTACH, _P_HANDLING, _P_INCREMENTAL, _P_RCLONE],
     )
     e_collect.add_argument("--id", action="append", default=[], dest="message_ids", help="Message ID (repeatable)")
-    e_collect.add_argument("--query", help="Gmail query to collect")
+    e_collect.add_argument("--query", help="Gmail query to collect (or fallback query when using --history)")
+    e_collect.add_argument(
+        "--history",
+        action="store_true",
+        help="Poll the Gmail historyId feed incrementally (falls back to bounded --query on first run or expiry)",
+    )
     e_collect.add_argument("--max", type=int, default=25, dest="limit")
 
     e_eml_list = e_sub.add_parser("eml-list", help="List local .eml files in a directory", parents=[_P_PROFILE])
@@ -1215,6 +1307,7 @@ def build_parser() -> argparse.ArgumentParser:
     _register_bucket_commands(sub)
     _register_status_command(sub)
     _register_dropbox_command(sub)
+    _register_google_commands(sub)
     _register_gdrive_command(sub)
     _register_email_commands(sub)
     _register_jira_commands(sub)
@@ -1799,8 +1892,23 @@ def _run_email_domain(args: argparse.Namespace, active_profile: ProfileConfig | 
         rendered = [message_to_markdown(m).rstrip() for m in client.get_thread(args.thread_id)]
         print("\n\n---\n\n".join(rendered))
     elif args.action == "collect":
+        if args.history:
+            ctx = _collect_context(args, active_profile)
+            report = client.collect_history(
+                ctx.bucket,
+                fallback_query=args.query or "",
+                max_results=args.limit,
+                include_attachments=not args.no_attachments,
+                floor=ctx.floor,
+                full_rescan=args.full_rescan,
+                overlap_seconds=args.overlap_seconds,
+                profile=cursor_profile_name,
+                cursor_store=ctx.cursor_store,
+            )
+            _print_json(report)
+            return 0
         if not args.message_ids and not args.query:
-            raise EmailConnectorError("Specify --id <ID> or --query <QUERY> for email collect")
+            raise EmailConnectorError("Specify --id <ID>, --query <QUERY>, or --history for email collect")
         _collect_and_print(
             args,
             active_profile,
@@ -1817,6 +1925,40 @@ def _run_email_domain(args: argparse.Namespace, active_profile: ProfileConfig | 
             _GMAIL_ROWS,
         )
     return 0
+
+
+def _run_google_domain(args: argparse.Namespace, active_profile: ProfileConfig | None, cursor_profile_name: str) -> int:
+    if args.action == "login":
+        result = interactive_google_login(
+            credentials_path=args.credentials,
+            token_path=args.token,
+            scopes=args.scopes or None,
+            open_browser=not args.no_browser,
+            url_callback=lambda url: print(f"Open this URL to authorize The Collector:\n{url}", file=sys.stderr),
+        )
+        _print_json(result)
+        return 0
+
+    raw_bucket = (args.bucket or os.environ.get(ENV_DEFAULT_BUCKET, "")).strip()
+    bucket = (
+        CollectorBucket(Path(raw_bucket))
+        if raw_bucket
+        else (CollectorBucket(active_profile.bucket_dir) if active_profile else None)
+    )
+    store = (
+        _resolve_cursor_store(bucket, args.cursor_state, profile=active_profile)
+        if (bucket or args.cursor_state)
+        else None
+    )
+    report = google_health_report(
+        bucket=bucket,
+        cursor_store=store,
+        profile=cursor_profile_name if (active_profile or args.profile) else None,
+        token_path=args.token,
+        max_age_seconds=max(1, int(args.max_age_minutes)) * 60,
+    )
+    _print_json(report)
+    return 0 if report["state"] == "ok" else 1
 
 
 def _run_jira_domain(args: argparse.Namespace, active_profile: ProfileConfig | None, cursor_profile_name: str) -> int:
@@ -1950,6 +2092,7 @@ _PRE_PROFILE_HANDLERS = {
 _DOMAIN_HANDLERS = {
     "bucket": _run_bucket_domain,
     "dropbox": _run_dropbox_domain,
+    "google": _run_google_domain,
     "gdrive": _run_gdrive_domain,
     "email": _run_email_domain,
     "jira": _run_jira_domain,
