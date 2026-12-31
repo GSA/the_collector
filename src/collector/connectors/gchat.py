@@ -10,9 +10,10 @@ from __future__ import annotations
 import copy
 import datetime as dt
 import hashlib
+import itertools
 import time
 import urllib.parse
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -41,7 +42,6 @@ from collector.constants import (
     GCHAT_MAX_ATTACHMENT_BYTES,
     GCHAT_MAX_BACKOFF_SECONDS,
     GCHAT_MAX_CONVERSATION_MESSAGES,
-    GCHAT_MAX_EVENT_PAGES,
     GCHAT_MAX_PAGE_SIZE,
     GCHAT_PAGE_SIZE,
     GCHAT_RETRY_STATUSES,
@@ -57,6 +57,7 @@ from collector.cursors import (
     build_scope_key,
     compute_effective_watermark,
     normalize_watermark_iso,
+    parse_upstream_timestamp,
     preflight_upstream_version,
 )
 from collector.handling import DEFAULT_FLOOR, HandlingFloor, guess_mime, sanitize_filename
@@ -127,19 +128,19 @@ class GchatRestClient:
             raise GchatError(f"Unexpected payload from Google Chat API {path}")
         return payload
 
-    def _paged(self, path: str, key: str, params: Mapping[str, Any], *, limit: int) -> list[dict[str, Any]]:
-        items: list[dict[str, Any]] = []
+    def _iter_paged(self, path: str, key: str, params: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
         token: str | None = None
         seen_tokens: set[str] = set()
-        while len(items) < limit:
-            page_size = max(1, min(GCHAT_MAX_PAGE_SIZE, limit - len(items)))
-            page = self._get(path, {**params, "pageSize": page_size, "pageToken": token})
-            items.extend(item for item in page.get(key) or [] if isinstance(item, dict))
+        while True:
+            page = self._get(path, {**params, "pageSize": GCHAT_MAX_PAGE_SIZE, "pageToken": token})
+            yield from (item for item in page.get(key) or [] if isinstance(item, dict))
             token = str(page.get("nextPageToken") or "") or None
             if token is None or token in seen_tokens:
-                break
+                return
             seen_tokens.add(token)
-        return items[:limit]
+
+    def _paged(self, path: str, key: str, params: Mapping[str, Any], *, limit: int) -> list[dict[str, Any]]:
+        return list(itertools.islice(self._iter_paged(path, key, params), limit))
 
     def list_spaces(self, *, limit: int = 100, space_type: str | None = None) -> list[dict[str, Any]]:
         params = {"filter": f'space_type = "{space_type}"' if space_type else None}
@@ -174,6 +175,31 @@ class GchatRestClient:
                 }
         return members
 
+    def _message_params(
+        self, *, after: str | None, before: str | None, thread: str | None, newest_first: bool
+    ) -> dict[str, Any]:
+        clauses: list[str] = []
+        if after:
+            clauses.append(f'createTime > "{after}"')
+        if before:
+            clauses.append(f'createTime < "{before}"')
+        if thread:
+            if not GCHAT_THREAD_RE.fullmatch(thread):
+                raise GchatError(f"Invalid Google Chat thread name: {thread!r}")
+            clauses.append(f'thread.name = "{thread}"')
+        return {
+            "filter": " AND ".join(clauses) or None,
+            "orderBy": "createTime DESC" if newest_first else "createTime ASC",
+            "showDeleted": "true",
+        }
+
+    def iter_messages(
+        self, space: str, *, after: str | None = None, before: str | None = None, thread: str | None = None
+    ) -> Iterator[dict[str, Any]]:
+        """Lazily yield messages (deleted ones included) oldest first, optionally in a time window or thread."""
+        params = self._message_params(after=after, before=before, thread=thread, newest_first=False)
+        return self._iter_paged(f"/{_checked_space(space)}/messages", "messages", params)
+
     def list_messages(
         self,
         space: str,
@@ -184,21 +210,8 @@ class GchatRestClient:
         limit: int = GCHAT_MAX_CONVERSATION_MESSAGES,
         newest_first: bool = False,
     ) -> list[dict[str, Any]]:
-        """List messages (deleted ones included) oldest first, optionally filtered by time window or thread."""
-        clauses: list[str] = []
-        if after:
-            clauses.append(f'createTime > "{after}"')
-        if before:
-            clauses.append(f'createTime < "{before}"')
-        if thread:
-            if not GCHAT_THREAD_RE.fullmatch(thread):
-                raise GchatError(f"Invalid Google Chat thread name: {thread!r}")
-            clauses.append(f'thread.name = "{thread}"')
-        params = {
-            "filter": " AND ".join(clauses) or None,
-            "orderBy": "createTime DESC" if newest_first else "createTime ASC",
-            "showDeleted": "true",
-        }
+        """List up to `limit` messages oldest first (or the newest `limit`, still oldest first)."""
+        params = self._message_params(after=after, before=before, thread=thread, newest_first=newest_first)
         rows = self._paged(f"/{_checked_space(space)}/messages", "messages", params, limit=limit)
         return list(reversed(rows)) if newest_first else rows
 
@@ -211,7 +224,8 @@ class GchatRestClient:
         found: dict[str, dict[str, Any]] = {}
         for event_type, data_key in _EVENT_DATA_KEYS.items():
             token: str | None = None
-            for _ in range(GCHAT_MAX_EVENT_PAGES):
+            seen_tokens: set[str] = set()
+            while True:
                 try:
                     page = self._get(
                         f"/{_checked_space(space)}/spaceEvents",
@@ -231,8 +245,9 @@ class GchatRestClient:
                     if isinstance(msg, dict) and msg.get("name"):
                         found[str(msg["name"])] = msg
                 token = str(page.get("nextPageToken") or "") or None
-                if token is None:
+                if token is None or token in seen_tokens:
                     break
+                seen_tokens.add(token)
         return list(found.values())
 
     def download_media(self, resource_name: str) -> bytes:
@@ -296,16 +311,17 @@ def _day_bounds(day: str) -> tuple[str, str]:
     )
 
 
-def _hydrate(client: GchatRestClient, conv: Conversation) -> list[dict[str, Any]]:
-    """Fetch every message of a conversation, oldest first."""
+def _hydrate(client: GchatRestClient, conv: Conversation, *, cap: int) -> tuple[list[dict[str, Any]], bool]:
+    """Fetch every message of a conversation, oldest first; the flag is set when more than `cap` exist."""
     if conv.kind == "thread":
-        fetched = client.list_messages(conv.space, thread=conv.anchor)
+        fetched = client.list_messages(conv.space, thread=conv.anchor, limit=cap + 1)
         fetched = [m for m in fetched if (m.get("thread") or {}).get("name") == conv.anchor]
     else:
         after, before = _day_bounds(conv.anchor)
-        fetched = client.list_messages(conv.space, after=after, before=before)
+        fetched = client.list_messages(conv.space, after=after, before=before, limit=cap + 1)
         fetched = [m for m in fetched if conversation_for(m, {"name": conv.space}).anchor == conv.anchor]
-    return sorted(fetched, key=_message_sort_key)
+    ordered = sorted(fetched, key=_message_sort_key)
+    return ordered[:cap], len(ordered) > cap
 
 
 def _sender_name(message: Mapping[str, Any]) -> str:
@@ -506,6 +522,7 @@ def record_conversation(
     include_attachments: bool,
     floor: HandlingFloor,
     max_attachment_bytes: int,
+    truncated_at: int | None = None,
 ) -> StoredReceipt:
     ordered = sorted(messages, key=_message_sort_key)
     member_map: dict[str, dict[str, str]] = {}
@@ -543,6 +560,11 @@ def record_conversation(
     }
     if oversize:
         metadata["attachments_oversize"] = oversize
+    if truncated_at is not None:
+        errors = [
+            *errors,
+            f"conversation has more than {truncated_at} messages; transcript holds the oldest {truncated_at}",
+        ]
     safe_id = sanitize_filename(conv.upstream_id.replace("/", "-"))
     return record_remote_receipt(
         bucket,
@@ -595,6 +617,7 @@ def collect_gchat_space(
     profile: str = "default",
     cursor_store: CursorStore | None = None,
     max_attachment_bytes: int = GCHAT_MAX_ATTACHMENT_BYTES,
+    max_conversation_messages: int = GCHAT_MAX_CONVERSATION_MESSAGES,
 ) -> list[StoredReceipt]:
     space = client.get_space(space_name)
     space = {**space, "name": space_name}
@@ -621,23 +644,41 @@ def collect_gchat_space(
     else:
         after = compute_effective_watermark(watermark, overlap_seconds=overlap_seconds)
 
-    listed = client.list_messages(space_name, after=after, limit=max(1, limit))
+    # `limit` bounds messages newer than the watermark. The overlap window before it is always read in full, so
+    # already-retained messages there can never starve new ones.
+    new_since = parse_upstream_timestamp(watermark) if after is not None and since is None else None
+    budget = max(1, limit)
+    listed: list[dict[str, Any]] = []
     conversations: dict[str, tuple[Conversation, list[dict[str, Any]]]] = {}
-    for msg in listed:
+    new_count = 0
+    exhausted = True
+    for msg in client.iter_messages(space_name, after=after):
+        created = parse_chat_timestamp(msg.get("createTime"))
+        is_new = new_since is None or created.replace(microsecond=0) > new_since
+        if is_new and new_count >= budget:
+            exhausted = False
+            break
+        new_count += is_new
+        listed.append(msg)
         conv = conversation_for(msg, space)
         conversations.setdefault(conv.upstream_id, (conv, []))[1].append(msg)
         run.observe(str(msg.get("createTime") or ""))
-    listing_is_complete = after is None and len(listed) < max(1, limit)
+    listing_is_complete = after is None and exhausted
 
     if after is not None and watermark is not None:
-        for event_msg in client.list_space_event_messages(space_name, start_time=after) or ():
+        events = client.list_space_event_messages(space_name, start_time=after)
+        for event_msg in events or ():
             conv = _event_conversation(client, space, event_msg)
             if conv is not None:
                 conversations.setdefault(conv.upstream_id, (conv, []))
 
     members: Mapping[str, Mapping[str, str]] | None = None
     for conv, listed_messages in conversations.values():
-        messages = sorted(listed_messages, key=_message_sort_key) if listing_is_complete else _hydrate(client, conv)
+        truncated = False
+        if listing_is_complete and len(listed_messages) <= max_conversation_messages:
+            messages = sorted(listed_messages, key=_message_sort_key)
+        else:
+            messages, truncated = _hydrate(client, conv, cap=max_conversation_messages)
         if not messages:
             continue
         version = build_gchat_version(messages)
@@ -669,6 +710,7 @@ def collect_gchat_space(
                 include_attachments=include_attachments,
                 floor=floor,
                 max_attachment_bytes=max_attachment_bytes,
+                truncated_at=max_conversation_messages if truncated else None,
             )
         )
     return run.commit(
@@ -713,7 +755,7 @@ def fetch_conversation_markdown(
         if not GCHAT_THREAD_RE.fullmatch(cleaned):
             raise GchatError(f"Invalid Google Chat thread (expected spaces/<id>/threads/<id>): {target!r}")
         conv = Conversation(cleaned, "thread", space_name, cleaned)
-        messages = _hydrate(client, conv)
+        messages, _ = _hydrate(client, conv, cap=GCHAT_MAX_CONVERSATION_MESSAGES)
     else:
         conv = Conversation(f"{space_name}/recent", "recent", space_name, f"newest {limit} messages")
         messages = client.list_messages(space_name, limit=max(1, limit), newest_first=True)

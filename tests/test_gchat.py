@@ -321,6 +321,52 @@ class CollectTests(CollectBase):
         urls = [urllib.parse.unquote_plus(u) for _m, u in self.api.calls if "/messages?" in u]
         self.assertIn('createTime > "2026-01-05T09:59:00Z"', urls[0])
 
+    def test_bounded_runs_page_past_retained_overlap_and_make_progress(self) -> None:
+        self.api.post(message(SPACE, "m1", "2026-01-05T10:00:00Z", "one", thread="T1"))
+        self.api.post(message(SPACE, "m2", "2026-01-05T10:01:00Z", "two", thread="T2"))
+        self.api.post(message(SPACE, "m3", "2026-01-05T10:02:00Z", "three", thread="T3"))
+        seen: set[str] = set()
+        for _ in range(4):  # the default five-minute overlap covers every message
+            seen.update(r.receipt["origin"]["upstream_id"] for r in self.collect(limit=1))
+        self.assertEqual(seen, {f"{SPACE}/threads/T{i}" for i in (1, 2, 3)})
+
+    def test_oversized_conversations_are_partial_and_never_reused_as_complete(self) -> None:
+        for i in range(1, 5):
+            self.api.post(message(SPACE, f"m{i}", f"2026-01-05T10:0{i}:00Z", f"msg {i}", thread="T1"))
+        (stored,) = self.collect(max_conversation_messages=3)
+        self.assertEqual(stored.receipt["scan_completeness"], "partial")
+        self.assertEqual(stored.receipt["metadata"]["message_count"], 3)
+        self.assertIn("more than 3 messages", stored.receipt["metadata"]["errors"][0])
+        cursor = next(iter(self.store.load().values()))
+        self.assertEqual(cursor.status, "partial")
+        (again,) = self.collect(max_conversation_messages=3)
+        self.assertEqual(again.receipt["scan_completeness"], "partial")
+        (whole,) = self.collect()
+        self.assertEqual(whole.receipt["scan_completeness"], "complete")
+        self.assertEqual(whole.receipt["metadata"]["message_count"], 4)
+
+    def test_space_event_backlog_beyond_one_page_is_fully_read(self) -> None:
+        for i in range(1, 6):
+            self.api.post(message(SPACE, f"m{i}", f"2026-01-05T10:0{i}:00Z", f"msg {i}", thread=f"T{i}"))
+        self.collect()
+        self.api.events[SPACE] = []
+        for i in range(1, 6):
+            name = f"{SPACE}/messages/m{i}"
+            self.api.messages[SPACE][i - 1] = {
+                **self.api.messages[SPACE][i - 1],
+                "text": f"edited {i}",
+                "lastUpdateTime": "2026-01-07T08:00:00Z",
+            }
+            self.api.events[SPACE].append(
+                {
+                    "eventType": "google.workspace.chat.message.v1.updated",
+                    "messageUpdatedEventData": {"message": {"name": name}},
+                }
+            )
+        stored = self.collect()
+        self.assertEqual(sorted(s.receipt["metadata"]["message_count"] for s in stored), [1] * 5)
+        self.assertEqual(sum(s.created for s in stored), 5)
+
     def test_explicit_since_window_does_not_move_the_watermark(self) -> None:
         self.api.post(message(SPACE, "m1", "2026-01-05T10:00:00Z", "old", thread="T1"))
         self.api.post(message(SPACE, "m2", "2026-02-05T10:00:00Z", "new", thread="T2"))

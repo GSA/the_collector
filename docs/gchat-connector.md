@@ -77,7 +77,7 @@ collector --profile P sync --connector gchat --export --material-only
 ```
 
 `collect` options: `--space` (repeatable; defaults to the profile list), `--since ISO` (an explicit window; it does not move the stored watermark), `--full-rescan`,
-`--max N` (new messages read per space per run, default 100), `--no-attachments`, `--overlap-seconds`,
+`--max N` (messages newer than the watermark read per space per run, default 100; the overlap window is always read in full), `--no-attachments`, `--overlap-seconds`,
 `--cursor-state`. `collector sync` collects `gchat.allow_spaces` incrementally with the other domains. A run is
 partial (exit `1`) when any receipt is not `complete`, for example when an attachment download fails.
 
@@ -86,7 +86,8 @@ partial (exit `1`) when any receipt is not `complete`, for example when an attac
 - **Conversation unit** (`origin.upstream_id`): in threaded spaces (`THREADED_MESSAGES`, `GROUPED_MESSAGES`) one
   receipt per thread, `spaces/<id>/threads/<id>`. In unthreaded spaces and direct messages, one receipt per UTC
   calendar day, `spaces/<id>/days/YYYY-MM-DD`. A new or edited message re-reads its whole thread (or day), oldest
-  first, so the receipt always carries the complete conversation.
+  first, so the receipt carries the complete conversation. A conversation over 5000 messages is recorded `partial`
+  (exit `1`, cursor held) instead of passing as complete.
 - **Artifact**: canonical JSON (`gchat-<id>.json`) with space metadata, a `users/<id>` to display-name and role map,
   and the ordered messages. Signed download URIs are removed so unchanged conversations re-hash identically.
 - **Markdown rendition** (`role = markdown`): header (Space, Space Type, Thread or Window, Message Count, Time Span),
