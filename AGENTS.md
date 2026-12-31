@@ -13,6 +13,11 @@
   explicit fallback support; never hard-code product/project names, internal
   hostnames, or config directories across modules.
 - Stay inside the Bronze boundary in `~/AGENTS.md`/`docs/design/architecture.md`: read-only collection, immutable bytes, receipts, and deterministic exports. No ETL, ontology inference, or code analysis. Connectors use read-only scopes only.
+- Keep changes, plans, reviews, and recommendations inside the requested task or
+  ticket scope; ask before expanding scope, changing adjacent code, or proposing
+  extra work. Fix or recommend actions only for problems observed in code,
+  tests, logs, or a reproduced run. Do not add guards, fixes, or follow-up
+  suggestions for hypothetical issues you have not hit.
 - Validate only what you changed: run the test modules for the code you edited plus `ruff check`. Run the full suite at most once before opening a PR. Do not run `scripts/build_scratch_docbank.py`, the docbank contract lane, or eval/bench scripts unless the task changes docbank publishing or explicitly asks.
 - Evolve `collector.receipt/v1` additively only: add enum values to
   `CONNECTORS` / `RENDITION_ROLES` and the schema together, never rename, remove,
