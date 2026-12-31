@@ -6,7 +6,10 @@ Builders never guess a version from filenames or local mtimes.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 
 MIME_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}$")
@@ -68,3 +71,76 @@ def gdrive_native_upstream_version(*, version: object, export_mime: str | None) 
     if not isinstance(export_mime, str) or not MIME_TOKEN_RE.fullmatch(export_mime):
         raise VersionError(f"Drive native exports require an explicit export MIME type, got {export_mime!r}")
     return f"v{number};export={export_mime}"
+
+
+_FRACTION_RE = re.compile(r"\.(\d+)")
+
+
+def parse_chat_timestamp(value: object) -> datetime:
+    """Parse a Google Chat RFC 3339 timestamp (nanosecond fractions allowed) into an aware UTC datetime."""
+    if not isinstance(value, str) or not value.strip():
+        raise VersionError(f"Google Chat timestamp must be a non-empty string, got {value!r}")
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = f"{text[:-1]}+00:00"
+    text = _FRACTION_RE.sub(lambda m: "." + m.group(1)[:6].ljust(6, "0"), text, count=1)
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise VersionError(f"Invalid Google Chat timestamp: {value!r}") from exc
+    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)).astimezone(UTC)
+
+
+def gchat_attachment_refs(message: Mapping[str, object]) -> list[str]:
+    """Stable identifiers of a Chat message's attachments (resource name, media resource, or Drive file ID)."""
+    refs: list[str] = []
+    for att in message.get("attachment") or ():  # type: ignore[attr-defined]
+        if not isinstance(att, Mapping):
+            continue
+        data_ref = att.get("attachmentDataRef")
+        drive_ref = att.get("driveDataRef")
+        ref = (
+            att.get("name")
+            or (data_ref.get("resourceName") if isinstance(data_ref, Mapping) else None)
+            or (drive_ref.get("driveFileId") if isinstance(drive_ref, Mapping) else None)
+            or att.get("contentName")
+        )
+        if ref:
+            refs.append(str(ref))
+    return sorted(refs)
+
+
+def build_gchat_version(messages: Iterable[Mapping[str, object]]) -> str:
+    """Return `count:<N>|latest:<max update time>|sha256:<hex>` for the messages of one Chat conversation.
+
+    The digest covers each message's name, create/update/delete times, text, and attachment references, so a new
+    reply, an edit, or a deletion advances the version while an unchanged re-poll reproduces it exactly.
+    """
+    rows: list[list[object]] = []
+    latest_text: str | None = None
+    latest_at: datetime | None = None
+    for msg in messages:
+        name, created = msg.get("name"), msg.get("createTime")
+        if not isinstance(name, str) or not name:
+            raise VersionError("Google Chat messages require a resource name")
+        stamp = str(msg.get("lastUpdateTime") or created or "")
+        moment = parse_chat_timestamp(stamp)
+        if latest_at is None or moment > latest_at:
+            latest_at, latest_text = moment, stamp
+        rows.append(
+            [
+                name,
+                created,
+                msg.get("lastUpdateTime") or None,
+                msg.get("deleteTime") or None,
+                msg.get("text") or "",
+                gchat_attachment_refs(msg),
+            ]
+        )
+    if not rows or latest_text is None:
+        raise VersionError("A Google Chat conversation needs at least one message to derive a version")
+    rows.sort(key=lambda row: str(row[0]))
+    digest = hashlib.sha256(
+        json.dumps(rows, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    return f"count:{len(rows)}|latest:{latest_text}|sha256:{digest}"

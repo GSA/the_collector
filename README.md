@@ -445,6 +445,7 @@ stronger than the profile floor. Details: the architecture document, "Structured
 - Evidence batch schema: [`schemas/collector-batch-v1.schema.json`](schemas/collector-batch-v1.schema.json)
 - Adopting a legacy publisher checkpoint for docbank: [`docs/docbank-legacy-adoption.md`](docs/docbank-legacy-adoption.md)
 - Policy holds for docbank publishing: [`docs/docbank-policy-holds.md`](docs/docbank-policy-holds.md)
+- Read-only Google Chat connector, space discovery, and WSL/remote sign-in: [`docs/gchat-connector.md`](docs/gchat-connector.md)
 - Polling Google Drive changes: [`docs/gdrive-changes.md`](docs/gdrive-changes.md)
 - Shared Google OAuth, direct Gmail history feed, and health status: [`docs/google-oauth-and-gmail-history.md`](docs/google-oauth-and-gmail-history.md)
 - Meet transcripts and Gemini notes that others organize: [`docs/gdrive-shared-with-me-meet.md`](docs/gdrive-shared-with-me-meet.md)

@@ -25,11 +25,11 @@ from collector.bucket import (
 from collector.config import ConfigError
 from collector.constants import (
     CONFLUENCE_SPACE_KEY_RE,
-    GCHAT_SPACE_RE,
     CONSUMER_KINDS,
     ENV_INSTANCE_ROOT,
     ENV_PROFILE,
     ENV_PROFILES_CONFIG,
+    GCHAT_SPACE_RE,
     GDRIVE_COLLECTIONS,
     INSTANCE_MANIFEST,
     INSTANCE_SCHEMA,
@@ -388,6 +388,26 @@ def assert_confluence_space_allowed(
     if cleaned.upper() not in allowed_map:
         raise error_cls(f"Confluence space {cleaned!r} is not in allowed Confluence spaces: {', '.join(allowed)}")
     return allowed_map[cleaned.upper()]
+
+
+def assert_gchat_space_allowed(
+    space: str,
+    allow_spaces: Sequence[str] | None,
+    *,
+    error_cls: type[Exception] = ConfigError,
+) -> str:
+    """Validate a canonical `spaces/<id>` name; with an allowlist (active profile) refuse anything outside it."""
+    cleaned = space.strip()
+    if not GCHAT_SPACE_RE.fullmatch(cleaned):
+        raise error_cls(f"Invalid Google Chat space (expected spaces/<id>): {space!r}")
+    if allow_spaces is None:
+        return cleaned
+    allowed = tuple(dict.fromkeys(s.strip() for s in allow_spaces if s.strip()))
+    if not allowed:
+        raise error_cls("Profile does not allow any Google Chat spaces (fail-closed); set gchat.allow_spaces")
+    if cleaned not in allowed:
+        raise error_cls(f"Google Chat space {cleaned!r} is not in gchat.allow_spaces: {', '.join(allowed)}")
+    return cleaned
 
 
 def _iter_referenced_confluence_spaces(raw: str) -> Iterable[str]:

@@ -49,6 +49,12 @@ from collector.connectors.email import (
     parse_eml_bytes,
     save_mail_setup,
 )
+from collector.connectors.gchat import (
+    GchatError,
+    GchatRestClient,
+    collect_gchat,
+    fetch_conversation_markdown,
+)
 from collector.connectors.gdrive import DriveClient, DriveError
 from collector.connectors.gdrive_collect import collect_gdrive, collect_gdrive_changes
 from collector.connectors.servicenow import ServiceNowClient, ServiceNowError, record_to_markdown
@@ -66,10 +72,14 @@ from collector.constants import (
     ENV_DOCBANK_API_KEY_FILE,
     ENV_DOCBANK_URL,
     ENV_PROFILE,
+    GCHAT_DEFAULT_COLLECT_LIMIT,
+    GCHAT_MAX_RETRIES,
+    GCHAT_SPACE_TYPES,
     GDRIVE_COLLECTIONS,
     GDRIVE_DEFAULT_COLLECT_LIMIT,
     GDRIVE_MAX_RETRIES,
     GMAIL_MAX_RETRIES,
+    GOOGLE_CHAT_READONLY_SCOPES,
     GOOGLE_DEFAULT_MAX_AGE_SECONDS,
     GOOGLE_DRIVE_READONLY_SCOPE,
     GOOGLE_GMAIL_READONLY_SCOPE,
@@ -305,13 +315,14 @@ def _resolve_cursor_store(
 
 
 # Ordered sync domains: parser choices, the default set, and summary keys all derive from this tuple.
-SYNC_DOMAINS = ("dropbox", "email", "jira", "confluence", "gdrive", "servicenow", "collector")
+SYNC_DOMAINS = ("dropbox", "email", "jira", "confluence", "gdrive", "gchat", "servicenow", "collector")
 # Domains whose summary rows report `scan_completeness`.
-_SYNC_SCANNED_DOMAINS = ("email", "jira", "confluence", "servicenow", "gdrive")
+_SYNC_SCANNED_DOMAINS = ("email", "jira", "confluence", "servicenow", "gdrive", "gchat")
 
 # Per-connector receipt row shapes shared by `sync` summaries and leaf `collect` output.
 _GMAIL_ROWS: dict[str, Any] = {}
 _EML_ROWS: dict[str, Any] = {"include_completeness": False, "include_attachments": True}
+_GCHAT_ROWS: dict[str, Any] = {"include_attachments": True}
 _JIRA_ROWS: dict[str, Any] = {"id_field": "key"}
 _CONFLUENCE_ROWS: dict[str, Any] = {"id_field": "page_id", "include_version": True}
 _SERVICENOW_ROWS: dict[str, Any] = {"id_field": "record", "include_version": True}
@@ -460,6 +471,40 @@ def _build_gmail_client(config_file: str | None, rclone_remote_override: str | N
         ),
     )
     return GmailWebAppClient(webapp_url=webapp_url, token_provider=token_fn, opener=opener)
+
+
+def _build_gchat_client() -> GchatRestClient:
+    """Direct Chat API client; needs a token carrying all three read-only Chat scopes."""
+    if not all(has_google_oauth_token(required_scope=scope) for scope in GOOGLE_CHAT_READONLY_SCOPES):
+        raise GchatError(
+            "Google Chat not configured. Run: collector google login --with-chat "
+            "(add --manual on WSL, SSH, or a remote host)"
+        )
+    provider = GoogleOAuthTokenProvider(required_scopes=GOOGLE_CHAT_READONLY_SCOPES)
+    return GchatRestClient(token_provider=provider, opener=KeepAliveHttpOpener(), retries=GCHAT_MAX_RETRIES)
+
+
+def _collect_gchat(
+    client: GchatRestClient,
+    ctx: CollectContext,
+    args: argparse.Namespace,
+    profile: ProfileConfig | None,
+    profile_name: str,
+    *,
+    spaces: list[str],
+    **extra: Any,
+) -> list[StoredReceipt]:
+    """Chat collection shared by `sync` and `gchat collect`; spaces stay bound to the profile allowlist."""
+    return collect_gchat(
+        client,
+        ctx.bucket,
+        spaces=spaces,
+        allow_spaces=profile.gchat_allow_spaces if profile is not None else None,
+        include_attachments=not args.no_attachments,
+        limit=args.limit,
+        **extra,
+        **{k: v for k, v in _scan_kwargs(args, ctx, profile_name, incremental=True).items() if k != "incremental"},
+    )
 
 
 def _build_atlassian_client(config_file: str | None) -> AtlassianClient:
@@ -861,7 +906,7 @@ def _register_google_commands(sub: argparse._SubParsersAction[argparse.ArgumentP
     """`google login` and `google status`: shared read-only Google OAuth client and unified health check."""
     p_google = sub.add_parser(
         "google",
-        help="Shared read-only Google OAuth (Drive + Gmail) login and unified health status",
+        help="Shared read-only Google OAuth (Drive, Gmail, Chat) login and unified health status",
         parents=[_P_PROFILE],
     )
     g_sub = p_google.add_subparsers(dest="action", required=True)
@@ -956,6 +1001,58 @@ def _register_gdrive_command(sub: argparse._SubParsersAction[argparse.ArgumentPa
         "(see `export_omissions` in the report)",
     )
     g_collect.add_argument(*_CURSOR_STATE_FLAG[:1], **_CURSOR_STATE_FLAG[1])
+
+
+def _register_gchat_command(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """`gchat spaces|get|collect`."""
+    p_chat = sub.add_parser("gchat", help="Read-only Google Chat connector (spaces and threads)", parents=[_P_PROFILE])
+    c_sub = p_chat.add_subparsers(dest="action", required=True)
+
+    c_spaces = c_sub.add_parser(
+        "spaces", help="List accessible spaces and whether the active profile allows them", parents=[_P_PROFILE]
+    )
+    c_spaces.add_argument("--max", type=int, default=100, dest="limit")
+    c_spaces.add_argument("--type", choices=GCHAT_SPACE_TYPES, dest="space_type", help="Only this space type")
+    c_spaces.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON")
+
+    c_get = c_sub.add_parser(
+        "get",
+        help="Print a thread (spaces/<id>/threads/<id>) or a space's recent messages as Markdown",
+        parents=[_P_PROFILE],
+    )
+    c_get.add_argument("target", help="spaces/<id>/threads/<id> or spaces/<id>")
+    c_get.add_argument("--max", type=int, default=25, dest="limit", help="Messages shown for a space (newest)")
+
+    c_collect = c_sub.add_parser(
+        "collect",
+        help="Collect conversations (threads, or UTC days in unthreaded spaces) into the bucket",
+        parents=[_P_BUCKET, _P_PROFILE, _P_NO_ATTACH, _P_HANDLING],
+    )
+    c_collect.add_argument(
+        "--space",
+        action="append",
+        default=[],
+        dest="spaces",
+        help="spaces/<id> (repeatable; default: gchat.allow_spaces)",
+    )
+    c_collect.add_argument("--since", help="Collect messages created after this ISO-8601 time")
+    c_collect.add_argument(
+        "--full-rescan", action="store_true", help="Ignore the stored watermark and relist each space"
+    )
+    c_collect.add_argument(
+        "--overlap-seconds",
+        type=int,
+        default=DEFAULT_OVERLAP_SECONDS,
+        help=f"Clock-skew safety overlap window in seconds (default: {DEFAULT_OVERLAP_SECONDS})",
+    )
+    c_collect.add_argument(
+        "--max",
+        type=int,
+        default=GCHAT_DEFAULT_COLLECT_LIMIT,
+        dest="limit",
+        help=f"Maximum new messages read per space per run (default: {GCHAT_DEFAULT_COLLECT_LIMIT})",
+    )
+    c_collect.add_argument(*_CURSOR_STATE_FLAG[:1], **_CURSOR_STATE_FLAG[1])
 
 
 def _register_email_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -1320,6 +1417,7 @@ def build_parser() -> argparse.ArgumentParser:
     _register_dropbox_command(sub)
     _register_google_commands(sub)
     _register_gdrive_command(sub)
+    _register_gchat_command(sub)
     _register_email_commands(sub)
     _register_jira_commands(sub)
     _register_confluence_commands(sub)
@@ -1530,6 +1628,20 @@ def _run_profile_sync(args: argparse.Namespace) -> dict[str, Any]:
                 floor=floor,
                 limit=args.limit,
                 shared_with_me=profile.gdrive_shared_with_me,
+            )
+        )
+    if "gchat" in requested and profile.gchat_allow_spaces:
+        summary["gchat"].extend(
+            _stored_receipt_rows(
+                _collect_gchat(
+                    _build_gchat_client(),
+                    ctx,
+                    args,
+                    profile,
+                    profile.name,
+                    spaces=list(profile.gchat_allow_spaces),
+                ),
+                **_GCHAT_ROWS,
             )
         )
     if "servicenow" in requested and profile.servicenow_allow_tables:
@@ -1860,6 +1972,38 @@ def _run_gdrive_domain(args: argparse.Namespace, active_profile: ProfileConfig |
     return 0 if report["scan_completeness"] == "complete" else 1
 
 
+def _run_gchat_domain(args: argparse.Namespace, active_profile: ProfileConfig | None, cursor_profile_name: str) -> int:
+    allow_spaces = active_profile.gchat_allow_spaces if active_profile is not None else None
+    client = _build_gchat_client()
+    if args.action == "spaces":
+        rows = []
+        for sp in client.list_spaces(limit=args.limit, space_type=args.space_type):
+            allowed = None if allow_spaces is None else sp.get("name") in allow_spaces
+            rows.append(
+                {
+                    "name": sp.get("name", ""),
+                    "displayName": sp.get("displayName", ""),
+                    "spaceType": sp.get("spaceType") or sp.get("type", ""),
+                    "spaceThreadingState": sp.get("spaceThreadingState", ""),
+                    "allowed": allowed,
+                }
+            )
+        if args.as_json:
+            _print_json(rows)
+        for row in () if args.as_json else rows:
+            flag = "-" if row["allowed"] is None else ("yes" if row["allowed"] else "no")
+            print(f"{row['name']}\t{row['spaceType']}\t{row['spaceThreadingState']}\t{flag}\t{row['displayName']}")
+    elif args.action == "get":
+        print(fetch_conversation_markdown(client, args.target, allow_spaces=allow_spaces, limit=args.limit), end="")
+    elif args.action == "collect":
+        spaces = args.spaces or (list(allow_spaces) if allow_spaces is not None else [])
+        ctx = _collect_context(args, active_profile)
+        stored = _collect_gchat(client, ctx, args, active_profile, cursor_profile_name, spaces=spaces, since=args.since)
+        _print_stored_receipts(stored, **_GCHAT_ROWS)
+        return 1 if any(item.receipt["scan_completeness"] != "complete" for item in stored) else 0
+    return 0
+
+
 def _run_email_domain(args: argparse.Namespace, active_profile: ProfileConfig | None, cursor_profile_name: str) -> int:
     rclone_remote = args.rclone_remote
     if args.action == "setup":
@@ -1968,6 +2112,7 @@ def _run_google_domain(args: argparse.Namespace, active_profile: ProfileConfig |
         cursor_store=store,
         profile=cursor_profile_name if (active_profile or args.profile) else None,
         token_path=args.token,
+        include_gchat=bool(active_profile is not None and active_profile.gchat_allow_spaces),
         max_age_seconds=max(1, int(args.max_age_minutes)) * 60,
     )
     _print_json(report)
@@ -2107,6 +2252,7 @@ _DOMAIN_HANDLERS = {
     "dropbox": _run_dropbox_domain,
     "google": _run_google_domain,
     "gdrive": _run_gdrive_domain,
+    "gchat": _run_gchat_domain,
     "email": _run_email_domain,
     "jira": _run_jira_domain,
     "confluence": _run_confluence_domain,
@@ -2226,6 +2372,7 @@ def run(argv: list[str] | None = None) -> int:
         ConfigError,
         DropboxError,
         EmailConnectorError,
+        GchatError,
         AtlassianError,
         DriveError,
         ServiceNowError,

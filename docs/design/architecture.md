@@ -261,7 +261,7 @@ Defined formally in [`schemas/collector-receipt-v1.schema.json`](../../schemas/c
 | `receipt_id` | Deterministic `rcpt-<24-hex>` identifier over origin + content digests. |
 | `observed_at` | UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SSZ`) of first observation for this receipt. |
 | `scan_completeness` | `"complete"` when primary payload and all declared attachments succeeded; `"partial"` when any attachment or child fetch failed (recorded in `metadata.errors`). |
-| `origin.connector` | `"human-dropbox"`, `"gmail"`, `"eml"`, `"jira"`, `"confluence"`, `"gdrive"`, `"servicenow"`, or `"collector"` (federated item recorded from a peer; see section 8). |
+| `origin.connector` | `"human-dropbox"`, `"gmail"`, `"eml"`, `"jira"`, `"confluence"`, `"gdrive"`, `"gchat"`, `"servicenow"`, or `"collector"` (federated item recorded from a peer; see section 8). |
 | `origin.kind` | Matches Librarian intake origin kinds: `"declared-remote"`, `"local-path"`, or `"operator-supplied"`. |
 | `origin.system` | Logical source namespace (for example `"human-dropbox"`, `"gmail"`, `"jira"`, `"confluence"`). |
 | `origin.instance` | Canonical base URL or mailbox identifier for remote sources; `null` for local files. |
@@ -303,6 +303,7 @@ raise `VersionError` instead of guessing.
 | ServiceNow record | `<sys_mod_count>@<sys_updated_on as UTC ISO-8601>`, for example `3@2026-12-09T12:00:00Z` | Uses API values only. Locale display strings are rejected. |
 | Drive binary file | `rev:<headRevisionId>[;md5:<md5Checksum>]` | At least one of the two is required. |
 | Drive native Doc/Sheet/Slide export | `v<version>;export=<export MIME>` | The export MIME is required, so a PDF export and a DOCX export of one version are distinct receipts. |
+| Google Chat conversation | `count:<N>\|latest:<max update time>\|sha256:<hex>` | `build_gchat_version`; see [Google Chat connector](../gchat-connector.md). |
 
 ### Routing: Prose Exports vs Structured Evidence
 
@@ -438,7 +439,7 @@ raise `VersionError` instead of guessing.
      `sys_audit_delete` is usually restricted, so nothing is marked deleted.
 
 6. **Sync exit contract (`collector sync`)**: prints one JSON summary and exits `1` when any Gmail, Jira,
-   Confluence, ServiceNow, or Drive receipt in it has `scan_completeness` other than `complete`; otherwise `0`.
+   Confluence, ServiceNow, Drive, or Chat receipt in it has `scan_completeness` other than `complete`; otherwise `0`.
    Receipts already written stay valid and the next run retries the missing items, so a scheduler that treats
    non-zero as failure alerts on partial runs, and `collector-container loop` stops on one. The summary lists
    `servicenow_unobserved` (retained records an earlier `servicenow collect --all` found missing); it never
