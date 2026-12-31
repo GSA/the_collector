@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import codecs
 import email
 import email.policy
 import json
@@ -79,6 +80,26 @@ def _gmail_headers_map(payload: Mapping[str, Any] | None) -> dict[str, str]:
     return headers
 
 
+def _gmail_part_charset(part: Mapping[str, Any]) -> str | None:
+    """Return the `charset` parameter of a Gmail API part's Content-Type header, if any."""
+    content_type = _gmail_headers_map(part).get("content-type")
+    if not content_type:
+        return None
+    return email.message_from_string(f"Content-Type: {content_type}\n\n").get_content_charset()
+
+
+def _decode_text(data: bytes, charset: str | None) -> str:
+    """Decode MIME part bytes with their declared charset; missing or unusable codecs fall back to UTF-8."""
+    if charset:
+        try:
+            codec = codecs.lookup(charset)
+            if getattr(codec, "_is_text_encoding", True):
+                return data.decode(codec.name, errors="replace")
+        except (LookupError, ValueError):
+            pass
+    return data.decode("utf-8", errors="replace")
+
+
 def parse_gmail_api_message(
     raw: Mapping[str, Any],
     *,
@@ -91,18 +112,19 @@ def parse_gmail_api_message(
     html = ""
     attachments: list[dict[str, Any]] = []
 
-    def _part_text(body: Mapping[str, Any]) -> str:
+    def _part_text(body: Mapping[str, Any], charset: str | None) -> str:
         if body.get("data"):
-            return _decode_urlsafe_b64(str(body["data"])).decode("utf-8", errors="replace")
+            return _decode_text(_decode_urlsafe_b64(str(body["data"])), charset)
         att_id = body.get("attachmentId")
         if att_id and fetch_attachment is not None:
-            return fetch_attachment(str(att_id)).decode("utf-8", errors="replace")
+            return _decode_text(fetch_attachment(str(att_id)), charset)
         return ""
 
-    def walk(part: Mapping[str, Any] | None) -> None:
+    def walk(part: Mapping[str, Any] | None, inherited_charset: str | None = None) -> None:
         nonlocal plain, html
         if not isinstance(part, Mapping):
             return
+        charset = _gmail_part_charset(part) or inherited_charset
         body = part.get("body") if isinstance(part.get("body"), Mapping) else {}
         filename = str(part.get("filename") or "")
         att_id = body.get("attachmentId")
@@ -116,12 +138,12 @@ def parse_gmail_api_message(
                 }
             )
         elif part.get("mimeType") == "text/plain" and not plain:
-            plain = _part_text(body)
+            plain = _part_text(body, charset)
         elif part.get("mimeType") == "text/html" and not html:
-            html = _part_text(body)
+            html = _part_text(body, charset)
         for sub in part.get("parts") or []:
             if isinstance(sub, Mapping):
-                walk(sub)
+                walk(sub, charset)
 
     walk(payload)
     return {
@@ -250,7 +272,14 @@ class GmailWebAppClient:
         return collected[:max_results]
 
     def get_message(self, message_id: str) -> dict[str, Any]:
-        return self.call(action="get", id=message_id)
+        try:
+            return self.call(action="get", id=message_id)
+        except EmailConnectorError as exc:
+            # The Apps Script returns caught Gmail API errors as HTTP 200 `{"error": ...}`; map a missing message
+            # (permanently deleted) to 404 so `collect_history` skips it. Auth, quota and transport errors still raise.
+            if exc.status is None and "not found" in str(exc).lower():
+                raise EmailConnectorError(str(exc), status=404, detail=exc.detail) from exc
+            raise
 
     def get_thread(self, thread_id: str) -> list[dict[str, Any]]:
         result = self.call(action="thread", id=thread_id)
