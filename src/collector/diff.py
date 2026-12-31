@@ -1269,6 +1269,31 @@ def _apply_generic_diff(
     elif previous_receipt["origin"]["upstream_version"] != current_receipt["origin"]["upstream_version"]:
         state.changed_fields.add("upstream_version")
 
+    _diff_renditions(previous_receipt, current_receipt, reader, policy, state)
+
+
+def _apply_gchat_diff(
+    previous_receipt: Mapping[str, Any],
+    current_receipt: Mapping[str, Any],
+    reader: BlobReader | None,
+    policy: DiffPolicy,
+    state: _DiffState,
+) -> None:
+    """Chat transcripts are judged on their Markdown rendition: a new reply, edit, or deletion changes it."""
+    if previous_receipt["origin"]["upstream_version"] != current_receipt["origin"]["upstream_version"]:
+        state.changed_fields.add("upstream_version")
+    _diff_renditions(previous_receipt, current_receipt, reader, policy, state)
+    if previous_receipt["artifact"]["sha256"] != current_receipt["artifact"]["sha256"] and not state.changed_sections:
+        state.mark_binary_artifact_changed()
+
+
+def _diff_renditions(
+    previous_receipt: Mapping[str, Any],
+    current_receipt: Mapping[str, Any],
+    reader: BlobReader | None,
+    policy: DiffPolicy,
+    state: _DiffState,
+) -> None:
     prev_rends = {str(r["role"]): r for r in (previous_receipt.get("renditions") or [])}
     curr_rends = {str(r["role"]): r for r in (current_receipt.get("renditions") or [])}
     for role in sorted(set(prev_rends) | set(curr_rends)):
@@ -1290,6 +1315,7 @@ _CONNECTOR_DIFF_STRATEGIES = {
     "servicenow": _apply_servicenow_diff,
     "gmail": _apply_email_diff,
     "eml": _apply_email_diff,
+    "gchat": _apply_gchat_diff,
 }
 
 

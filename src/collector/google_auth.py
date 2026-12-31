@@ -14,6 +14,7 @@ import http.server
 import json
 import os
 import secrets
+import socket
 import threading
 import urllib.error
 import urllib.parse
@@ -35,17 +36,22 @@ from collector.config import ConfigError, primary_config_dir
 from collector.constants import (
     ENV_GOOGLE_OAUTH_CREDENTIALS,
     ENV_GOOGLE_OAUTH_TOKEN,
+    GCHAT_CONNECTOR,
     GDRIVE_CONNECTOR,
     GMAIL_CONNECTOR,
     GOOGLE_ALLOWED_READONLY_SCOPES,
+    GOOGLE_CHAT_MEMBERSHIPS_READONLY_SCOPE,
+    GOOGLE_CHAT_MESSAGES_READONLY_SCOPE,
+    GOOGLE_CHAT_READONLY_SCOPES,
+    GOOGLE_CHAT_SPACES_READONLY_SCOPE,
     GOOGLE_DEFAULT_MAX_AGE_SECONDS,
+    GOOGLE_DEFAULT_SCOPES,
     GOOGLE_DRIVE_READONLY_SCOPE,
     GOOGLE_GMAIL_READONLY_SCOPE,
     GOOGLE_OAUTH_AUTH_URL,
     GOOGLE_OAUTH_CREDENTIALS_FILENAME,
     GOOGLE_OAUTH_TOKEN_FILENAME,
     GOOGLE_OAUTH_TOKEN_URL,
-    GOOGLE_READONLY_SCOPES,
     GOOGLE_TOKEN_REFRESH_MARGIN_SECONDS,
 )
 from collector.cursors import CursorStore, parse_upstream_timestamp
@@ -59,6 +65,12 @@ _SCOPE_ALIASES: dict[str, str] = {
     "gmail": GOOGLE_GMAIL_READONLY_SCOPE,
     "gmail.readonly": GOOGLE_GMAIL_READONLY_SCOPE,
     GOOGLE_GMAIL_READONLY_SCOPE: GOOGLE_GMAIL_READONLY_SCOPE,
+    "chat.spaces.readonly": GOOGLE_CHAT_SPACES_READONLY_SCOPE,
+    GOOGLE_CHAT_SPACES_READONLY_SCOPE: GOOGLE_CHAT_SPACES_READONLY_SCOPE,
+    "chat.messages.readonly": GOOGLE_CHAT_MESSAGES_READONLY_SCOPE,
+    GOOGLE_CHAT_MESSAGES_READONLY_SCOPE: GOOGLE_CHAT_MESSAGES_READONLY_SCOPE,
+    "chat.memberships.readonly": GOOGLE_CHAT_MEMBERSHIPS_READONLY_SCOPE,
+    GOOGLE_CHAT_MEMBERSHIPS_READONLY_SCOPE: GOOGLE_CHAT_MEMBERSHIPS_READONLY_SCOPE,
 }
 
 
@@ -135,7 +147,7 @@ class GoogleTokenRecord:
 
 def normalize_readonly_scopes(scopes: Sequence[str] | None) -> tuple[str, ...]:
     """Validate and deduplicate requested Google OAuth scopes; fail closed on any non-read-only scope."""
-    requested = list(scopes) if scopes else list(GOOGLE_READONLY_SCOPES)
+    requested = list(scopes) if scopes else list(GOOGLE_DEFAULT_SCOPES)
     resolved: list[str] = []
     for raw in requested:
         cleaned = raw.strip()
@@ -145,7 +157,7 @@ def normalize_readonly_scopes(scopes: Sequence[str] | None) -> tuple[str, ...]:
         if mapped not in GOOGLE_ALLOWED_READONLY_SCOPES:
             raise GoogleAuthError(
                 f"Refused non-read-only Google OAuth scope {raw!r}; "
-                f"allowed scopes: {', '.join(GOOGLE_READONLY_SCOPES)}"
+                f"allowed scopes: {', '.join(sorted(GOOGLE_ALLOWED_READONLY_SCOPES))}"
             )
         if mapped not in resolved:
             resolved.append(mapped)
@@ -454,23 +466,30 @@ def build_google_authorize_url(
     return f"{client.auth_uri}?{urllib.parse.urlencode(params)}"
 
 
-def interactive_google_login(
+def parse_oauth_callback_input(raw: str) -> dict[str, str | None]:
+    """Extract `code`, `state`, and `error` from a pasted redirect URL, query string, or bare `code=...&state=...`."""
+    text = raw.strip().strip("\"'")
+    if "?" in text:
+        text = text.split("?", 1)[1]
+    text = text.split("#", 1)[0].lstrip("?")
+    qs = urllib.parse.parse_qs(text)
+    return {key: (qs.get(key) or [None])[0] for key in ("code", "state", "error")}
+
+
+def _free_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _wait_for_loopback_callback(
+    auth_url_for: Callable[[str], str],
     *,
-    credentials_path: Path | str | None = None,
-    token_path: Path | str | None = None,
-    scopes: Sequence[str] | None = None,
-    open_browser: bool = True,
-    timeout_seconds: int = 300,
-    environ: Mapping[str, str] | None = None,
-    http_post: TokenHttpPost | None = None,
-    url_callback: Callable[[str], None] | None = None,
-    now_fn: Callable[[], dt.datetime] | None = None,
-) -> dict[str, Any]:
-    """Run a loopback PKCE OAuth login for read-only Google scopes and persist a 0600 token file."""
-    validated_scopes = normalize_readonly_scopes(scopes)
-    client = load_google_oauth_client(credentials_path, environ=environ)
-    verifier, challenge = _pkce_pair()
-    expected_state = secrets.token_urlsafe(24)
+    open_browser: bool,
+    timeout_seconds: int,
+    url_callback: Callable[[str], None] | None,
+) -> tuple[str, dict[str, str | None]]:
+    """Serve one loopback callback; returns `(redirect_uri, {code, state, error})`."""
     result: dict[str, str | None] = {"code": None, "state": None, "error": None}
     done = threading.Event()
 
@@ -501,15 +520,8 @@ def interactive_google_login(
 
     server = http.server.HTTPServer(("127.0.0.1", 0), _CallbackHandler)
     try:
-        port = int(server.server_address[1])
-        redirect_uri = f"http://127.0.0.1:{port}/callback"
-        auth_url = build_google_authorize_url(
-            client,
-            redirect_uri=redirect_uri,
-            scopes=validated_scopes,
-            state=expected_state,
-            code_challenge=challenge,
-        )
+        redirect_uri = f"http://127.0.0.1:{int(server.server_address[1])}/callback"
+        auth_url = auth_url_for(redirect_uri)
         serve_thread = threading.Thread(target=server.serve_forever, daemon=True)
         serve_thread.start()
         if url_callback is not None:
@@ -521,6 +533,61 @@ def interactive_google_login(
     finally:
         server.shutdown()
         server.server_close()
+    return redirect_uri, result
+
+
+def interactive_google_login(
+    *,
+    credentials_path: Path | str | None = None,
+    token_path: Path | str | None = None,
+    scopes: Sequence[str] | None = None,
+    with_chat: bool = False,
+    manual: bool = False,
+    callback_input: Callable[[str], str] | None = None,
+    open_browser: bool = True,
+    timeout_seconds: int = 300,
+    environ: Mapping[str, str] | None = None,
+    http_post: TokenHttpPost | None = None,
+    url_callback: Callable[[str], None] | None = None,
+    now_fn: Callable[[], dt.datetime] | None = None,
+) -> dict[str, Any]:
+    """Run a PKCE OAuth login for read-only Google scopes and persist a 0600 token file.
+
+    `with_chat` adds the three Google Chat read-only scopes to the requested (or default) scopes.
+    `manual` serves WSL, SSH, and remote hosts whose browser cannot reach a loopback listener here:
+    the operator opens the printed URL anywhere, then pastes the redirected URL (or its query string)
+    through `callback_input` (default: `input`). The `state` is verified before the code is exchanged.
+    """
+    validated_scopes = normalize_readonly_scopes(scopes)
+    if with_chat:
+        validated_scopes = normalize_readonly_scopes([*validated_scopes, *GOOGLE_CHAT_READONLY_SCOPES])
+    client = load_google_oauth_client(credentials_path, environ=environ)
+    verifier, challenge = _pkce_pair()
+    expected_state = secrets.token_urlsafe(24)
+
+    def auth_url_for(redirect_uri: str) -> str:
+        return build_google_authorize_url(
+            client,
+            redirect_uri=redirect_uri,
+            scopes=validated_scopes,
+            state=expected_state,
+            code_challenge=challenge,
+        )
+
+    if manual:
+        redirect_uri = f"http://127.0.0.1:{_free_loopback_port()}/callback"
+        auth_url = auth_url_for(redirect_uri)
+        if url_callback is not None:
+            url_callback(auth_url)
+        prompt = (
+            "After approving access, your browser may show a page that fails to load. Copy the full address from "
+            "its address bar (http://127.0.0.1:.../callback?code=...&state=...) and paste it here: "
+        )
+        result = parse_oauth_callback_input((callback_input or input)(prompt))
+    else:
+        redirect_uri, result = _wait_for_loopback_callback(
+            auth_url_for, open_browser=open_browser, timeout_seconds=timeout_seconds, url_callback=url_callback
+        )
 
     if result["error"]:
         raise GoogleAuthError(f"Google OAuth authorization declined: {result['error']}", needs_login=True)
@@ -708,28 +775,48 @@ def google_health_report(
     profile: str | None = None,
     token_path: Path | str | None = None,
     max_age_seconds: int = GOOGLE_DEFAULT_MAX_AGE_SECONDS,
+    include_gchat: bool = False,
     environ: Mapping[str, str] | None = None,
     now_fn: Callable[[], dt.datetime] | None = None,
 ) -> dict[str, Any]:
-    """Build one unified `ok` / `stale` / `needs-login` health report for Google Drive and Gmail."""
+    """Build one unified `ok` / `stale` / `needs-login` health report for Google Drive, Gmail, and Google Chat.
+
+    `gchat` is reported only when `include_gchat` is set, `gchat` cursors exist, or the token carries any Chat scope,
+    so Drive + Gmail installations are unaffected.
+    """
     now = (now_fn or (lambda: dt.datetime.now(dt.UTC)))()
     store = cursor_store or (CursorStore(bucket) if bucket is not None else None)
     auth = inspect_google_token_health(token_path=token_path, environ=environ, now_fn=lambda: now)
     granted = set(auth["scopes"])
 
-    sources: dict[str, dict[str, Any]] = {}
     source_scopes = (
         (GDRIVE_CONNECTOR, GOOGLE_DRIVE_READONLY_SCOPE),
         (GMAIL_CONNECTOR, GOOGLE_GMAIL_READONLY_SCOPE),
     )
-    for name, scope in source_scopes:
+    chat_in_use = (
+        include_gchat
+        or bool(granted & set(GOOGLE_CHAT_READONLY_SCOPES))
+        or (
+            store is not None
+            and any(
+                cur.connector == GCHAT_CONNECTOR and (profile is None or cur.profile == profile)
+                for cur in store.load().values()
+            )
+        )
+    )
+    sources: dict[str, dict[str, Any]] = {}
+    for name, needed in (
+        *((n, (sc,)) for n, sc in source_scopes),
+        *(((GCHAT_CONNECTOR, GOOGLE_CHAT_READONLY_SCOPES),) if chat_in_use else ()),
+    ):
         freshness = _connector_cursor_health(
             store, connector=name, profile=profile, max_age_seconds=max_age_seconds, now=now
         )
-        has_scope = auth["state"] == "ok" and scope in granted
+        missing = [sc for sc in needed if sc not in granted]
+        has_scope = auth["state"] == "ok" and not missing
         if not has_scope:
             source_state = "needs-login"
-            source_reason = auth["reason"] if auth["state"] != "ok" else f"missing-scope:{scope}"
+            source_reason = auth["reason"] if auth["state"] != "ok" else f"missing-scope:{','.join(missing)}"
         elif freshness["state"] != "ok":
             source_state = "stale"
             source_reason = freshness["reason"]
@@ -739,7 +826,7 @@ def google_health_report(
         sources[name] = {
             "state": source_state,
             "reason": source_reason,
-            "scope_granted": scope in granted,
+            "scope_granted": not missing,
             "freshness": freshness,
         }
 

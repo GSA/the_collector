@@ -51,7 +51,7 @@
       "properties": {
         "connector": {
           "type": "string",
-          "enum": ["human-dropbox", "gmail", "eml", "jira", "confluence", "gdrive", "servicenow", "collector"]
+          "enum": ["human-dropbox", "gmail", "eml", "jira", "confluence", "gdrive", "gchat", "servicenow", "collector"]
         },
         "kind": {
           "type": "string",

@@ -18,8 +18,10 @@ from typing import Any
 from collector.bucket import CollectorBucket
 from collector.cli import run as cli_run
 from collector.constants import (
+    GCHAT_CONNECTOR,
     GDRIVE_CONNECTOR,
     GMAIL_CONNECTOR,
+    GOOGLE_CHAT_READONLY_SCOPES,
     GOOGLE_DRIVE_READONLY_SCOPE,
     GOOGLE_GMAIL_READONLY_SCOPE,
 )
@@ -312,6 +314,160 @@ class GoogleAuthTests(unittest.TestCase):
             self.assertEqual(partial_payload["state"], "stale")
             self.assertEqual(partial_payload["sources"]["gmail"]["state"], "stale")
             self.assertIn("partial", partial_payload["sources"]["gmail"]["reason"])
+
+    def test_chat_scopes_are_allowed_aliased_and_not_default(self) -> None:
+        self.assertEqual(
+            normalize_readonly_scopes(["chat.spaces.readonly", "chat.messages.readonly", "chat.memberships.readonly"]),
+            GOOGLE_CHAT_READONLY_SCOPES,
+        )
+        self.assertEqual(normalize_readonly_scopes(None), (GOOGLE_DRIVE_READONLY_SCOPE, GOOGLE_GMAIL_READONLY_SCOPE))
+        with self.assertRaisesRegex(GoogleAuthError, "non-read-only"):
+            normalize_readonly_scopes(["https://www.googleapis.com/auth/chat.messages"])
+
+    def _login_fixture(self, tmp_path: Path) -> tuple[Path, Path]:
+        cred = _write_private_json(
+            tmp_path / "google-oauth.json",
+            {"installed": {"client_id": "cid-manual", "client_secret": "csec-manual"}},
+        )
+        return cred, tmp_path / "google-token.json"
+
+    @staticmethod
+    def _ok_post(exchanged: list[dict[str, str]]) -> Any:
+        def fake_post(url: str, form: dict[str, str], timeout: int) -> tuple[int, bytes]:
+            exchanged.append(dict(form))
+            scope = " ".join((GOOGLE_DRIVE_READONLY_SCOPE, GOOGLE_GMAIL_READONLY_SCOPE, *GOOGLE_CHAT_READONLY_SCOPES))
+            return 200, json.dumps(
+                {"access_token": "acc", "refresh_token": "ref", "expires_in": 3600, "scope": scope}
+            ).encode("utf-8")
+
+        return fake_post
+
+    def test_with_chat_appends_all_chat_scopes_to_the_authorization_url(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cred, token_path = self._login_fixture(Path(tmp))
+            urls: list[str] = []
+            exchanged: list[dict[str, str]] = []
+
+            def paste(_prompt: str) -> str:
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(urls[0]).query)
+                return f"{qs['redirect_uri'][0]}?code=c1&state={qs['state'][0]}"
+
+            res = interactive_google_login(
+                credentials_path=cred,
+                token_path=token_path,
+                with_chat=True,
+                manual=True,
+                callback_input=paste,
+                url_callback=urls.append,
+                http_post=self._ok_post(exchanged),
+            )
+            requested = urllib.parse.parse_qs(urllib.parse.urlparse(urls[0]).query)["scope"][0].split()
+            self.assertEqual(
+                requested,
+                [GOOGLE_DRIVE_READONLY_SCOPE, GOOGLE_GMAIL_READONLY_SCOPE, *GOOGLE_CHAT_READONLY_SCOPES],
+            )
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(exchanged[0]["code"], "c1")
+            self.assertTrue(exchanged[0]["code_verifier"])
+            self.assertEqual(token_path.stat().st_mode & 0o777, 0o600)
+
+    def test_manual_login_accepts_query_string_and_rejects_bad_callbacks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cred, token_path = self._login_fixture(Path(tmp))
+
+            def run_login(make_input: Any, exchanged: list[dict[str, str]]) -> dict[str, Any]:
+                urls: list[str] = []
+                return interactive_google_login(
+                    credentials_path=cred,
+                    token_path=token_path,
+                    manual=True,
+                    callback_input=lambda _p: make_input(urls[0]),
+                    url_callback=urls.append,
+                    http_post=self._ok_post(exchanged),
+                )
+
+            def state_of(url: str) -> str:
+                return urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["state"][0]
+
+            exchanged: list[dict[str, str]] = []
+            with self.assertRaisesRegex(GoogleAuthError, "state mismatch"):
+                run_login(lambda url: "http://127.0.0.1:9/callback?code=c&state=wrong", exchanged)
+            with self.assertRaisesRegex(GoogleAuthError, "access_denied"):
+                run_login(lambda url: f"?error=access_denied&state={state_of(url)}", exchanged)
+            with self.assertRaisesRegex(GoogleAuthError, "authorization code"):
+                run_login(lambda url: f"state={state_of(url)}", exchanged)
+            self.assertEqual(exchanged, [])
+            self.assertFalse(token_path.exists())
+
+            res = run_login(lambda url: f"  ?code=qs-code&state={state_of(url)}\n", exchanged)
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(exchanged[0]["code"], "qs-code")
+            self.assertTrue(exchanged[0]["redirect_uri"].startswith("http://127.0.0.1:"))
+
+    def test_manual_login_cli_flags_reach_the_login_function(self) -> None:
+        captured: dict[str, Any] = {}
+
+        def fake_login(**kwargs: Any) -> dict[str, Any]:
+            captured.update(kwargs)
+            return {"status": "ok"}
+
+        from unittest.mock import patch
+
+        buf = io.StringIO()
+        with patch("collector.cli.interactive_google_login", fake_login), contextlib.redirect_stdout(buf):
+            rc = cli_run(["google", "login", "--with-chat", "--manual"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(captured["with_chat"])
+        self.assertTrue(captured["manual"])
+
+    def test_health_report_includes_gchat_only_when_in_use(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bucket = CollectorBucket(tmp_path / "bucket")
+            bucket.initialize()
+            store = CursorStore(bucket)
+            token_path = tmp_path / "google-token.json"
+            now = dt.datetime(2026, 6, 1, 12, 0, 0, tzinfo=dt.UTC)
+            base_scopes = (GOOGLE_DRIVE_READONLY_SCOPE, GOOGLE_GMAIL_READONLY_SCOPE)
+            save_google_token(
+                GoogleTokenRecord("acc", "ref", "2026-06-01T13:00:00Z", base_scopes), token_path
+            )
+            store.commit_batch(GDRIVE_CONNECTOR, "gdrive:root", profile="default", page_token="p")
+            store.commit_batch(GMAIL_CONNECTOR, "gmail-history:me", profile="default", history_id="5")
+
+            def report(**kw: Any) -> dict[str, Any]:
+                return google_health_report(
+                    bucket=bucket, cursor_store=store, token_path=token_path, now_fn=lambda: now, **kw
+                )
+
+            rep = report()
+            self.assertEqual(rep["state"], "ok")
+            self.assertNotIn("gchat", rep["sources"])
+
+            rep = report(include_gchat=True)
+            self.assertEqual(rep["state"], "needs-login")
+            self.assertEqual(rep["sources"]["gchat"]["state"], "needs-login")
+            self.assertFalse(rep["sources"]["gchat"]["scope_granted"])
+
+            save_google_token(
+                GoogleTokenRecord(
+                    "acc", "ref", "2026-06-01T13:00:00Z", (*base_scopes, *GOOGLE_CHAT_READONLY_SCOPES)
+                ),
+                token_path,
+            )
+            rep = report()  # Chat scopes on the token alone make gchat reportable
+            self.assertEqual(rep["sources"]["gchat"]["state"], "stale")
+            self.assertEqual(rep["sources"]["gchat"]["reason"], "never-run")
+            self.assertEqual(rep["state"], "stale")
+
+            store.commit_batch(GCHAT_CONNECTOR, "gchat|space:spaces/AAAAEXAMPLE1", profile="default")
+            rep = report()
+            self.assertEqual(rep["sources"]["gchat"]["state"], "ok")
+            self.assertEqual(rep["state"], "ok")
+
+            save_google_token(GoogleTokenRecord("acc", "ref", "2026-06-01T13:00:00Z", base_scopes), token_path)
+            rep = report()  # a gchat cursor without Chat scopes needs a new login
+            self.assertEqual(rep["sources"]["gchat"]["state"], "needs-login")
 
 
 if __name__ == "__main__":

@@ -142,6 +142,23 @@ class InstanceAndProfilesTests(unittest.TestCase):
         self.assertEqual(prof.gdrive_collections, ("my-drive", "shared-drive"))
         self.assertEqual(prof.gdrive_allow_drives, ("drive-aaaa1",))
 
+    def test_gchat_allow_spaces_accepts_canonical_ids_and_rejects_everything_else(self) -> None:
+        def parse(gchat: object) -> object:
+            handling = {"source_scope": "internal", "cui": False, "markings": []}
+            payload = {
+                "schema": "collector.profiles/v1",
+                "profiles": {"p": {"audience": "a", "handling": handling, "gchat": gchat}},
+            }
+            return validate_profiles_payload(payload, instance_root=self.root, enforce_private=False).profiles["p"]
+
+        prof = parse({"allow_spaces": [" spaces/AAAAEXAMPLE1 ", "spaces/AAAAEXAMPLE1", "spaces/b_c-2"]})
+        self.assertEqual(prof.gchat_allow_spaces, ("spaces/AAAAEXAMPLE1", "spaces/b_c-2"))
+        self.assertEqual(prof.to_dict()["gchat"], {"allow_spaces": ["spaces/AAAAEXAMPLE1", "spaces/b_c-2"]})
+        self.assertEqual(parse({}).gchat_allow_spaces, ())
+        for bad in (["AAAAEXAMPLE1"], ["spaces/"], ["spaces/a/threads/b"], ["users/1"], "spaces/AAAAEXAMPLE1"):
+            with self.subTest(bad=bad), self.assertRaises(ConfigError):
+                parse({"allow_spaces": bad})
+
     def test_profiles_validation_fails_closed_on_missing_audience_handling_or_overlapping_paths(self) -> None:
         clone = self._init_git_instance_clone()
         example = json.loads((clone / "config" / "profiles.example.json").read_text(encoding="utf-8"))
