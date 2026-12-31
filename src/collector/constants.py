@@ -13,6 +13,7 @@ EML_CONNECTOR = "eml"
 JIRA_CONNECTOR = "jira"
 CONFLUENCE_CONNECTOR = "confluence"
 GDRIVE_CONNECTOR = "gdrive"
+GCHAT_CONNECTOR = "gchat"
 
 BUCKET_SCHEMA = "collector.bucket/v1"
 BUCKET_MANIFEST = "collector-bucket.json"
@@ -58,8 +59,18 @@ GOOGLE_OAUTH_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_DRIVE_READONLY_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
 GOOGLE_GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
+GOOGLE_CHAT_SPACES_READONLY_SCOPE = "https://www.googleapis.com/auth/chat.spaces.readonly"
+GOOGLE_CHAT_MESSAGES_READONLY_SCOPE = "https://www.googleapis.com/auth/chat.messages.readonly"
+GOOGLE_CHAT_MEMBERSHIPS_READONLY_SCOPE = "https://www.googleapis.com/auth/chat.memberships.readonly"
+GOOGLE_CHAT_READONLY_SCOPES = (
+    GOOGLE_CHAT_SPACES_READONLY_SCOPE,
+    GOOGLE_CHAT_MESSAGES_READONLY_SCOPE,
+    GOOGLE_CHAT_MEMBERSHIPS_READONLY_SCOPE,
+)
 GOOGLE_READONLY_SCOPES = (GOOGLE_DRIVE_READONLY_SCOPE, GOOGLE_GMAIL_READONLY_SCOPE)
-GOOGLE_ALLOWED_READONLY_SCOPES = frozenset(GOOGLE_READONLY_SCOPES)
+# Scopes requested when `collector google login` gets no `--scope` (Chat is opt-in through `--with-chat`).
+GOOGLE_DEFAULT_SCOPES = GOOGLE_READONLY_SCOPES
+GOOGLE_ALLOWED_READONLY_SCOPES = frozenset((*GOOGLE_READONLY_SCOPES, *GOOGLE_CHAT_READONLY_SCOPES))
 GOOGLE_OAUTH_CREDENTIALS_FILENAME = "google-oauth.json"
 GOOGLE_OAUTH_TOKEN_FILENAME = "google-token.json"
 GOOGLE_TOKEN_REFRESH_MARGIN_SECONDS = 120
@@ -71,6 +82,20 @@ GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1"
 GMAIL_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 GMAIL_MAX_RETRIES = 4
 GMAIL_MAX_BACKOFF_SECONDS = 60
+
+# Direct Google Chat REST API v1 (read-only GET; chat.*.readonly scopes).
+GCHAT_API_BASE = "https://chat.googleapis.com/v1"
+GCHAT_INSTANCE = "https://chat.googleapis.com"
+GCHAT_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+GCHAT_MAX_RETRIES = 4
+GCHAT_MAX_BACKOFF_SECONDS = 60
+GCHAT_DEFAULT_COLLECT_LIMIT = 100
+GCHAT_MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
+GCHAT_SPACE_RE = re.compile(r"^spaces/[A-Za-z0-9_-]+$")
+GCHAT_SPACE_TYPES = ("SPACE", "GROUP_CHAT", "DIRECT_MESSAGE")
+GCHAT_THREADED_STATES = frozenset({"THREADED_MESSAGES", "GROUPED_MESSAGES"})
+GCHAT_EVENT_MESSAGE_UPDATED = "google.workspace.chat.message.v1.updated"
+GCHAT_EVENT_MESSAGE_DELETED = "google.workspace.chat.message.v1.deleted"
 GDRIVE_FOLDER_MIME = "application/vnd.google-apps.folder"
 GDRIVE_SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
 GDRIVE_NATIVE_MIME_PREFIX = "application/vnd.google-apps."
@@ -257,6 +282,7 @@ CONNECTORS = frozenset(
         JIRA_CONNECTOR,
         CONFLUENCE_CONNECTOR,
         GDRIVE_CONNECTOR,
+        GCHAT_CONNECTOR,
         SERVICENOW_CONNECTOR,
         FEDERATION_CONNECTOR,
     }

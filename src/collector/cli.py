@@ -891,6 +891,17 @@ def _register_google_commands(sub: argparse._SubParsersAction[argparse.ArgumentP
         action="store_true",
         help="Print the authorization URL instead of launching a local browser",
     )
+    g_login.add_argument(
+        "--with-chat",
+        action="store_true",
+        help="Also request the three read-only Google Chat scopes (spaces, messages, memberships)",
+    )
+    g_login.add_argument(
+        "--manual",
+        action="store_true",
+        help="For WSL, SSH, and remote hosts: print the URL, then paste the redirected 127.0.0.1 URL back "
+        "(no local listener or browser)",
+    )
 
     g_status = g_sub.add_parser(
         "status",
@@ -1933,6 +1944,8 @@ def _run_google_domain(args: argparse.Namespace, active_profile: ProfileConfig |
             credentials_path=args.credentials,
             token_path=args.token,
             scopes=args.scopes or None,
+            with_chat=args.with_chat,
+            manual=args.manual,
             open_browser=not args.no_browser,
             url_callback=lambda url: print(f"Open this URL to authorize The Collector:\n{url}", file=sys.stderr),
         )

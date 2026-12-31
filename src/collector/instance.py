@@ -25,6 +25,7 @@ from collector.bucket import (
 from collector.config import ConfigError
 from collector.constants import (
     CONFLUENCE_SPACE_KEY_RE,
+    GCHAT_SPACE_RE,
     CONSUMER_KINDS,
     ENV_INSTANCE_ROOT,
     ENV_PROFILE,
@@ -123,6 +124,7 @@ class ProfileConfig:
     gdrive_collect_roots: tuple[str, ...] = ()
     gdrive_shared_with_me: SharedWithMeSelector = SharedWithMeSelector(())
     servicenow_cmdb_classes: tuple[str, ...] = ()
+    gchat_allow_spaces: tuple[str, ...] = ()
 
     def servicenow_query(self, table: str) -> str | None:
         """Profile-scoped encoded query for a table (always AND-ed with any operator query)."""
@@ -169,6 +171,7 @@ class ProfileConfig:
                 "collect_roots": list(self.gdrive_collect_roots),
                 "shared_with_me": {"organizers": list(self.gdrive_shared_with_me.ids)},  # IDs only, never emails
             },
+            "gchat": {"allow_spaces": list(self.gchat_allow_spaces)},
             "servicenow": {
                 "allow_tables": list(self.servicenow_allow_tables),
                 "queries": dict(self.servicenow_queries),
@@ -576,6 +579,17 @@ def _parse_confluence_section(raw_name: str, spec: Mapping[str, Any]) -> tuple[t
     return spaces, tuple(scope_confluence_cql(q, spaces) for q in cql_scopes)
 
 
+def _parse_gchat_section(raw_name: str, spec: Mapping[str, Any]) -> tuple[str, ...]:
+    raw_chat = _section(spec, "gchat", raw_name)
+    spaces = _parse_regex_tokens(
+        raw_chat.get("allow_spaces", []),
+        GCHAT_SPACE_RE,
+        list_label=f"Profile {raw_name!r} gchat.allow_spaces",
+        item_err=lambda s: f"Profile {raw_name!r} has invalid Google Chat space (expected spaces/<id>): {s!r}",
+    )
+    return spaces
+
+
 def _path_list(root: Path, raw_paths: Any, *, list_err: str, field_name: str) -> tuple[Path, ...]:
     if not isinstance(raw_paths, list):
         raise ConfigError(list_err)
@@ -769,6 +783,7 @@ def _parse_single_profile(
     dropbox_paths, dropbox_system = _parse_dropbox_section(root, raw_name, spec)
     gdrive_collections, gdrive_drives, gdrive_roots, gdrive_shared = _parse_gdrive_section(raw_name, spec)
     snow_tables, snow_queries, snow_drafts, snow_classes = _parse_servicenow_section(raw_name, spec)
+    gchat_spaces = _parse_gchat_section(raw_name, spec)
     consumers = _parse_consumers_section(root, raw_name, spec, outbox_dir, enforce_private=enforce_private)
 
     return ProfileConfig(
@@ -797,6 +812,7 @@ def _parse_single_profile(
         gdrive_collect_roots=gdrive_roots,
         gdrive_shared_with_me=gdrive_shared,
         servicenow_cmdb_classes=snow_classes,
+        gchat_allow_spaces=gchat_spaces,
     )
 
 

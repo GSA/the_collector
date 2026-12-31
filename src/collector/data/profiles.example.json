@@ -33,6 +33,9 @@
           "space IN (\"ALPHA\", \"ARCH\") AND type = page ORDER BY id ASC"
         ]
       },
+      "gchat": {
+        "allow_spaces": []
+      },
       "email": {
         "queries": [
           "label:alpha-intake"
