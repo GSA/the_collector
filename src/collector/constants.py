@@ -52,6 +52,25 @@ INVENTORY_CURSOR_PREFIX = "inventory:"
 GDRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
 GDRIVE_INSTANCE = "https://drive.google.com"
 GDRIVE_COLLECTIONS = ("my-drive", "shared-with-me", "shared-drive")
+
+# Shared read-only Google OAuth 2.0 (Drive + Gmail; strictly read-only scopes).
+GOOGLE_OAUTH_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+GOOGLE_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GOOGLE_DRIVE_READONLY_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
+GOOGLE_GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
+GOOGLE_READONLY_SCOPES = (GOOGLE_DRIVE_READONLY_SCOPE, GOOGLE_GMAIL_READONLY_SCOPE)
+GOOGLE_ALLOWED_READONLY_SCOPES = frozenset(GOOGLE_READONLY_SCOPES)
+GOOGLE_OAUTH_CREDENTIALS_FILENAME = "google-oauth.json"
+GOOGLE_OAUTH_TOKEN_FILENAME = "google-token.json"
+GOOGLE_TOKEN_REFRESH_MARGIN_SECONDS = 120
+GOOGLE_HEALTH_STATES = frozenset({"ok", "stale", "needs-login"})
+GOOGLE_DEFAULT_MAX_AGE_SECONDS = 3600
+
+# Direct Gmail REST API v1 (read-only GET; gmail.readonly scope).
+GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1"
+GMAIL_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+GMAIL_MAX_RETRIES = 4
+GMAIL_MAX_BACKOFF_SECONDS = 60
 GDRIVE_FOLDER_MIME = "application/vnd.google-apps.folder"
 GDRIVE_SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
 GDRIVE_NATIVE_MIME_PREFIX = "application/vnd.google-apps."
@@ -218,6 +237,9 @@ ENV_SERVICENOW_BEARER_TOKEN = ("COLLECTOR_SERVICENOW_BEARER_TOKEN",)
 
 ENV_GDRIVE_BEARER_TOKEN = ("COLLECTOR_GDRIVE_BEARER_TOKEN",)
 ENV_GDRIVE_RCLONE_REMOTE = ("COLLECTOR_GDRIVE_RCLONE_REMOTE",)
+
+ENV_GOOGLE_OAUTH_CREDENTIALS = ("COLLECTOR_GOOGLE_OAUTH_CREDENTIALS",)
+ENV_GOOGLE_OAUTH_TOKEN = ("COLLECTOR_GOOGLE_OAUTH_TOKEN",)
 
 MAIL_ENV_FILENAMES = ("mail.env",)
 GDRIVE_ENV_FILENAMES = ("gdrive.env",)

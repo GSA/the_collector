@@ -446,6 +446,7 @@ stronger than the profile floor. Details: the architecture document, "Structured
 - Adopting a legacy publisher checkpoint for docbank: [`docs/docbank-legacy-adoption.md`](docs/docbank-legacy-adoption.md)
 - Policy holds for docbank publishing: [`docs/docbank-policy-holds.md`](docs/docbank-policy-holds.md)
 - Polling Google Drive changes: [`docs/gdrive-changes.md`](docs/gdrive-changes.md)
+- Shared Google OAuth, direct Gmail history feed, and health status: [`docs/google-oauth-and-gmail-history.md`](docs/google-oauth-and-gmail-history.md)
 - Meet transcripts and Gemini notes that others organize: [`docs/gdrive-shared-with-me-meet.md`](docs/gdrive-shared-with-me-meet.md)
 - Google Docs that exceed Drive's export size limit: [`docs/gdrive-export-size-limit.md`](docs/gdrive-export-size-limit.md)
 - Publishing original artifact bytes to a docbank vault: [`docs/docbank-primary-mode.md`](docs/docbank-primary-mode.md)

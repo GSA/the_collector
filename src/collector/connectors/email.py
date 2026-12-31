@@ -7,7 +7,8 @@ import email
 import email.policy
 import json
 import re
-from collections.abc import Callable, Iterable
+import time
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +37,10 @@ from collector.constants import (
     EML_CONNECTOR,
     ENV_MAIL_RCLONE_REMOTE,
     ENV_MAIL_WEBAPP_URL,
+    GMAIL_API_BASE,
     GMAIL_CONNECTOR,
+    GMAIL_MAX_BACKOFF_SECONDS,
+    GMAIL_RETRY_STATUSES,
     MAIL_ENV_FILENAMES,
 )
 from collector.cursors import CursorStore, build_scope_key, preflight_upstream_version
@@ -57,10 +61,84 @@ class EmailConnectorError(ConnectorError):
     """Raised when Gmail web-app authentication, transport, or .eml parsing fails."""
 
 
+class GmailHistoryExpiredError(EmailConnectorError):
+    """Raised when a Gmail startHistoryId is too old (HTTP 404) and requires a bounded fallback scan."""
+
+
 def _decode_urlsafe_b64(encoded: str) -> bytes:
     normalized = encoded.strip().replace("-", "+").replace("_", "/")
     padding = "=" * (-len(normalized) % 4)
     return base64.b64decode(normalized + padding)
+
+
+def _gmail_headers_map(payload: Mapping[str, Any] | None) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    for entry in (payload or {}).get("headers") or []:
+        if isinstance(entry, Mapping) and entry.get("name"):
+            headers[str(entry["name"]).lower()] = str(entry.get("value") or "")
+    return headers
+
+
+def parse_gmail_api_message(
+    raw: Mapping[str, Any],
+    *,
+    fetch_attachment: Callable[[str], bytes] | None = None,
+) -> dict[str, Any]:
+    """Normalize a Gmail REST API `format=full` message into the collector's canonical message dict."""
+    payload = raw.get("payload") if isinstance(raw.get("payload"), Mapping) else {}
+    headers = _gmail_headers_map(payload)
+    plain = ""
+    html = ""
+    attachments: list[dict[str, Any]] = []
+
+    def _part_text(body: Mapping[str, Any]) -> str:
+        if body.get("data"):
+            return _decode_urlsafe_b64(str(body["data"])).decode("utf-8", errors="replace")
+        att_id = body.get("attachmentId")
+        if att_id and fetch_attachment is not None:
+            return fetch_attachment(str(att_id)).decode("utf-8", errors="replace")
+        return ""
+
+    def walk(part: Mapping[str, Any] | None) -> None:
+        nonlocal plain, html
+        if not isinstance(part, Mapping):
+            return
+        body = part.get("body") if isinstance(part.get("body"), Mapping) else {}
+        filename = str(part.get("filename") or "")
+        att_id = body.get("attachmentId")
+        if filename and att_id:
+            attachments.append(
+                {
+                    "name": filename,
+                    "mime": str(part.get("mimeType") or "application/octet-stream"),
+                    "size": int(body.get("size") or 0),
+                    "att": str(att_id),
+                }
+            )
+        elif part.get("mimeType") == "text/plain" and not plain:
+            plain = _part_text(body)
+        elif part.get("mimeType") == "text/html" and not html:
+            html = _part_text(body)
+        for sub in part.get("parts") or []:
+            if isinstance(sub, Mapping):
+                walk(sub)
+
+    walk(payload)
+    return {
+        "id": str(raw.get("id") or ""),
+        "thread": str(raw.get("threadId") or ""),
+        "internalDate": str(raw["internalDate"]) if raw.get("internalDate") is not None else None,
+        "historyId": str(raw["historyId"]) if raw.get("historyId") is not None else None,
+        "labels": list(raw.get("labelIds") or []),
+        "date": headers.get("date", ""),
+        "from": headers.get("from", ""),
+        "to": headers.get("to", ""),
+        "cc": headers.get("cc", ""),
+        "subject": headers.get("subject", ""),
+        "body": plain,
+        "html": "" if plain else html,
+        "attachments": attachments,
+    }
 
 
 def message_to_markdown(message: dict[str, Any]) -> str:
@@ -460,7 +538,7 @@ class GmailWebAppClient:
             GMAIL_CONNECTOR,
             build_scope_key(
                 "gmail",
-                instance=instance or self.webapp_url,
+                instance=instance or self._scope_origin(),
                 query=query,
                 message_ids=mid_list,
                 include_attachments=include_attachments,
@@ -536,6 +614,351 @@ class GmailWebAppClient:
             seen_ids=target_ids,
             metadata={"instance": instance} if instance else None,
         )
+
+    def _scope_origin(self) -> str:
+        return self.webapp_url
+
+    def list_history(
+        self,
+        start_history_id: str,
+        *,
+        max_results: int = 100,
+        page_token: str | None = None,
+    ) -> dict[str, Any]:
+        """List message IDs added since `start_history_id` via Apps Script `action=history`."""
+        try:
+            res = self.call(
+                action="history",
+                startHistoryId=str(start_history_id),
+                max=max(1, min(max_results, 500)),
+                page=page_token,
+            )
+        except EmailConnectorError as exc:
+            text = str(exc).lower()
+            if exc.status == 404 or "not found" in text or "starthistoryid" in text:
+                raise GmailHistoryExpiredError(str(exc), status=exc.status or 404, detail=exc.detail) from exc
+            raise
+        if not isinstance(res, dict):
+            raise EmailConnectorError("Unexpected history payload from Gmail web app")
+        raw_ids = [str(mid) for mid in (res.get("messageIds") or []) if str(mid).strip()]
+        return {
+            "message_ids": list(dict.fromkeys(raw_ids)),
+            "history_id": str(res["historyId"]) if res.get("historyId") is not None else None,
+            "next_page_token": str(res["next"]) if res.get("next") else None,
+        }
+
+    def collect_history(
+        self,
+        bucket: CollectorBucket,
+        *,
+        fallback_query: str = "",
+        max_results: int = 100,
+        mailbox_instance: str | None = None,
+        include_attachments: bool = True,
+        floor: HandlingFloor = DEFAULT_FLOOR,
+        full_rescan: bool = False,
+        overlap_seconds: int = DEFAULT_OVERLAP_SECONDS,
+        profile: str = "default",
+        cursor_store: CursorStore | None = None,
+    ) -> dict[str, Any]:
+        """Collect newly added Gmail messages using the `historyId` feed with bounded fallback on expiry.
+
+        On first run, `--full-rescan`, or HTTP 404 (expired `historyId`), snapshots `profile.historyId`
+        before running a bounded fallback search (`fallback_query`, up to `max_results`) so messages
+        arriving during backfill are never skipped. Advances `history_id` only after all fetches succeed.
+        """
+        profile_info = self.whoami()
+        instance = mailbox_instance or str(profile_info.get("emailAddress") or "").strip() or None
+        current_history_id = str(profile_info.get("historyId") or "").strip() or None
+
+        store = cursor_store or CursorStore(bucket)
+        scope_key = build_scope_key(
+            GMAIL_CONNECTOR,
+            instance=instance or self._scope_origin(),
+            query=fallback_query or None,
+            include_attachments=include_attachments,
+            extra="history",
+        )
+        prior = None if full_rescan else store.get_cursor(GMAIL_CONNECTOR, scope_key, profile=profile)
+        start_history_id = prior.history_id if prior and prior.history_id else None
+
+        mode = "history"
+        fallback_reason: str | None = None
+        new_history_id = current_history_id
+        target_ids: list[str] = []
+
+        if start_history_id is None:
+            mode = "fallback"
+            fallback_reason = "full-rescan" if full_rescan else "initial-cursor"
+        else:
+            try:
+                next_token: str | None = None
+                seen_tokens: set[str] = set()
+                seen_mids: set[str] = set()
+                while True:
+                    page = self.list_history(start_history_id, max_results=100, page_token=next_token)
+                    for mid in page["message_ids"]:
+                        if mid not in seen_mids:
+                            seen_mids.add(mid)
+                            target_ids.append(mid)
+                    if page["history_id"]:
+                        new_history_id = page["history_id"]
+                    next_token = page["next_page_token"]
+                    if not next_token or next_token in seen_tokens:
+                        break
+                    seen_tokens.add(next_token)
+            except GmailHistoryExpiredError:
+                mode = "fallback"
+                fallback_reason = "history-expired"
+                target_ids = []
+                new_history_id = current_history_id
+
+        if mode == "fallback" and max_results > 0:
+            found = self.search_messages(fallback_query, max_results=max_results)
+            target_ids = dedupe_nonempty_ids(item["id"] for item in found if item.get("id"))
+
+        stored: list[StoredReceipt] = []
+        observed_versions: list[str | None] = []
+        skipped_count = 0
+        deleted_skipped = 0
+        for mid in target_ids:
+            try:
+                msg = self.get_message(mid)
+            except EmailConnectorError as exc:
+                if mode == "history" and exc.status == 404:
+                    deleted_skipped += 1
+                    continue
+                raise
+            internal_date = str(msg.get("internalDate") or "").strip() or None
+            observed_versions.append(internal_date)
+            raw_json = canonical_json_bytes(msg)
+            prior_complete: StoredReceipt | None = None
+            if not full_rescan:
+                exact_hit, prior_complete = self._preflight_gmail_message(
+                    bucket,
+                    mid=mid,
+                    msg=msg,
+                    internal_date=internal_date,
+                    raw_sha256=sha256_hex(raw_json),
+                    instance=instance,
+                    include_attachments=include_attachments,
+                    floor=floor,
+                )
+                if exact_hit is not None:
+                    stored.append(exact_hit)
+                    skipped_count += 1
+                    continue
+            stored.append(
+                self._record_gmail_message(
+                    bucket,
+                    mid=mid,
+                    msg=msg,
+                    internal_date=internal_date,
+                    raw_json=raw_json,
+                    instance=instance,
+                    include_attachments=include_attachments,
+                    prior_complete=prior_complete,
+                    floor=floor,
+                )
+            )
+
+        store.commit_batch(
+            GMAIL_CONNECTOR,
+            scope_key,
+            profile=profile,
+            observed_versions=observed_versions,
+            stored_receipts=stored,
+            skipped_count=skipped_count,
+            overlap_seconds=overlap_seconds,
+            history_id=new_history_id,
+            seen_ids=target_ids,
+            metadata={"instance": instance, "mode": mode} if instance else {"mode": mode},
+        )
+        return {
+            "mode": mode,
+            "fallback_reason": fallback_reason,
+            "start_history_id": start_history_id,
+            "history_id": new_history_id,
+            "collected": len(stored),
+            "created": sum(1 for item in stored if item.created),
+            "skipped": skipped_count,
+            "deleted_skipped": deleted_skipped,
+            "receipts": [
+                {
+                    "receipt_id": item.receipt["receipt_id"],
+                    "message_id": item.receipt["origin"]["upstream_id"],
+                    "created": item.created,
+                    "scan_completeness": item.receipt["scan_completeness"],
+                    "attachments": len(item.receipt["attachments"]),
+                }
+                for item in stored
+            ],
+        }
+
+
+class GmailRestClient(GmailWebAppClient):
+    """Strictly read-only direct Gmail REST API v1 client (GET only; `gmail.readonly` scope)."""
+
+    def __init__(
+        self,
+        *,
+        token_provider: Callable[[], str],
+        api_base: str = GMAIL_API_BASE,
+        opener: HttpOpener | None = None,
+        retries: int = 0,
+        sleeper: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.webapp_url = ""
+        self.api_base = api_base.rstrip("/")
+        self._token_provider = token_provider
+        self._opener = opener
+        self._retries = max(0, retries)
+        self._sleep = sleeper
+        self.api_calls = 0
+
+    def _scope_origin(self) -> str:
+        return self.api_base
+
+    def _auth(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self._token_provider()}", "Accept": "application/json"}
+
+    def _get(self, path: str, params: Mapping[str, Any] | None = None) -> Any:
+        url = f"{self.api_base}/{path.lstrip('/')}"
+        for attempt in range(self._retries + 1):
+            self.api_calls += 1
+            try:
+                return http_get_json(
+                    url,
+                    params=params,
+                    headers=self._auth(),
+                    opener=self._opener,
+                    timeout=60,
+                    error_cls=EmailConnectorError,
+                    non_json_message=f"Non-JSON response from Gmail API {path}",
+                )
+            except EmailConnectorError as exc:
+                retryable = exc.status in GMAIL_RETRY_STATUSES or exc.status is None
+                if not retryable or attempt >= self._retries:
+                    raise
+                self._sleep(float(min(2**attempt, GMAIL_MAX_BACKOFF_SECONDS)))
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def whoami(self) -> dict[str, Any]:
+        res = self._get("/users/me/profile")
+        if not isinstance(res, dict):
+            raise EmailConnectorError("Unexpected profile payload from Gmail API")
+        return res
+
+    def search(self, query: str, *, max_results: int = 25, page_token: str | None = None) -> dict[str, Any]:
+        res = self._get(
+            "/users/me/messages",
+            {
+                "q": query or None,
+                "maxResults": max(1, min(max_results, 100)),
+                "pageToken": page_token,
+            },
+        )
+        if not isinstance(res, dict):
+            raise EmailConnectorError("Unexpected search payload from Gmail API")
+        messages: list[dict[str, Any]] = []
+        for entry in res.get("messages") or []:
+            mid = str(entry.get("id") or "").strip()
+            if not mid:
+                continue
+            meta = self._get(f"/users/me/messages/{mid}", {"format": "metadata"})
+            headers = _gmail_headers_map(meta.get("payload") if isinstance(meta, Mapping) else None)
+            messages.append(
+                {
+                    "id": mid,
+                    "thread": str(meta.get("threadId") or entry.get("threadId") or ""),
+                    "internalDate": str(meta["internalDate"]) if meta.get("internalDate") is not None else None,
+                    "labels": list(meta.get("labelIds") or []),
+                    "date": headers.get("date", ""),
+                    "from": headers.get("from", ""),
+                    "to": headers.get("to", ""),
+                    "subject": headers.get("subject", ""),
+                    "snippet": str(meta.get("snippet") or ""),
+                }
+            )
+        return {
+            "messages": messages,
+            "next": str(res["nextPageToken"]) if res.get("nextPageToken") else None,
+            "estimate": int(res.get("resultSizeEstimate") or 0),
+        }
+
+    def get_message(self, message_id: str) -> dict[str, Any]:
+        raw = self._get(f"/users/me/messages/{message_id}", {"format": "full"})
+        if not isinstance(raw, Mapping):
+            raise EmailConnectorError(f"Unexpected message payload for {message_id}")
+        return parse_gmail_api_message(
+            raw,
+            fetch_attachment=lambda att_id: self.get_attachment_bytes(message_id, att_id),
+        )
+
+    def get_thread(self, thread_id: str) -> list[dict[str, Any]]:
+        raw = self._get(f"/users/me/threads/{thread_id}", {"format": "full"})
+        if not isinstance(raw, Mapping):
+            raise EmailConnectorError(f"Unexpected thread payload for {thread_id}")
+        messages: list[dict[str, Any]] = []
+        for entry in raw.get("messages") or []:
+            if not isinstance(entry, Mapping):
+                continue
+            mid = str(entry.get("id") or "")
+            messages.append(
+                parse_gmail_api_message(
+                    entry,
+                    fetch_attachment=(lambda att_id, m=mid: self.get_attachment_bytes(m, att_id)) if mid else None,
+                )
+            )
+        return messages
+
+    def get_attachment_bytes(self, message_id: str, attachment_id: str) -> bytes:
+        res = self._get(f"/users/me/messages/{message_id}/attachments/{attachment_id}")
+        encoded = res.get("data") if isinstance(res, Mapping) else None
+        if not isinstance(encoded, str):
+            raise EmailConnectorError(f"Missing attachment data for {message_id}/{attachment_id}")
+        return _decode_urlsafe_b64(encoded)
+
+    def list_history(
+        self,
+        start_history_id: str,
+        *,
+        max_results: int = 100,
+        page_token: str | None = None,
+    ) -> dict[str, Any]:
+        """List message IDs added since `start_history_id` via `GET /users/me/history`."""
+        try:
+            res = self._get(
+                "/users/me/history",
+                {
+                    "startHistoryId": str(start_history_id),
+                    "historyTypes": "messageAdded",
+                    "maxResults": max(1, min(max_results, 500)),
+                    "pageToken": page_token,
+                },
+            )
+        except EmailConnectorError as exc:
+            if exc.status == 404:
+                raise GmailHistoryExpiredError(str(exc), status=404, detail=exc.detail) from exc
+            raise
+        if not isinstance(res, Mapping):
+            raise EmailConnectorError("Unexpected history payload from Gmail API")
+        ids: list[str] = []
+        seen: set[str] = set()
+        for record in res.get("history") or []:
+            if not isinstance(record, Mapping):
+                continue
+            for added in record.get("messagesAdded") or []:
+                msg = added.get("message") if isinstance(added, Mapping) else None
+                mid = str(msg.get("id") or "").strip() if isinstance(msg, Mapping) else ""
+                if mid and mid not in seen:
+                    seen.add(mid)
+                    ids.append(mid)
+        return {
+            "message_ids": ids,
+            "history_id": str(res["historyId"]) if res.get("historyId") is not None else None,
+            "next_page_token": str(res["nextPageToken"]) if res.get("nextPageToken") else None,
+        }
 
 
 def parse_eml_bytes(raw_bytes: bytes, *, default_id: str = "message") -> tuple[dict[str, Any], list[AttachmentInput]]:

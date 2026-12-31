@@ -17,6 +17,7 @@
  * Read-only endpoints:
  *   GET ?action=whoami
  *       ?action=search&q=<gmail query>&max=<n>&page=<token>
+ *       ?action=history&startHistoryId=<id>&max=<n>&page=<token>
  *       ?action=get&id=<messageId>
  *       ?action=thread&id=<threadId>
  *       ?action=attachment&id=<messageId>&att=<attachmentId>
@@ -27,6 +28,8 @@ function doGet(e) {
   try {
     if (p.action === 'search') {
       out = search_(p.q || '', Math.min(Number(p.max) || 25, 100), p.page);
+    } else if (p.action === 'history') {
+      out = history_(p.startHistoryId, Math.min(Number(p.max) || 100, 500), p.page);
     } else if (p.action === 'get') {
       out = message_(p.id);
     } else if (p.action === 'thread') {
@@ -43,6 +46,24 @@ function doGet(e) {
     out = { error: String(err) };
   }
   return ContentService.createTextOutput(JSON.stringify(out)).setMimeType(ContentService.MimeType.JSON);
+}
+
+function history_(startHistoryId, max, page) {
+  const opts = { startHistoryId: String(startHistoryId || ''), maxResults: max, historyTypes: ['messageAdded'] };
+  if (page) opts.pageToken = page;
+  const res = Gmail.Users.History.list('me', opts);
+  const ids = [];
+  const seen = {};
+  (res.history || []).forEach(entry => {
+    (entry.messagesAdded || []).forEach(added => {
+      const mid = added && added.message && added.message.id;
+      if (mid && !seen[mid]) {
+        seen[mid] = true;
+        ids.push(mid);
+      }
+    });
+  });
+  return { messageIds: ids, historyId: res.historyId || null, next: res.nextPageToken || null };
 }
 
 function removeTriggers() {
