@@ -3,8 +3,8 @@
 A strictly read-only connector for Google Chat over the REST API v1 (`https://chat.googleapis.com/v1`). It stages
 thread and daily transcripts, plus uploaded attachments, as `collector.receipt/v1` receipts that
 `export librarian-drop`, `export cohort-inbox`, and `export docbank` (prose mode) pick up like any other connector.
-The `gchat` connector is **experimental** under [`versioning-and-compatibility.md`](versioning-and-compatibility.md):
-commands and JSON keys may change in a MINOR release.
+The `gchat` connector has no production history yet, so treat its commands and JSON keys as experimental (see
+[`versioning-and-compatibility.md`](versioning-and-compatibility.md)).
 
 ## Read-only guarantees
 
