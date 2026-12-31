@@ -155,6 +155,109 @@ class GmailHistoryTests(unittest.TestCase):
         self.assertEqual(ext_parsed["body"], "fetched:body-att-1")
         self.assertEqual(ext_parsed["attachments"], [])
 
+    def test_parse_gmail_api_message_decodes_declared_part_charsets(self) -> None:
+        def part(mime: str, data: bytes, content_type: str | None = None) -> dict[str, Any]:
+            headers = [{"name": "Content-Type", "value": content_type}] if content_type else []
+            return {"mimeType": mime, "headers": headers, "body": {"data": _b64url(data)}}
+
+        def parse(parts: list[dict[str, Any]], payload_type: str = "multipart/alternative") -> dict[str, Any]:
+            raw = {"id": "m-cs", "payload": {"mimeType": payload_type, "headers": [], "parts": parts}}
+            return parse_gmail_api_message(raw)
+
+        cp1252 = "It\u2019s \u201cquoted\u201d".encode("cp1252")
+        parsed = parse([part("text/plain", cp1252, 'text/plain; charset="windows-1252"')])
+        self.assertEqual(parsed["body"], "It\u2019s \u201cquoted\u201d")
+
+        latin1_html = "<p>caf\u00e9</p>".encode("latin-1")
+        parsed = parse([part("text/html", latin1_html, "text/html; charset=ISO-8859-1")])
+        self.assertEqual(parsed["html"], "<p>caf\u00e9</p>")
+
+        # Fetched (attachmentId) text part honours its charset too.
+        ext = {
+            "id": "m-ext",
+            "payload": {
+                "mimeType": "multipart/alternative",
+                "headers": [],
+                "parts": [
+                    {
+                        "mimeType": "text/plain",
+                        "headers": [{"name": "content-type", "value": "text/plain; charset=iso-8859-1"}],
+                        "body": {"attachmentId": "a1"},
+                    }
+                ],
+            },
+        }
+        self.assertEqual(parse_gmail_api_message(ext, fetch_attachment=lambda _aid: b"na\xefve")["body"], "na\u00efve")
+
+        # A part without its own charset inherits the payload Content-Type charset.
+        raw = {
+            "id": "m-inh",
+            "payload": {
+                "mimeType": "text/plain",
+                "headers": [{"name": "Content-Type", "value": "text/plain; charset=windows-1252"}],
+                "body": {"data": _b64url(b"\x93hi\x94")},
+            },
+        }
+        self.assertEqual(parse_gmail_api_message(raw)["body"], "\u201chi\u201d")
+
+        # Missing or unknown charset falls back to UTF-8 with replacement.
+        self.assertEqual(parse([part("text/plain", "caf\u00e9".encode())])["body"], "caf\u00e9")
+        unknown = parse([part("text/plain", b"ok \xff", "text/plain; charset=no-such-codec")])
+        self.assertEqual(unknown["body"], "ok \ufffd")
+
+    def test_webapp_client_maps_message_not_found_to_404_and_halts_on_other_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bucket = CollectorBucket(Path(tmp) / "bucket")
+            bucket.initialize()
+            store = CursorStore(bucket)
+            failing: dict[str, str] = {}
+
+            def webapp_opener(req: urllib.request.Request, timeout: int) -> bytes:
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(req.full_url).query)
+                action = qs["action"][0]
+                if action == "whoami":
+                    return json.dumps({"emailAddress": "ops@example.org", "historyId": "50"}).encode()
+                if action == "search":
+                    return json.dumps({"messages": [], "next": None}).encode()
+                if action == "history":
+                    return json.dumps({"messageIds": ["gone", "w2"], "historyId": "55", "next": None}).encode()
+                if action == "get":
+                    mid = qs["id"][0]
+                    if mid == "gone":
+                        err = (
+                            "GoogleJsonResponseException: API call to gmail.users.messages.get "
+                            "failed with error: Requested entity was not found."
+                        )
+                        return json.dumps({"error": err}).encode()
+                    if mid in failing:
+                        return json.dumps({"error": failing[mid]}).encode()
+                    return json.dumps(
+                        {"id": mid, "thread": "t", "internalDate": "1700000000000", "body": "Body", "attachments": []}
+                    ).encode()
+                raise AssertionError(action)
+
+            client = GmailWebAppClient(
+                webapp_url="https://script.google.com/macros/s/test/exec",
+                token_provider=lambda: "tok",
+                opener=webapp_opener,
+            )
+            with self.assertRaises(EmailConnectorError) as ctx:
+                client.get_message("gone")
+            self.assertEqual(ctx.exception.status, 404)
+
+            client.collect_history(bucket, fallback_query="in:inbox", max_results=5, cursor_store=store)
+            report = client.collect_history(bucket, fallback_query="in:inbox", max_results=5, cursor_store=store)
+            self.assertEqual(report["mode"], "history")
+            self.assertEqual(report["deleted_skipped"], 1)
+            self.assertEqual(report["created"], 1)
+            self.assertEqual(report["history_id"], "55")
+
+            # Quota/auth style errors are not deletions: they raise without a 404 status.
+            failing["w2"] = "Exception: Rate Limit Exceeded"
+            with self.assertRaises(EmailConnectorError) as ctx:
+                client.get_message("w2")
+            self.assertIsNone(ctx.exception.status)
+
     def test_gmail_rest_collect_history_initial_incremental_expired_and_failure_safety(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
