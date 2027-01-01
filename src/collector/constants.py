@@ -176,6 +176,7 @@ SERVICENOW_MAX_QUERY_LENGTH = 2000
 SERVICENOW_MAX_BACKOFF_SECONDS = 60
 
 # Generic publisher for any docbank vault over its public HTTP API (docs/docbank-publish.md).
+DOCBANK_DEPRECATION = "deprecated; will be removed in the next major release"
 DOCBANK_STATE_SCHEMA = "collector.docbank-publish/v1"
 DOCBANK_STATE_DIRNAME = "docbank-publish"
 DOCBANK_SOURCE_KIND = RECEIPT_SCHEMA

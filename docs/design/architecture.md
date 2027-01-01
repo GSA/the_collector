@@ -480,7 +480,7 @@ raise `VersionError` instead of guessing.
   Materializes a deterministic `<system>/<upstream_id>/<filename>` tree for
   `python -m tools.intake.cohort classify|ingest|qualify --inbox DIR`, keeping
   the latest material revision staged when `--material-only` is enabled.
-- **`collector export docbank --profile P --consumer C --url U --api-key-file F --target-source-scope S`**:
+- **`collector export docbank --profile P --consumer C --url U --api-key-file F --target-source-scope S`** (deprecated):
   Publishes retained files into any docbank vault through its public HTTP API only,
   with one `collector.receipt/v1` provenance fact per file. It is the generic
   plug-in and is distinct from `librarian-drop`. Contract, handling checks, and
