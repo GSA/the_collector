@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import datetime as dt
+import hashlib
 import io
 import json
 import os
@@ -169,6 +171,7 @@ class GoogleAuthTests(unittest.TestCase):
             token_path = tmp_path / "google-token.json"
             exchanged: list[dict[str, str]] = []
             threads: list[threading.Thread] = []
+            challenges: list[str] = []
 
             def hit_callback(url: str) -> None:
                 with urllib.request.urlopen(url, timeout=5) as resp:  # noqa: S310
@@ -180,6 +183,7 @@ class GoogleAuthTests(unittest.TestCase):
                 self.assertEqual(qs["access_type"], ["offline"])
                 self.assertEqual(qs["prompt"], ["consent"])
                 self.assertEqual(qs["code_challenge_method"], ["S256"])
+                challenges.append(qs["code_challenge"][0])
                 callback = f"{qs['redirect_uri'][0]}?code=auth-code-123&state={qs['state'][0]}"
                 t = threading.Thread(target=hit_callback, args=(callback,), daemon=True)
                 threads.append(t)
@@ -187,6 +191,9 @@ class GoogleAuthTests(unittest.TestCase):
 
             def fake_post(url: str, form: dict[str, str], timeout: int) -> tuple[int, bytes]:
                 exchanged.append(dict(form))
+                digest = hashlib.sha256(form["code_verifier"].encode("ascii")).digest()
+                expected = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+                self.assertEqual(challenges, [expected])
                 return (
                     200,
                     json.dumps(
