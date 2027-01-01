@@ -5,10 +5,10 @@ breaking change: [`docs/versioning-and-compatibility.md`](docs/versioning-and-co
 
 ## [Unreleased]
 
-### Deprecated
+### Removed
 
-- `export docbank` and `export docbank-adopt`. Both still work and now print a warning on stderr. The next major
-  release removes them. The other exports are unchanged.
+- **Breaking:** `export docbank` and `export docbank-adopt`, with their `COLLECTOR_DOCBANK_*` environment variables.
+  The owner waived the deprecation period because no one outside the team used them. The other exports are unchanged.
 
 ## [1.0.0] - 2026-12-24
 

@@ -90,18 +90,6 @@ def parse_env_file(path: Path | str, *, require_private_mode: bool = True) -> di
     return values
 
 
-def load_docbank_api_key(path: Path | str) -> str:
-    """Read a docbank API key from an owner-only (0600) file holding the key, or `DOCBANK_API_KEY=<key>`."""
-    file_path = Path(path).expanduser()
-    lines = [ln.strip() for ln in _read_config_text(file_path).splitlines() if ln.strip()]
-    if len(lines) != 1:
-        raise ConfigError(f"{file_path} must hold exactly one docbank API key")
-    key = lines[0].removeprefix("DOCBANK_API_KEY=").strip().strip("'\"")
-    if not key or any(ch.isspace() for ch in key):
-        raise ConfigError(f"{file_path} does not hold a usable docbank API key")
-    return key
-
-
 def write_private_env_file(path: Path | str, entries: Mapping[str, str]) -> None:
     file_path = Path(path).expanduser()
     lines: list[str] = []

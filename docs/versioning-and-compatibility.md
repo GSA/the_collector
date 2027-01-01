@@ -2,7 +2,7 @@
 
 From 1.0.0 the package follows [Semantic Versioning](https://semver.org/). This page lists every machine
 contract, marks it **stable** or **experimental**, and states what counts as a breaking change. Operators and
-downstream consumers (`the_librarian`, `the_explorer`, docbank vault sync) can rely on the stable rows across
+downstream consumers (`the_librarian`, `the_explorer`) can rely on the stable rows across
 all `1.x` releases.
 
 ## Policy
@@ -45,7 +45,7 @@ An older collector is not promised to read state written by a newer one.
 | Code | Meaning |
 | --- | --- |
 | `0` | Success. |
-| `1` | Operational failure, or a partial result: any receipt with `scan_completeness != complete` in `sync` or a Drive collect, a blocked `export docbank`, `export docbank-adopt` mismatches, `bucket check-index` mismatch, or a refused path or bucket (`collector error: ...` on stderr). Written receipts stay valid; rerun to finish. |
+| `1` | Operational failure, or a partial result: any receipt with `scan_completeness != complete` in `sync` or a Drive collect, `bucket check-index` mismatch, or a refused path or bucket (`collector error: ...` on stderr). Written receipts stay valid; rerun to finish. |
 | `2` | Usage error (unknown command or flag). |
 | `78` | `collector-container` only: unusable volume, manifest, or environment, before any collection. |
 
@@ -71,7 +71,6 @@ receipt or blob that fails its digest.
 | `collector.backup/v1` snapshots and `bucket restore-verify` | stable | `tests/test_backup.py` |
 | `collector.manifest/v1` ([schema](../schemas/collector-manifest-v1.schema.json)), `collector.peers/v1`, federated receipts (`origin.connector = collector`) | experimental | `tests/test_federation.py` |
 | `index/catalog.sqlite`, `index/inventory.sqlite` (`collector.inventory/v1`) | derived caches; never a contract | `tests/test_catalog.py`, `tests/test_inventory.py` |
-| `collector.docbank-publish/v1`, `-holds/v1`, `-legacy/v1` state files | internal; use the CLI | `tests/test_docbank_*.py` |
 
 ### Exports
 
@@ -80,9 +79,7 @@ receipt or blob that fails its digest.
 | `export librarian-drop` (`.librarian-drop`, `.submission.json` v1, `correction_of` chains; `--receipt-identity` opt-in) | stable | `tests/test_bucket_and_export.py`, `tests/test_librarian_drop_identity.py` |
 | `export cohort-inbox` (`<system>/<upstream_id>/<filename>` tree) | stable | `tests/test_bucket_and_export.py`, `tests/test_container.py` |
 | `export evidence-batch` | stable | `tests/test_evidence_batch.py` |
-| `export docbank` (public HTTP API and `X-Docbank-Provenance` only) | stable, deprecated | `tests/test_docbank_publish.py`; scenarios run against the pinned docbank in `.github/workflows/docbank-contract.yml` |
 | `export jira-ticket` (normalized ticket JSON and `previous-receipt.json`) | experimental | `tests/test_bucket_and_export.py` |
-| `export docbank-adopt` (one-time migration) | experimental, deprecated | `tests/test_docbank_legacy.py` |
 
 ### CLI
 
@@ -97,8 +94,8 @@ receipt or blob that fails its digest.
 
 Production evidence at 1.0 (about two weeks of use) covers Google Drive collection, Jira, local dropbox, and Gmail
 through `sync`, `librarian-drop`, and the change feed. Confluence, ServiceNow, Drive inventory, and federation are
-implemented and tested but have not run in production, so their commands and the `jira-ticket` and
-`docbank-adopt` exports may change in a MINOR release. A receipt written by an experimental connector is still a
+implemented and tested but have not run in production, so their commands and the `jira-ticket`
+export may change in a MINOR release. A receipt written by an experimental connector is still a
 stable `collector.receipt/v1` document. Promotion to stable happens in a MINOR release and is recorded in
 `CHANGELOG.md`.
 

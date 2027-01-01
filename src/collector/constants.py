@@ -175,46 +175,6 @@ SERVICENOW_PUBLISHED_STATE = "published"
 SERVICENOW_MAX_QUERY_LENGTH = 2000
 SERVICENOW_MAX_BACKOFF_SECONDS = 60
 
-# Generic publisher for any docbank vault over its public HTTP API (docs/docbank-publish.md).
-DOCBANK_DEPRECATION = "deprecated; will be removed in the next major release"
-DOCBANK_STATE_SCHEMA = "collector.docbank-publish/v1"
-DOCBANK_STATE_DIRNAME = "docbank-publish"
-DOCBANK_SOURCE_KIND = RECEIPT_SCHEMA
-DOCBANK_DEFAULT_PARENT_PATH = "/"
-DOCBANK_PRIMARY_MODES = ("prose", "original")
-DOCBANK_DEFAULT_PRIMARY_MODE = "prose"
-# History replay (docs/docbank-history.md): `latest` publishes the newest event per item in the window; `all` replays
-# every eligible revision in change-feed order.
-DOCBANK_HISTORY_MODES = ("latest", "all")
-DOCBANK_DEFAULT_HISTORY_MODE = "latest"
-# Durable policy holds (docs/docbank-policy-holds.md): `refuse` stops a window that has a prohibited receipt; `hold`
-# withholds those items, persists a minimal per-consumer record, and publishes the rest.
-DOCBANK_HOLDS_SCHEMA = "collector.docbank-holds/v1"
-DOCBANK_HOLDS_DIRNAME = "docbank-holds"
-DOCBANK_POLICY_MODES = ("refuse", "hold")
-DOCBANK_DEFAULT_POLICY_MODE = "refuse"
-DOCBANK_HOLD_REASONS = frozenset(
-    f"{owner}-{field}" for owner in ("profile", "target") for field in ("source-scope", "cui", "markings")
-)
-# Adoption of a legacy publisher's checkpoint (docs/docbank-legacy-adoption.md). The legacy checkpoint is a read-only
-# SQLite file with one `published` row per file the old publisher placed in the vault.
-DOCBANK_LEGACY_TABLE = "published"
-DOCBANK_LEGACY_COLUMNS = ("target_uid", "receipt_id", "origin", "sha256", "node_id", "version_id", "fact_id")
-DOCBANK_LEGACY_SCHEMA = "collector.docbank-legacy/v1"
-DOCBANK_LEGACY_DIRNAME = "docbank-legacy"
-DOCBANK_API_PREFIX = "/api/v1"
-DOCBANK_PROVENANCE_HEADER = "X-Docbank-Provenance"
-DOCBANK_BLOB_HASH_HEADER = "X-Docbank-Blob-Hash"
-DOCBANK_BLOB_SIZE_HEADER = "X-Docbank-Blob-Size"
-DOCBANK_API_KEY_HEADER = "X-Api-Key"
-DOCBANK_MAX_PROVENANCE_BYTES = 8 << 10
-DOCBANK_REQUEST_TIMEOUT_SECONDS = 60
-DOCBANK_LOOKUP_PAGE_SIZE = 1000
-DOCBANK_STATE_CHECKPOINT_WRITES = 25
-DOCBANK_PARENT_PATH_RE = re.compile(r"^/(?:[^/\x00]+(?:/[^/\x00]+)*)?$")
-ENV_DOCBANK_URL = ("COLLECTOR_DOCBANK_URL",)
-ENV_DOCBANK_API_KEY_FILE = ("COLLECTOR_DOCBANK_API_KEY_FILE",)
-
 PROFILES_LOCAL_RELATIVE = "config/profiles.local.json"
 # Optional per-instance override; the packaged template below is the fallback shipped in the wheel.
 PROFILES_EXAMPLE_RELATIVE = "config/profiles.example.json"

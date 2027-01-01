@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import unittest
 
-from collector.docbank_publish import policy_reasons
 from collector.federation import FederationError, assert_handling_not_downgraded
 from collector.handling import HandlingFloor, detect_handling
 
@@ -36,11 +35,8 @@ class HandlingFloorTests(unittest.TestCase):
         self.assertTrue(got["cui"])
         self.assertEqual(got["source_scope"], "internal")
 
-    def test_callers_keep_their_error_classes_and_reason_codes(self) -> None:
+    def test_federation_refuses_handling_above_the_floor(self) -> None:
         strong = handling("restricted", True, ("SYN-B",))
-        self.assertEqual(
-            policy_reasons("profile", FLOOR, strong), ["profile-source-scope", "profile-cui", "profile-markings"]
-        )
         with self.assertRaises(FederationError):
             assert_handling_not_downgraded(FLOOR, strong, label="peer")
         with self.assertRaises(FederationError):
