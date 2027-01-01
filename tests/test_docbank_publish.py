@@ -153,6 +153,18 @@ class DocbankCliTests(unittest.TestCase):
         self.assertEqual(len(report["blocked"]), 1)
         self.assertNotIn("acked_seq", report)
 
+    def test_cli_warns_on_stderr_that_the_command_is_deprecated_and_keeps_stdout_json(self) -> None:
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(err):
+            code = run([
+                "export", "docbank", "--root", str(self.root), "--profile", "alpha", "--consumer", "vault-a",
+                "--url", self.vault.url, "--api-key-file", str(self.key_file), "--target-source-scope", "internal",
+                "--dry-run",
+            ])  # fmt: skip
+        self.assertEqual(code, 0)
+        self.assertIn("deprecated", err.getvalue())
+        json.loads(out.getvalue())
+
     def test_cli_requires_a_declared_target_floor(self) -> None:
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             run(["export", "docbank", "--root", str(self.root), "--profile", "alpha", "--consumer", "v", "--url", "x"])

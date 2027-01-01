@@ -1,4 +1,4 @@
-> Not used by the Falcon instance; `~/owner-scripts/integrations/vault-sync.py` publishes today. Owner decision pending.
+> **Deprecated.** This command still works, but the next major release removes it. Do not build new work on it.
 
 # Publish retained items to a docbank vault (`collector export docbank`)
 

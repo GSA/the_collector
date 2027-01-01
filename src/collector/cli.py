@@ -65,6 +65,7 @@ from collector.constants import (
     DOCBANK_DEFAULT_PARENT_PATH,
     DOCBANK_DEFAULT_POLICY_MODE,
     DOCBANK_DEFAULT_PRIMARY_MODE,
+    DOCBANK_DEPRECATION,
     DOCBANK_HISTORY_MODES,
     DOCBANK_POLICY_MODES,
     DOCBANK_PRIMARY_MODES,
@@ -1251,7 +1252,8 @@ def _register_docbank_exports(x_sub: argparse._SubParsersAction[argparse.Argumen
     """`export docbank` and `export docbank-adopt`."""
     x_docbank = x_sub.add_parser(
         "docbank",
-        help="Publish retained items into a docbank vault over its public HTTP API (generic; not the Librarian drop)",
+        help=f"({DOCBANK_DEPRECATION}) Publish retained items into a docbank vault over its public HTTP API "
+        "(generic; not the Librarian drop)",
         parents=[_P_BUCKET, _P_PROFILE],
     )
     x_docbank.add_argument("--consumer", required=True, help="Publisher name; keeps the cursor and per-file state")
@@ -1299,7 +1301,8 @@ def _register_docbank_exports(x_sub: argparse._SubParsersAction[argparse.Argumen
 
     x_adopt = x_sub.add_parser(
         "docbank-adopt",
-        help="Verify a legacy publisher checkpoint against the vault and adopt it as native docbank state "
+        help=f"({DOCBANK_DEPRECATION}) Verify a legacy publisher checkpoint against the vault and adopt it as native "
+        "docbank state "
         "(preflight by default; never writes to the vault)",
         parents=[_P_BUCKET, _P_PROFILE],
     )
@@ -2292,6 +2295,9 @@ def run(argv: list[str] | None = None) -> int:
         if args.domain == "inventory":
             _run_inventory(args, active_profile)
             return 0
+
+        if args.domain == "export" and args.action in ("docbank", "docbank-adopt"):
+            print(f"warning: export {args.action} is {DOCBANK_DEPRECATION}", file=sys.stderr)
 
         if args.domain == "export" and args.action == "docbank-adopt":
             adopted = _run_docbank_adopt(args, active_profile)

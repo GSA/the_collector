@@ -1,3 +1,5 @@
+> **Deprecated.** This command still works, but the next major release removes it. Do not build new work on it.
+
 # Adopt a legacy publisher checkpoint (`collector export docbank-adopt`)
 
 A legacy publisher may already have placed files in a docbank vault and recorded them in a read-only SQLite checkpoint.

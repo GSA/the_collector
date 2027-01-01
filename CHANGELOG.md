@@ -3,6 +3,13 @@
 All notable changes follow [Semantic Versioning](https://semver.org/). Machine contracts and what counts as a
 breaking change: [`docs/versioning-and-compatibility.md`](docs/versioning-and-compatibility.md).
 
+## [Unreleased]
+
+### Deprecated
+
+- `export docbank` and `export docbank-adopt`. Both still work and now print a warning on stderr. The next major
+  release removes them. The other exports are unchanged.
+
 ## [1.0.0] - 2026-12-24
 
 First stable release. The stable machine contracts (receipt, diff, change feed, consumer cursors, evidence batch,

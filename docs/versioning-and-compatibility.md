@@ -80,9 +80,9 @@ receipt or blob that fails its digest.
 | `export librarian-drop` (`.librarian-drop`, `.submission.json` v1, `correction_of` chains; `--receipt-identity` opt-in) | stable | `tests/test_bucket_and_export.py`, `tests/test_librarian_drop_identity.py` |
 | `export cohort-inbox` (`<system>/<upstream_id>/<filename>` tree) | stable | `tests/test_bucket_and_export.py`, `tests/test_container.py` |
 | `export evidence-batch` | stable | `tests/test_evidence_batch.py` |
-| `export docbank` (public HTTP API and `X-Docbank-Provenance` only) | stable | `tests/test_docbank_publish.py`; scenarios run against the pinned docbank in `.github/workflows/docbank-contract.yml` |
+| `export docbank` (public HTTP API and `X-Docbank-Provenance` only) | stable, deprecated | `tests/test_docbank_publish.py`; scenarios run against the pinned docbank in `.github/workflows/docbank-contract.yml` |
 | `export jira-ticket` (normalized ticket JSON and `previous-receipt.json`) | experimental | `tests/test_bucket_and_export.py` |
-| `export docbank-adopt` (one-time migration) | experimental | `tests/test_docbank_legacy.py` |
+| `export docbank-adopt` (one-time migration) | experimental, deprecated | `tests/test_docbank_legacy.py` |
 
 ### CLI
 
