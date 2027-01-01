@@ -2,8 +2,8 @@
 
 Other stable contracts are proven where they live: receipt, diff, batch and manifest schemas
 (test_bucket_and_export, test_diff, test_evidence_batch, test_federation), exit codes
-(test_cli, test_gdrive_collect, test_container, test_docbank_publish), exports (test_bucket_and_export,
-test_evidence_batch, docbank_*_scenarios) and cursors (test_cursors). This file pins what had no test:
+(test_cli, test_gdrive_collect, test_container), exports (test_bucket_and_export,
+test_evidence_batch) and cursors (test_cursors). This file pins what had no test:
 identity derivation, bucket layout, change-feed and consumer-cursor shapes, version consistency and
 fail-closed verification.
 """

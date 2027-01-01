@@ -18,7 +18,7 @@
   extra work. Fix or recommend actions only for problems observed in code,
   tests, logs, or a reproduced run. Do not add guards, fixes, or follow-up
   suggestions for hypothetical issues you have not hit.
-- Validate only what you changed: run the test modules for the code you edited plus `ruff check`. Run the full suite at most once before opening a PR. Do not run `scripts/build_scratch_docbank.py`, the docbank contract lane, or eval/bench scripts unless the task changes docbank publishing or explicitly asks.
+- Validate only what you changed: run the test modules for the code you edited plus `ruff check`. Run the full suite at most once before opening a PR. Do not run eval/bench scripts unless the task explicitly asks.
 - Evolve `collector.receipt/v1` additively only: add enum values to
   `CONNECTORS` / `RENDITION_ROLES` and the schema together, never rename, remove,
   or repurpose them. Build `upstream_version` for ServiceNow and Drive with
